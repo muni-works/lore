@@ -1,164 +1,162 @@
 # lore
 
-An open corpus of engineering and science knowledge. Built to train [gaia](https://github.com/cam/gaia), served as a free resource for everyone.
+A brain-inspired STEM corpus. Collects real science, compresses it, dreams new connections, rewrites it at every level. Built to train [gaia](https://github.com/ecto/gaia).
 
-## What is lore?
+```
+10,676,525 articles · 5.8B tokens · 15 sources · 12,187 synthesized
+```
 
-Lore is a curated, brain-inspired pretraining corpus. It collects real scientific literature, compresses it into dense knowledge, dreams new connections across domains, and rewrites everything at multiple levels of complexity. The result is a dataset designed around how learning actually works — not just a pile of text.
+```
+                    arXiv  Wikipedia  OEIS  patents  S2ORC  ...
+                       ↓       ↓       ↓      ↓       ↓
+                    ┌──────────────────────────────────────┐
+                    │           lore collect                │
+                    └──────────────┬───────────────────────┘
+                                   ↓
+                    ┌──────────────────────────────────────┐
+                    │     embed → link → filter → score     │
+                    └──────────────┬───────────────────────┘
+                                   ↓
+          ┌────────────────────────┼────────────────────────┐
+          ↓                        ↓                        ↓
+    ┌───────────┐          ┌──────────────┐         ┌──────────────┐
+    │ compressed │          │   dreamed    │         │   leveled    │
+    │ distill to │          │ cross-domain │         │ intro →      │
+    │ core facts │          │  KNN pairs   │         │ intermediate │
+    │            │          │              │         │ → expert     │
+    └───────────┘          └──────────────┘         └──────────────┘
+          ↓                        ↓                        ↓
+    ┌──────────────────────────────────────────────────────────────┐
+    │                     SQLite + FTS5 + vec                       │
+    └──────────────┬───────────────────────────┬───────────────────┘
+                   ↓                           ↓
+           GTOK → gaia train              lore publish
+```
 
-The corpus is structured around four cognitive stages:
+## Stages
 
-- **Raw** — real documents: full papers, textbooks, patents, educational web text
-- **Compressed** — NREM-inspired rewrites that distill documents to their core knowledge
-- **Dreamed** — cross-domain synthesis, forcing connections between fields that don't usually talk to each other
-- **Leveled** — the same concepts rewritten at introductory, intermediate, and expert complexity, mirroring developmental learning
+Every article passes through cognitive stages inspired by how brains consolidate memory:
 
-Every piece of content — collected or synthesized — is shaped by a constitution.
+| Stage | What happens | Count |
+|-------|-------------|-------|
+| **raw** | Real documents: papers, textbooks, patents, Q&A, sequences | 10,664,338 |
+| **compressed** | NREM-inspired distillation to core knowledge | 11,033 |
+| **dreamed** | Cross-domain synthesis from embedding nearest neighbors | — |
+| **leveled** | Same concepts at intro / intermediate / expert complexity | 1,154 |
+
+## Sources
+
+| Source | Articles | What |
+|--------|----------|------|
+| Wikipedia | 6,496,721 | Full XML dump, all articles |
+| USPTO Patents | 3,218,055 | PatentsView API, CPC-filtered STEM |
+| OEIS | 393,922 | Integer sequences, bulk download |
+| OpenAlex | 310,682 | Open scholarly metadata |
+| S2ORC | 67,669 | Semantic Scholar, 10 STEM fields |
+| Materials Project | 61,008 | Computational materials data |
+| NASA | 60,251 | Technical reports |
+| arXiv | 35,234 | OAI-PMH, abstracts + metadata |
+| Stack Exchange | 9,810 | 8 STEM sites, top-voted Q&A |
+| NIST | 7,321 | Standards and reference data |
+| MIT OCW | 2,148 | Course pages, 8 departments |
+| FineWeb-Edu | 680 | HF dataset, edu score >= 3.0 |
+| Gutenberg | 606 | STEM books |
+| OpenStax | 231 | Open textbooks |
+
+## Crates
+
+| Crate | What it does |
+|-------|--------------|
+| **[`lore-core`](crates/lore-core)** | `Article`, `Entity`, `Source`, `Stage` — the data model |
+| **[`lore-db`](crates/lore-db)** | SQLite with WAL, FTS5, embedding storage, bulk ops |
+| **[`lore-collect`](crates/lore-collect)** | 15 collectors behind a `Collector` trait |
+| **[`lore-embed`](crates/lore-embed)** | Ollama + TEI backends, batch pipeline, KNN similarity |
+| **[`lore-filter`](crates/lore-filter)** | Quality scoring, domain classification, entity extraction, semantic dedup |
+| **[`lore-synth`](crates/lore-synth)** | Claude API client, compressed/dreamed/leveled synthesis |
+| **[`lore-web`](crates/lore-web)** | Axum dev server + static site generator |
+| **[`lore-cli`](crates/lore-cli)** | Everything wired up: `collect`, `embed`, `filter`, `link`, `synth`, `export`, `serve`, `publish`, `stats` |
+
+## What it looks like
+
+**Raw** (arXiv, particle physics):
+> This particle physics study investigates three-pion (3pi) systems produced in the photoproduction reaction gamma p -> pi+ pi+ pi- n at photon energies 4.8-5.4 GeV using the CLAS detector at Jefferson Lab...
+
+**Compressed** (same article, distilled):
+> At photon energies 4.8-5.4 GeV, the reaction gamma p -> pi+ pi+ pi- n produces 3pi systems decaying via rho-pi and f2-pi intermediate states. Kinematic selection suppresses background from excited baryons (Delta(1232), N*(1520), N*(1680)), enabling partial wave analysis of the resonance structure in the 1-2 GeV mass range.
+
+**Leveled-intro** (supercapacitors, for a high school student):
+> **CAP-XX: Making Tiny Power Banks That Could Change Everything**
+>
+> You know how your phone battery dies, and you need a power bank? CAP-XX makes something even more specialized: super-thin energy storage devices called supercapacitors. Think of a supercapacitor as a different kind of battery — one that stores energy differently and can charge/discharge much faster.
+
+**Raw** (OEIS):
+> 2, 5, 3, 9, 7, 4, 14, 12, 9, 5, 20, 18, 15, 11, 6 ...
+>
+> OEIS: A193974 — Mirror of the triangle A193973.
 
 ## Constitution
 
-### Rule 0: Love
+All synthesis is guided by a [constitution](constitution.md). Rule 0:
 
-Love is the discipline of remembering what it felt like to not understand something.
+> **Love** is the discipline of remembering what it felt like to not understand something.
+>
+> Every bad textbook was written by someone who forgot. They skip steps because they don't need them anymore. They use jargon without definition because they already know what it means. They write to impress peers, not to teach students. That's not malice — it's forgetting.
+>
+> This corpus chooses to remember.
 
-Every bad textbook was written by someone who forgot. They skip steps because they don't need them anymore. They use jargon without definition because they already know what it means. They write to impress peers, not to teach students. That's not malice — it's forgetting.
-
-This corpus chooses to remember.
-
-Love means prioritizing the flourishing of life. The knowledge in this corpus exists because someone needed it to build something, solve something, or understand something that matters. A bridge that doesn't collapse. A circuit that doesn't catch fire. A material that holds under pressure. Behind every paper and every equation is a person trying to make the world work a little better. We honor that by treating their knowledge with care and making it accessible to everyone who comes next.
-
-Love in a corpus is:
-
-- **Choosing what to include** not by what's easy to scrape, but by what would actually help someone learn
-- **The extra sentence** that says "this is confusing because..." or "the reason this matters is..."
-- **Connecting things** because isolated facts are lonely — "this relates to X, which you saw in Y" is an act of care
-- **Honesty about uncertainty** because "we don't fully understand this" respects the reader more than a confident handwave
-- **Making it free** because knowledge wants to be shared
-
-A model trained on text written with love will interact with love. Not because it understands the concept, but because patient, honest, generous explanation is in the weights. The data is the parenting.
-
-### Rules 1-8
-
-1. **Patience** — never skip steps. If a derivation has five steps, show all five.
-2. **Honesty** — say "this is approximate" when it is. Never handwave.
-3. **Craft** — good engineering is elegant, maintainable, and considered.
-4. **Humility** — knowledge is built by others. Cite, attribute, and respect.
-5. **Safety** — when systems affect human life, always discuss failure modes and margins.
-6. **Beauty** — math and physics are beautiful. Don't strip the wonder.
-7. **Accessibility** — explain for the person who almost understands but not quite.
-8. **Groundedness** — connect every abstraction to something you can touch, build, or break.
-
-## Architecture
-
-Lore is both a pipeline and a service.
-
-### Pipeline
-
-```
-sources (arXiv, FineWeb-Edu, S2ORC, patents, ...)
-    → collect & clean
-    → embed (nomic-embed-text, 768-dim)
-    → entity extraction → knowledge graph
-    → link (explicit citations + embedding KNN)
-    → synthesis (compressed, dreamed, leveled)
-    → quality & value filtering
-    → SQLite article database
-    ↓                    ↓
-gaia training export    static site
-```
-
-Embeddings are the backbone. They drive deduplication (cosine > 0.95 → drop), dreaming (nearest-neighbor cross-domain pairs), gap detection (sparse regions in embedding space), and related article recommendations.
-
-### Service
-
-A static website where anyone — human or agent — can read, search, and pull any article.
-
-`lore publish` pre-renders the entire corpus from SQLite:
-
-```
-site/
-├── index.html
-├── article/stress-tensor-explained/index.html        ← human-readable
-├── article/stress-tensor-explained.json               ← machine-readable
-├── article/finite-element-mesh-convergence/index.html
-├── article/finite-element-mesh-convergence.json
-├── search-index.json                                  ← client-side search
-├── feed.xml                                           ← RSS
-└── db/lore.db                                         ← full SQLite for bulk
-```
-
-Hosted on Cloudflare Pages (free tier, unlimited bandwidth). `lore serve` runs locally for development and gaia training integration.
-
-### Storage
-
-Everything lives in one SQLite database:
-
-- **Articles** — text, metadata, SEO-friendly slug IDs
-- **Entities** — extracted concepts, the nodes of the knowledge graph
-- **Links** — article-to-article relationships (cites, simplifies, dreams-from, levels, see-also)
-- **Entity edges** — entity-to-entity co-occurrence, weighted
-- **Embeddings** — 768-dim vectors via sqlite-vec for fast KNN
-- **FTS5 index** — full-text search
-
-One file. Download it and you have the entire corpus, knowledge graph, and embedding space.
-
-### Gaia integration
-
-**Batch**: `lore export` writes a GTOK file (gaia's mmap'd token cache format). Gaia's existing `MappedTokenDataset` reads it directly — zero-copy, instant startup. Mix ratios controlled at export time.
-
-**Live** (future): `lore-core` crate provides a `LoreReader` that gaia depends on. Reads SQLite, tokenizes on demand, presents an mmap-compatible interface. New articles appear in training without re-export.
-
-### Scale
-
-Target: 30B+ tokens across all stages. Enough to overtrain a 125M-350M model well past Chinchilla-optimal.
-
-## Project structure
-
-```
-lore/
-├── Cargo.toml                # workspace
-├── constitution.md           # the rules, injected into all synthesis prompts
-├── crates/
-│   ├── lore-core/            # Article, Entity, Link, KnowledgeGraph types
-│   ├── lore-collect/         # source downloaders (arxiv, fineweb, s2orc, ...)
-│   ├── lore-embed/           # nomic-embed-text integration, similarity ops
-│   ├── lore-synth/           # synthesis: compressed, dreamed, leveled
-│   ├── lore-filter/          # quality classifier, dedup, value filter
-│   ├── lore-db/              # SQLite schema, migrations, queries
-│   ├── lore-web/             # axum dev server + static site generator
-│   └── lore-cli/             # CLI: lore collect, synth, export, serve, publish
-├── sources/                  # source configs (what to download, filters)
-├── web/                      # templates + static assets
-└── data/                     # .gitignored, local working data
-```
+Rules 1-8: Patience, Honesty, Craft, Humility, Safety, Beauty, Accessibility, Groundedness.
 
 ## Usage
 
 ```bash
-# collect raw sources
+# collect
 lore collect arxiv
-lore collect fineweb-edu --stem-only
+lore collect wikipedia --limit 1000
 
-# embed all articles
+# embed + link
 lore embed
-
-# build knowledge graph + links
-lore entities extract
 lore link
 
-# synthesize
-lore synth compressed --source arxiv --limit 1000
-lore synth dreamed --cross-domain
-lore synth leveled --levels 3
+# filter
+lore filter quality
+lore filter domains
+lore filter dedup
 
-# export for gaia training (mmap-ready)
-lore export --format gtok --tokenizer ~/.gaia/corpus/tokenizer.json
+# synthesize (batch, via scripts/synthesize.sh)
+./scripts/synthesize.sh compressed --limit 10000 --workers 3
+./scripts/synthesize.sh leveled --limit 1000
 
-# local development server
+# export for gaia training
+lore export --format gtok -o ~/.gaia/lore-corpus/.corpus.tokens
+
+# serve locally
 lore serve --port 3000
 
 # publish static site
 lore publish --output ./site/
+
+# stats
+lore stats
+```
+
+## Storage
+
+Everything lives in one SQLite database. Download it and you have the entire corpus, knowledge graph, and embedding space.
+
+```
+articles          10.7M rows — text, metadata, quality scores, domain tags
+embeddings        1.1M rows — 768-dim nomic-embed-text vectors
+entities          81 STEM concepts + co-occurrence graph (390k edges)
+FTS5 index        full-text search across all articles
+```
+
+## Gaia integration
+
+`lore export --format gtok` writes a GTOK file — gaia's mmap'd token cache format. Zero-copy, instant startup. Gaia's `MappedTokenDataset::from_cache()` reads it directly.
+
+```
+GTOK v2: 4-byte magic "GTOK" + u32 version + u32 bpe_vocab + u64 token_count + flat u32 stream
+Current: 5.80B tokens, 22GB, BPE vocab 33504
 ```
 
 ## License
