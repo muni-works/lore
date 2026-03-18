@@ -1,0 +1,45 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/lore-core",
+    "crates/lore-db",
+    "crates/lore-collect",
+    "crates/lore-embed",
+    "crates/lore-synth",
+    "crates/lore-filter",
+    "crates/lore-web",
+    "crates/lore-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+lore-core = { path = "crates/lore-core" }
+lore-db = { path = "crates/lore-db" }
+lore-collect = { path = "crates/lore-collect" }
+lore-embed = { path = "crates/lore-embed" }
+lore-synth = { path = "crates/lore-synth" }
+lore-filter = { path = "crates/lore-filter" }
+lore-web = { path = "crates/lore-web" }
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+rusqlite = { version = "0.32", features = ["bundled", "vtab"] }
+clap = { version = "4", features = ["derive"] }
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = "0.3"
+reqwest = { version = "0.12", features = ["blocking", "json", "stream"] }
+chrono = { version = "0.4", features = ["serde"] }
+slug = "0.1"
+flate2 = "1"
+ulid = { version = "1", features = ["serde"] }
+nix = { version = "0.29", features = ["signal", "process", "fs"] }
+opentelemetry = "0.28"
+opentelemetry_sdk = { version = "0.28", features = ["rt-tokio"] }
+opentelemetry-otlp = { version = "0.28", features = ["grpc-tonic"] }
+tracing-opentelemetry = "0.29"

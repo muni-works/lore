@@ -1,0 +1,15 @@
+[package]
+name = "lore-filter"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+lore-core = { workspace = true }
+lore-db = { workspace = true }
+lore-embed = { workspace = true }
+anyhow = { workspace = true }
+tracing = { workspace = true }
+tracing-attributes = "0.1"
+rusqlite = { workspace = true }
+serde_json = { workspace = true }
+chrono = { workspace = true }

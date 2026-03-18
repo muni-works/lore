@@ -1,0 +1,12 @@
+[package]
+name = "lore-db"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+lore-core = { workspace = true }
+rusqlite = { workspace = true }
+serde_json = { workspace = true }
+anyhow = { workspace = true }
+chrono = { workspace = true }
+tracing = { workspace = true }

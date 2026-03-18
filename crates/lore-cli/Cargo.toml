@@ -1,0 +1,32 @@
+[package]
+name = "lore-cli"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "lore"
+path = "src/main.rs"
+
+[dependencies]
+lore-core = { workspace = true }
+lore-db = { workspace = true }
+lore-collect = { workspace = true }
+lore-embed = { workspace = true }
+lore-synth = { workspace = true }
+lore-filter = { workspace = true }
+lore-web = { workspace = true }
+clap = { workspace = true }
+anyhow = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+serde_json = { workspace = true }
+serde = { workspace = true }
+nix = { workspace = true }
+chrono = { workspace = true }
+opentelemetry = { workspace = true }
+opentelemetry_sdk = { workspace = true }
+opentelemetry-otlp = { workspace = true }
+tracing-opentelemetry = { workspace = true }
+gaia-tokenizer = { path = "../../../gaia/crates/gaia-tokenizer" }
+rayon = "1"

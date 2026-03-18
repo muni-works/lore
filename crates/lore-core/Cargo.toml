@@ -1,0 +1,10 @@
+[package]
+name = "lore-core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+serde = { workspace = true }
+chrono = { workspace = true }
+slug = { workspace = true }
+ulid = { workspace = true }

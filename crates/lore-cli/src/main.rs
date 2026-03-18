@@ -1,0 +1,849 @@
+mod job;
+mod telemetry;
+
+use clap::{Parser, Subcommand};
+
+#[derive(Parser)]
+#[command(name = "lore", about = "An open corpus of engineering and science knowledge.")]
+struct Cli {
+    /// Path to the lore database.
+    #[arg(long, default_value = "data/lore.db")]
+    db: String,
+
+    /// Run in foreground (don't daemonize).
+    #[arg(long)]
+    foreground: bool,
+
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Collect raw documents from a source.
+    Collect {
+        /// Source name: arxiv, gaia
+        source: String,
+        /// Maximum articles to collect.
+        #[arg(long)]
+        limit: Option<usize>,
+        /// Path to gaia corpus directory (for gaia source).
+        #[arg(long)]
+        corpus_dir: Option<String>,
+    },
+    /// Embed all articles without embeddings.
+    Embed {
+        /// Minimum quality score to embed (skip low-quality articles).
+        #[arg(long)]
+        min_quality: Option<f32>,
+        /// Backend: "ollama" (default) or "tei" (HuggingFace TEI on :8090).
+        #[arg(long, default_value = "ollama")]
+        backend: String,
+    },
+    /// Score and classify articles.
+    Filter {
+        #[command(subcommand)]
+        action: FilterAction,
+    },
+    /// Compute article-to-article links via embedding similarity.
+    Link {
+        /// Similarity threshold (0.0 - 1.0).
+        #[arg(long, default_value = "0.8")]
+        threshold: f32,
+        /// Max neighbors per article.
+        #[arg(long, default_value = "5")]
+        k: usize,
+    },
+    /// Synthesize new articles from raw sources.
+    Synth {
+        #[command(subcommand)]
+        action: SynthAction,
+    },
+    /// Export corpus for gaia training.
+    Export {
+        /// Output format: gtok, jsonl, txt
+        #[arg(long, default_value = "gtok")]
+        format: String,
+        /// Output path.
+        #[arg(long, short)]
+        output: String,
+        /// Minimum quality score (0.0-1.0). Articles below this are excluded.
+        #[arg(long)]
+        min_quality: Option<f32>,
+        /// Stages to include (comma-separated). Default: all.
+        #[arg(long)]
+        stages: Option<String>,
+        /// Path to trained BPE tokenizer JSON (for gtok format).
+        #[arg(long, default_value = "~/.gaia/corpus/tokenizer.json")]
+        bpe: String,
+    },
+    /// Start local development server.
+    Serve {
+        #[arg(long, default_value = "3000")]
+        port: u16,
+    },
+    /// Publish static site.
+    Publish {
+        /// Output directory.
+        #[arg(long, short)]
+        output: String,
+    },
+    /// Show corpus statistics.
+    Stats,
+    /// Manage background jobs.
+    Jobs {
+        #[command(subcommand)]
+        action: Option<JobsAction>,
+    },
+}
+
+#[derive(Subcommand)]
+enum FilterAction {
+    /// Score article quality (0.0 - 1.0).
+    Quality,
+    /// Classify articles into STEM domains.
+    Domains,
+    /// Extract entities and build knowledge graph.
+    Entities,
+    /// Mark semantic duplicates (requires embeddings).
+    Dedup {
+        /// Cosine similarity threshold (default: 0.95).
+        #[arg(long)]
+        threshold: Option<f32>,
+    },
+    /// Run quality, domains, and entity extraction.
+    All,
+}
+
+#[derive(Subcommand)]
+enum SynthAction {
+    /// Generate compressed (NREM) rewrites.
+    Compressed {
+        #[arg(long)]
+        source: Option<String>,
+        #[arg(long, default_value = "100")]
+        limit: usize,
+    },
+    /// Generate cross-domain dreamed articles.
+    Dreamed {
+        #[arg(long, default_value = "100")]
+        limit: usize,
+    },
+    /// Generate multi-level complexity rewrites.
+    Leveled {
+        #[arg(long, default_value = "100")]
+        limit: usize,
+    },
+}
+
+#[derive(Subcommand)]
+enum JobsAction {
+    /// Show log output for a job.
+    Log {
+        /// Job ID.
+        id: String,
+        /// Number of lines to show (0 = all).
+        #[arg(long, default_value = "50")]
+        tail: usize,
+    },
+    /// Cancel a running job.
+    Cancel {
+        /// Job ID.
+        id: String,
+    },
+}
+
+fn main() -> anyhow::Result<()> {
+    let _otel_guard = telemetry::init();
+    let cli = Cli::parse();
+
+    // Ensure data directory exists for default path.
+    if cli.db.starts_with("data/") {
+        std::fs::create_dir_all("data").ok();
+    }
+
+    match cli.command {
+        // Fast commands — always foreground
+        Command::Stats => cmd_stats(&cli.db),
+        Command::Filter { action } => cmd_filter(&cli.db, action),
+        Command::Export { format, output, min_quality, stages, bpe } => {
+            cmd_export(&cli.db, &format, &output, min_quality, stages, &bpe)
+        }
+        Command::Publish { output } => cmd_publish(&cli.db, &output),
+        Command::Jobs { action } => cmd_jobs(action),
+
+        // Long-running commands — daemonize by default
+        Command::Collect { source, limit, corpus_dir } => {
+            let cmd_name = format!("collect-{source}");
+            run_daemon(&cmd_name, cli.foreground, |handle| {
+                cmd_collect(&cli.db, &source, limit, corpus_dir, handle)
+            })
+        }
+        Command::Embed { min_quality, backend } => {
+            run_daemon("embed", cli.foreground, |handle| {
+                cmd_embed(&cli.db, min_quality, &backend, handle)
+            })
+        }
+        Command::Synth { action } => {
+            let cmd_name = match &action {
+                SynthAction::Compressed { .. } => "synth-compressed",
+                SynthAction::Dreamed { .. } => "synth-dreamed",
+                SynthAction::Leveled { .. } => "synth-leveled",
+            };
+            run_daemon(cmd_name, cli.foreground, |handle| {
+                cmd_synth(&cli.db, action, handle)
+            })
+        }
+        Command::Link { threshold, k } => {
+            run_daemon("link", cli.foreground, |handle| {
+                cmd_link(&cli.db, threshold, k, handle)
+            })
+        }
+        Command::Serve { port } => {
+            run_daemon("serve", cli.foreground, |handle| {
+                cmd_serve(&cli.db, port, handle)
+            })
+        }
+    }
+}
+
+/// Daemonize (unless foreground), then run the work function.
+fn run_daemon<F>(cmd_name: &str, foreground: bool, work: F) -> anyhow::Result<()>
+where
+    F: FnOnce(&mut job::JobHandle) -> anyhow::Result<()>,
+{
+    match job::daemonize(cmd_name, foreground)? {
+        None => {
+            // Parent after fork — just exit.
+            Ok(())
+        }
+        Some(mut handle) => {
+            // Child (or foreground) — do the work.
+            match work(&mut handle) {
+                Ok(()) => {
+                    // If status is still Running, mark completed.
+                    // (The work fn may have already called handle.complete())
+                    handle.complete(handle.job.progress.clone());
+                    Ok(())
+                }
+                Err(e) => {
+                    handle.fail(&format!("{e:#}"));
+                    Err(e)
+                }
+            }
+        }
+    }
+}
+
+// ──────────────────────────────────────────────────────────────────────
+// Jobs
+// ──────────────────────────────────────────────────────────────────────
+
+fn cmd_jobs(action: Option<JobsAction>) -> anyhow::Result<()> {
+    match action {
+        None => {
+            let jobs = job::list_jobs()?;
+            if jobs.is_empty() {
+                println!("no jobs");
+                return Ok(());
+            }
+            println!(
+                "{:<36} {:<20} {:<10} {:<24} {}",
+                "ID", "COMMAND", "STATUS", "STARTED", "PROGRESS"
+            );
+            for j in &jobs {
+                let status = match j.status {
+                    job::JobStatus::Running => "running",
+                    job::JobStatus::Completed => "done",
+                    job::JobStatus::Failed => "failed",
+                };
+                let progress = if j.progress.is_null() {
+                    String::new()
+                } else {
+                    j.progress.to_string()
+                };
+                // Truncate progress for display.
+                let progress = if progress.len() > 60 {
+                    format!("{}...", &progress[..57])
+                } else {
+                    progress
+                };
+                println!(
+                    "{:<36} {:<20} {:<10} {:<24} {}",
+                    j.id,
+                    j.command,
+                    status,
+                    job::format_age(j.started_at),
+                    progress,
+                );
+            }
+            Ok(())
+        }
+        Some(JobsAction::Log { id, tail }) => {
+            let log = job::job_log(&id, tail)?;
+            println!("{log}");
+            Ok(())
+        }
+        Some(JobsAction::Cancel { id }) => job::cancel_job(&id),
+    }
+}
+
+// ──────────────────────────────────────────────────────────────────────
+// Stats
+// ──────────────────────────────────────────────────────────────────────
+
+fn cmd_stats(db_path: &str) -> anyhow::Result<()> {
+    let db = lore_db::LoreDb::open(db_path)?;
+    let total = db.count(None)?;
+    let raw = db.count(Some(lore_core::Stage::Raw))?;
+    let compressed = db.count(Some(lore_core::Stage::Compressed))?;
+    let dreamed = db.count(Some(lore_core::Stage::Dreamed))?;
+    let leveled = db.count(Some(lore_core::Stage::Leveled))?;
+    let embeddings = db.count_embeddings()?;
+
+    println!("lore corpus ({db_path})");
+    println!("───────────────────");
+    println!("  total:      {total}");
+    println!("  raw:        {raw}");
+    println!("  compressed: {compressed}");
+    println!("  dreamed:    {dreamed}");
+    println!("  leveled:    {leveled}");
+    println!("  embeddings: {embeddings}");
+
+    let by_source = db.count_by_source()?;
+    if !by_source.is_empty() {
+        println!();
+        println!("by source:");
+        for (source, count) in &by_source {
+            println!("  {source:<24} {count:>10}");
+        }
+    }
+
+    Ok(())
+}
+
+// ──────────────────────────────────────────────────────────────────────
+// Collect
+// ──────────────────────────────────────────────────────────────────────
+
+fn cmd_collect(
+    db_path: &str,
+    source: &str,
+    limit: Option<usize>,
+    corpus_dir: Option<String>,
+    handle: &mut job::JobHandle,
+) -> anyhow::Result<()> {
+    use lore_collect::Collector;
+
+    let db = lore_db::LoreDb::open(db_path)?;
+
+    let collector: Box<dyn Collector> = match source {
+        "arxiv" => Box::new(lore_collect::ArxivCollector::default()),
+        "import" => match corpus_dir {
+            Some(dir) => Box::new(lore_collect::CorpusImporter::new(dir.into())),
+            None => Box::new(lore_collect::CorpusImporter::default()),
+        },
+        "wikipedia" | "wiki" => match corpus_dir {
+            Some(dir) => Box::new(lore_collect::WikipediaCollector::new(dir.into())),
+            None => Box::new(lore_collect::WikipediaCollector::default()),
+        },
+        "s2orc" | "semantic-scholar" => Box::new(lore_collect::S2orcCollector::default()),
+        "openstax" | "textbooks" => Box::new(lore_collect::OpenstaxCollector::default()),
+        "patent" | "patents" | "uspto" => Box::new(lore_collect::PatentCollector::default()),
+        "fineweb-edu" | "fineweb" => Box::new(lore_collect::FinewebEduCollector::default()),
+        "oeis" => Box::new(lore_collect::OeisCollector::default()),
+        "gutenberg" => Box::new(lore_collect::GutenbergCollector::default()),
+        "github" | "github-cad" => Box::new(lore_collect::GithubCollector::default()),
+        "thingiverse" | "things" => Box::new(lore_collect::ThingiverseCollector::default()),
+        "stackexchange" | "se" => Box::new(lore_collect::StackExchangeCollector::default()),
+        "ocw" | "mit-ocw" | "mit" => Box::new(lore_collect::OcwCollector::default()),
+        "asknature" | "biomimicry" => Box::new(lore_collect::AskNatureCollector::default()),
+        other => anyhow::bail!("unknown source: {other}. supported: arxiv, import, wikipedia, s2orc, openstax, patent, fineweb-edu, oeis, gutenberg, github, thingiverse, stackexchange, ocw, asknature"),
+    };
+
+    handle.update_progress(serde_json::json!({
+        "source": source,
+        "status": "collecting",
+    }));
+
+    let stats = collector.collect(&db, limit)?;
+
+    handle.complete(serde_json::json!({
+        "source": source,
+        "inserted": stats.inserted,
+        "skipped": stats.skipped,
+        "errors": stats.errors,
+    }));
+
+    Ok(())
+}
+
+// ──────────────────────────────────────────────────────────────────────
+// Embed
+// ──────────────────────────────────────────────────────────────────────
+
+fn cmd_embed(
+    db_path: &str,
+    min_quality: Option<f32>,
+    backend: &str,
+    handle: &mut job::JobHandle,
+) -> anyhow::Result<()> {
+    let db = lore_db::LoreDb::open(db_path)?;
+
+    let embedder: Box<dyn lore_embed::Embedder> = match backend {
+        "tei" => Box::new(lore_embed::tei::TeiEmbedder::default_local()),
+        _ => Box::new(lore_embed::ollama::OllamaEmbedder::new()),
+    };
+
+    handle.update_progress(serde_json::json!({
+        "status": "embedding",
+        "backend": backend,
+        "min_quality": min_quality,
+    }));
+
+    let count = lore_embed::pipeline::embed_missing_filtered(&db, embedder.as_ref(), min_quality)?;
+
+    handle.complete(serde_json::json!({ "embedded": count }));
+    Ok(())
+}
+
+// ──────────────────────────────────────────────────────────────────────
+// Filter
+// ──────────────────────────────────────────────────────────────────────
+
+fn cmd_filter(db_path: &str, action: FilterAction) -> anyhow::Result<()> {
+    let db = lore_db::LoreDb::open(db_path)?;
+
+    match action {
+        FilterAction::Quality => {
+            let count = lore_filter::quality::score_all(&db)?;
+            println!("scored {count} articles");
+        }
+        FilterAction::Domains => {
+            let count = lore_filter::domain::classify_all(&db)?;
+            println!("classified {count} articles");
+        }
+        FilterAction::Entities => {
+            let count = lore_filter::entity::extract_all(&db)?;
+            println!("extracted entities from {count} articles");
+        }
+        FilterAction::Dedup { threshold } => {
+            let marked = lore_filter::dedup::dedup_all(&db, threshold)?;
+            println!("marked {marked} duplicate articles");
+        }
+        FilterAction::All => {
+            let q = lore_filter::quality::score_all(&db)?;
+            let d = lore_filter::domain::classify_all(&db)?;
+            let e = lore_filter::entity::extract_all(&db)?;
+            println!("scored {q}, classified {d}, entities from {e} articles");
+        }
+    }
+    Ok(())
+}
+
+// ──────────────────────────────────────────────────────────────────────
+// Link
+// ──────────────────────────────────────────────────────────────────────
+
+fn cmd_link(
+    db_path: &str,
+    threshold: f32,
+    k: usize,
+    handle: &mut job::JobHandle,
+) -> anyhow::Result<()> {
+    let db = lore_db::LoreDb::open(db_path)?;
+    let all = db.all_embeddings()?;
+
+    if all.is_empty() {
+        handle.complete(serde_json::json!({ "error": "no embeddings" }));
+        return Ok(());
+    }
+
+    let total = all.len();
+    let mut link_count = 0u64;
+
+    for (i, (slug_a, emb_a)) in all.iter().enumerate() {
+        let neighbors = lore_embed::similarity::find_nearest(emb_a, &all, k + 1);
+
+        for (slug_b, sim) in neighbors {
+            if &slug_b == slug_a || sim < threshold {
+                continue;
+            }
+            let link = lore_core::ArticleLink {
+                src_slug: slug_a.clone(),
+                dst_slug: slug_b,
+                relation: lore_core::LinkRelation::SeeAlso,
+            };
+            db.insert_link(&link)?;
+            link_count += 1;
+        }
+
+        if (i + 1) % 500 == 0 {
+            handle.update_progress(serde_json::json!({
+                "processed": i + 1,
+                "total": total,
+                "links": link_count,
+            }));
+        }
+    }
+
+    handle.complete(serde_json::json!({
+        "articles": total,
+        "links": link_count,
+    }));
+    Ok(())
+}
+
+// ──────────────────────────────────────────────────────────────────────
+// Synth
+// ──────────────────────────────────────────────────────────────────────
+
+fn cmd_synth(
+    db_path: &str,
+    action: SynthAction,
+    handle: &mut job::JobHandle,
+) -> anyhow::Result<()> {
+    let db = lore_db::LoreDb::open(db_path)?;
+    let llm = lore_synth::llm::ClaudeClient::new(String::new(), String::new())?;
+
+    match action {
+        SynthAction::Compressed { source, limit } => {
+            handle.update_progress(serde_json::json!({
+                "mode": "compressed",
+                "limit": limit,
+            }));
+            let count = lore_synth::synth::synthesize_compressed(
+                &db,
+                &llm,
+                source.as_deref(),
+                limit,
+            )?;
+            handle.complete(serde_json::json!({
+                "mode": "compressed",
+                "generated": count,
+            }));
+        }
+        SynthAction::Dreamed { limit } => {
+            handle.update_progress(serde_json::json!({
+                "mode": "dreamed",
+                "limit": limit,
+            }));
+            let count = lore_synth::synth::synthesize_dreamed(&db, &llm, limit)?;
+            handle.complete(serde_json::json!({
+                "mode": "dreamed",
+                "generated": count,
+            }));
+        }
+        SynthAction::Leveled { limit } => {
+            handle.update_progress(serde_json::json!({
+                "mode": "leveled",
+                "limit": limit,
+            }));
+            let count = lore_synth::synth::synthesize_leveled(&db, &llm, limit)?;
+            handle.complete(serde_json::json!({
+                "mode": "leveled",
+                "generated": count,
+            }));
+        }
+    }
+    Ok(())
+}
+
+// ──────────────────────────────────────────────────────────────────────
+// Export
+// ──────────────────────────────────────────────────────────────────────
+
+fn cmd_export(
+    db_path: &str,
+    format: &str,
+    output: &str,
+    min_quality: Option<f32>,
+    stages: Option<String>,
+    bpe_path: &str,
+) -> anyhow::Result<()> {
+    let db = lore_db::LoreDb::open(db_path)?;
+    let stage_list = parse_stages(stages.as_deref())?;
+
+    match format {
+        "gtok" => export_gtok(&db, output, &stage_list, min_quality, bpe_path)?,
+        "corpus" => export_corpus_dir(&db, output, &stage_list, min_quality)?,
+        "jsonl" | "txt" => {
+            let articles = db.iter_articles_by_stage(&stage_list, min_quality)?;
+            if articles.is_empty() {
+                println!("no articles match the filter");
+                return Ok(());
+            }
+            println!("exporting {} articles as {format} to {output}...", articles.len());
+            match format {
+                "jsonl" => export_jsonl(&articles, output)?,
+                "txt" => export_txt(&articles, output)?,
+                _ => unreachable!(),
+            }
+        }
+        other => anyhow::bail!("unknown format: {other}. supported: gtok, corpus, jsonl, txt"),
+    }
+
+    println!("done");
+    Ok(())
+}
+
+fn parse_stages(input: Option<&str>) -> anyhow::Result<Vec<lore_core::Stage>> {
+    match input {
+        None => Ok(vec![
+            lore_core::Stage::Raw,
+            lore_core::Stage::Compressed,
+            lore_core::Stage::Dreamed,
+            lore_core::Stage::Leveled,
+        ]),
+        Some(s) => {
+            let mut stages = Vec::new();
+            for name in s.split(',') {
+                let stage = match name.trim() {
+                    "raw" => lore_core::Stage::Raw,
+                    "compressed" => lore_core::Stage::Compressed,
+                    "dreamed" => lore_core::Stage::Dreamed,
+                    "leveled" => lore_core::Stage::Leveled,
+                    other => anyhow::bail!("unknown stage: {other}"),
+                };
+                stages.push(stage);
+            }
+            Ok(stages)
+        }
+    }
+}
+
+fn export_gtok(
+    db: &lore_db::LoreDb,
+    output: &str,
+    stages: &[lore_core::Stage],
+    min_quality: Option<f32>,
+    bpe_path: &str,
+) -> anyhow::Result<()> {
+    use std::io::{Seek, SeekFrom, Write};
+
+    // Expand ~ in bpe_path
+    let expanded = if bpe_path.starts_with("~/") {
+        std::env::var("HOME")
+            .map(|h| format!("{h}/{}", &bpe_path[2..]))
+            .unwrap_or_else(|_| bpe_path.to_string())
+    } else {
+        bpe_path.to_string()
+    };
+
+    // Load trained BPE tokenizer
+    let json = std::fs::read_to_string(&expanded)
+        .map_err(|e| anyhow::anyhow!("failed to read BPE tokenizer at {expanded}: {e}"))?;
+    let bpe: gaia_tokenizer::bpe::BpeTokenizer = serde_json::from_str(&json)
+        .map_err(|e| anyhow::anyhow!("failed to parse BPE tokenizer: {e}"))?;
+    let tokenizer = gaia_tokenizer::GaiaTokenizer::with_bpe(bpe);
+    let bpe_vocab = tokenizer.bpe().vocab_size() as u32;
+
+    println!(
+        "loaded BPE tokenizer ({} merges) from {expanded}",
+        bpe_vocab.saturating_sub(256)
+    );
+
+    use rayon::prelude::*;
+
+    // GTOK v2 header: "GTOK" + version(u32) + bpe_vocab(u32) + token_count(u64) = 20 bytes
+    let file = std::fs::File::create(output)?;
+    let mut writer = std::io::BufWriter::with_capacity(8 * 1024 * 1024, file);
+    writer.write_all(b"GTOK")?;
+    writer.write_all(&2u32.to_le_bytes())?;
+    writer.write_all(&bpe_vocab.to_le_bytes())?;
+    writer.write_all(&0u64.to_le_bytes())?; // placeholder, filled at end
+
+    let mut total_tokens: u64 = 0;
+    let mut article_count: u64 = 0;
+    let t0 = std::time::Instant::now();
+    let batch_size = 10_000;
+    let mut last_rowid: i64 = 0;
+
+    loop {
+        // Fetch batch from SQLite using fast rowid cursor
+        let (bodies, new_rowid) = db.fetch_article_bodies_batch(
+            stages,
+            min_quality,
+            last_rowid,
+            batch_size,
+        )?;
+
+        if bodies.is_empty() {
+            break;
+        }
+
+        last_rowid = new_rowid;
+
+        // Parallel tokenize with rayon
+        // Cap body at 500KB to avoid pathological BPE merge loops on huge articles
+        let tokenized: Vec<Vec<u32>> = bodies
+            .par_iter()
+            .filter_map(|body| {
+                let body = body.trim();
+                if body.is_empty() {
+                    return None;
+                }
+                let body = if body.len() > 500_000 {
+                    &body[..body.floor_char_boundary(500_000)]
+                } else {
+                    body
+                };
+                let mut toks = Vec::with_capacity(body.len() / 3);
+                toks.push(gaia_tokenizer::special::BOS);
+                toks.extend(tokenizer.encode(body));
+                toks.push(gaia_tokenizer::special::EOS);
+                Some(toks)
+            })
+            .collect();
+
+        // Write batch to disk
+        for toks in &tokenized {
+            let buf = unsafe {
+                std::slice::from_raw_parts(toks.as_ptr() as *const u8, toks.len() * 4)
+            };
+            writer.write_all(buf)?;
+            total_tokens += toks.len() as u64;
+        }
+
+        article_count += tokenized.len() as u64;
+
+        let elapsed = t0.elapsed().as_secs_f64();
+        let rate = article_count as f64 / elapsed;
+        eprintln!(
+            "  {} articles | {:.2}B tokens | {:.0} articles/s | ETA {:.0}m",
+            article_count,
+            total_tokens as f64 / 1e9,
+            rate,
+            // rough ETA based on 10M total
+            (10_000_000.0 - article_count as f64) / rate / 60.0,
+        );
+    }
+
+    // Flush BufWriter, get inner file back for seek
+    let mut file = writer.into_inner()?;
+    file.seek(SeekFrom::Start(12))?;
+    file.write_all(&total_tokens.to_le_bytes())?;
+    file.sync_all()?;
+
+    let file_mb = (20 + total_tokens * 4) as f64 / (1024.0 * 1024.0);
+    println!(
+        "exported {} articles → {:.2}B tokens ({:.0} MB) in {:.1}s",
+        article_count,
+        total_tokens as f64 / 1e9,
+        file_mb,
+        t0.elapsed().as_secs_f64(),
+    );
+    Ok(())
+}
+
+fn export_corpus_dir(
+    db: &lore_db::LoreDb,
+    output: &str,
+    stages: &[lore_core::Stage],
+    min_quality: Option<f32>,
+) -> anyhow::Result<()> {
+    use std::io::Write;
+
+    std::fs::create_dir_all(output)?;
+
+    let t0 = std::time::Instant::now();
+    let batch_size = 10_000;
+    let mut last_rowid: i64 = 0;
+    let mut count: u64 = 0;
+    let mut bytes: u64 = 0;
+
+    loop {
+        let (bodies, new_rowid) = db.fetch_article_bodies_batch(
+            stages, min_quality, last_rowid, batch_size,
+        )?;
+        if bodies.is_empty() {
+            break;
+        }
+        last_rowid = new_rowid;
+
+        for body in &bodies {
+            let body = body.trim();
+            if body.is_empty() {
+                continue;
+            }
+            // Shard into subdirectories (1000 files each)
+            let shard = count / 1000;
+            let shard_dir = format!("{output}/{shard:06}");
+            if count % 1000 == 0 {
+                std::fs::create_dir_all(&shard_dir)?;
+            }
+            let path = format!("{shard_dir}/{count:010}.txt");
+            let mut f = std::fs::File::create(&path)?;
+            f.write_all(body.as_bytes())?;
+            bytes += body.len() as u64;
+            count += 1;
+        }
+
+        let elapsed = t0.elapsed().as_secs_f64();
+        let rate = count as f64 / elapsed;
+        eprintln!(
+            "  {} files | {:.1} GB | {:.0} files/s | ETA {:.0}m",
+            count,
+            bytes as f64 / 1e9,
+            rate,
+            (10_000_000.0 - count as f64) / rate / 60.0,
+        );
+    }
+
+    println!(
+        "exported {} articles ({:.1} GB) to {output}/ in {:.0}s",
+        count,
+        bytes as f64 / 1e9,
+        t0.elapsed().as_secs_f64(),
+    );
+    println!("gaia can tokenize this directory directly via load_text_corpus()");
+    Ok(())
+}
+
+fn export_jsonl(articles: &[lore_core::Article], output: &str) -> anyhow::Result<()> {
+    use std::io::Write;
+    let file = std::fs::File::create(output)?;
+    let mut writer = std::io::BufWriter::new(file);
+
+    for article in articles {
+        serde_json::to_writer(&mut writer, article)?;
+        writeln!(writer)?;
+    }
+    Ok(())
+}
+
+fn export_txt(articles: &[lore_core::Article], output: &str) -> anyhow::Result<()> {
+    use std::io::Write;
+    let file = std::fs::File::create(output)?;
+    let mut writer = std::io::BufWriter::new(file);
+
+    for article in articles {
+        writeln!(writer, "--- {} ---", article.slug)?;
+        writeln!(writer, "{}", article.body)?;
+        writeln!(writer)?;
+    }
+    Ok(())
+}
+
+// ──────────────────────────────────────────────────────────────────────
+// Serve
+// ──────────────────────────────────────────────────────────────────────
+
+fn cmd_serve(db_path: &str, port: u16, handle: &mut job::JobHandle) -> anyhow::Result<()> {
+    handle.update_progress(serde_json::json!({ "port": port }));
+    let rt = tokio::runtime::Runtime::new()?;
+    rt.block_on(lore_web::server::serve(db_path.to_string(), port))
+}
+
+// ──────────────────────────────────────────────────────────────────────
+// Publish
+// ──────────────────────────────────────────────────────────────────────
+
+fn cmd_publish(db_path: &str, output: &str) -> anyhow::Result<()> {
+    let stats = lore_web::publish::publish(db_path, output)?;
+    println!(
+        "published {} articles ({} bytes) to {output}",
+        stats.articles, stats.bytes
+    );
+    Ok(())
+}
