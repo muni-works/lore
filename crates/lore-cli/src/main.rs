@@ -358,7 +358,8 @@ fn cmd_collect(
         "stackexchange" | "se" => Box::new(lore_collect::StackExchangeCollector::default()),
         "ocw" | "mit-ocw" | "mit" => Box::new(lore_collect::OcwCollector::default()),
         "asknature" | "biomimicry" => Box::new(lore_collect::AskNatureCollector::default()),
-        other => anyhow::bail!("unknown source: {other}. supported: arxiv, import, wikipedia, s2orc, openstax, patent, fineweb-edu, oeis, gutenberg, github, thingiverse, stackexchange, ocw, asknature"),
+        "redpajama-arxiv" | "redpajama" | "rp-arxiv" => Box::new(lore_collect::RedPajamaArxivCollector::default()),
+        other => anyhow::bail!("unknown source: {other}. supported: arxiv, redpajama-arxiv, import, wikipedia, s2orc, openstax, patent, fineweb-edu, oeis, gutenberg, github, thingiverse, stackexchange, ocw, asknature"),
     };
 
     handle.update_progress(serde_json::json!({
