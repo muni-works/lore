@@ -1,11 +1,11 @@
 //! RedPajama arXiv full-text collector.
 //!
-//! Downloads full paper text from the RedPajama-Data-1T arXiv subset on
-//! HuggingFace. These are 1.5M papers (~28B tokens) already cleaned from
-//! LaTeX source — no conversion needed.
+//! Downloads full paper text from the RedPajama-Data-1T arXiv subset.
+//! 99 JSONL files (~810MB each, ~80GB total) hosted on data.together.xyz,
+//! containing 1.5M papers (~28B tokens) already cleaned from LaTeX source.
 //!
-//! Uses the HF Hub file listing + streaming download rather than the rows API,
-//! since the dataset is too large for row-level access.
+//! The file URL list is fetched from HuggingFace, then each file is
+//! streamed directly from Together's CDN (no auth required).
 
 use std::io::{BufRead, BufReader};
 
@@ -17,10 +17,8 @@ use tracing::{info, instrument, warn};
 use crate::clean;
 use crate::{CollectStats, Collector};
 
-const HF_API: &str = "https://huggingface.co/api/datasets";
-const HF_RESOLVE: &str = "https://huggingface.co/datasets";
-const DATASET: &str = "togethercomputer/RedPajama-Data-1T";
-const SUBSET_PATH: &str = "arxiv";
+/// HuggingFace URL list for the arxiv subset of RedPajama-Data-1T.
+const URLS_FILE: &str = "https://huggingface.co/datasets/togethercomputer/RedPajama-Data-1T/resolve/main/urls/arxiv.txt";
 
 /// Minimum text length (chars) to accept a paper.
 const MIN_TEXT_LEN: usize = 500;
@@ -30,21 +28,6 @@ const MAX_TEXT_LEN: usize = 200_000;
 
 /// Commit between DB transactions every N articles.
 const COMMIT_INTERVAL: usize = 1000;
-
-/// Delay between file downloads (ms).
-const DOWNLOAD_DELAY_MS: u64 = 500;
-
-#[derive(Debug, serde::Deserialize)]
-#[allow(dead_code)]
-struct HfTreeEntry {
-    #[serde(rename = "rfilename")]
-    path: Option<String>,
-    #[serde(rename = "type")]
-    entry_type: Option<String>,
-    // Some responses use different field names
-    oid: Option<String>,
-    size: Option<u64>,
-}
 
 #[derive(Debug, serde::Deserialize)]
 struct RedPajamaRecord {
@@ -60,7 +43,7 @@ struct RedPajamaMeta {
 }
 
 pub struct RedPajamaArxivCollector {
-    /// Optional HuggingFace API token.
+    /// Optional HuggingFace API token (used for URL list fetch only).
     pub hf_token: Option<String>,
 }
 
@@ -81,49 +64,43 @@ impl Collector for RedPajamaArxivCollector {
     fn collect(&self, db: &lore_db::LoreDb, limit: Option<usize>) -> Result<CollectStats> {
         let max_articles = limit.unwrap_or(500_000);
         let client = reqwest::blocking::Client::builder()
-            .timeout(std::time::Duration::from_secs(300))
+            .timeout(std::time::Duration::from_secs(600))
             .build()?;
 
         info!("collecting up to {max_articles} arXiv papers from RedPajama-Data-1T");
 
-        // Step 1: List files in the arxiv subset
-        let files = self.list_arxiv_files(&client)?;
-        info!("found {} arxiv data files", files.len());
+        // Step 1: Fetch the URL list from HuggingFace
+        let urls = self.fetch_url_list(&client)?;
+        info!("found {} arxiv JSONL files", urls.len());
 
-        if files.is_empty() {
-            anyhow::bail!("no arxiv files found in RedPajama dataset — check HF_TOKEN");
+        if urls.is_empty() {
+            anyhow::bail!("no arxiv URLs found in RedPajama URL list");
         }
 
         let mut stats = CollectStats::default();
-        let conn = db.conn();
         let t0 = std::time::Instant::now();
 
-        // Step 2: Download and process each file
-        for (file_idx, filename) in files.iter().enumerate() {
+        // Step 2: Stream and process each file
+        for (file_idx, url) in urls.iter().enumerate() {
             if stats.inserted >= max_articles {
                 break;
             }
 
+            let filename = url.rsplit('/').next().unwrap_or("unknown");
             info!(
                 "processing file {}/{}: {filename}",
                 file_idx + 1,
-                files.len()
+                urls.len()
             );
 
-            conn.execute_batch("BEGIN")?;
-
-            match self.process_file(&client, filename, db, &mut stats, max_articles) {
+            match self.process_url(&client, url, db, &mut stats, max_articles) {
                 Ok(()) => {}
                 Err(e) => {
                     warn!("error processing {filename}: {e}");
                     stats.errors += 1;
-                    // Try to commit what we have
-                    conn.execute_batch("COMMIT").ok();
                     continue;
                 }
             }
-
-            conn.execute_batch("COMMIT")?;
 
             let elapsed = t0.elapsed().as_secs_f64();
             let rate = stats.inserted as f64 / elapsed;
@@ -134,11 +111,8 @@ impl Collector for RedPajamaArxivCollector {
                 stats.errors,
                 rate,
                 file_idx + 1,
-                files.len(),
+                urls.len(),
             );
-
-            // Brief delay between file downloads
-            std::thread::sleep(std::time::Duration::from_millis(DOWNLOAD_DELAY_MS));
         }
 
         info!(
@@ -154,75 +128,50 @@ impl Collector for RedPajamaArxivCollector {
 }
 
 impl RedPajamaArxivCollector {
-    /// List JSONL files in the arxiv subset of the dataset.
-    fn list_arxiv_files(&self, client: &reqwest::blocking::Client) -> Result<Vec<String>> {
-        let url = format!("{HF_API}/{DATASET}/tree/main/{SUBSET_PATH}");
-
-        let mut req = client.get(&url);
+    /// Fetch the list of JSONL file URLs from HuggingFace.
+    fn fetch_url_list(&self, client: &reqwest::blocking::Client) -> Result<Vec<String>> {
+        let mut req = client.get(URLS_FILE);
         if let Some(ref token) = self.hf_token {
             req = req.header("Authorization", format!("Bearer {token}"));
         }
 
-        let resp = req.send().context("failed to list HF dataset files")?;
+        let resp = req.send().context("failed to fetch URL list from HuggingFace")?;
 
         if !resp.status().is_success() {
             let status = resp.status();
-            let body = resp.text().unwrap_or_default();
-            anyhow::bail!("HF API returned {status}: {body}");
+            anyhow::bail!("HF returned {status} fetching URL list");
         }
 
-        let entries: Vec<HfTreeEntry> = resp.json().context("failed to parse file listing")?;
-
-        let files: Vec<String> = entries
-            .into_iter()
-            .filter_map(|e| {
-                let path = e.path.or_else(|| e.oid.clone())?;
-                let is_file = e.entry_type.as_deref() != Some("directory");
-                if is_file && (path.ends_with(".jsonl") || path.ends_with(".jsonl.zst")) {
-                    Some(path)
-                } else {
-                    None
-                }
-            })
+        let text = resp.text()?;
+        let urls: Vec<String> = text
+            .lines()
+            .map(|l| l.trim().to_string())
+            .filter(|l| !l.is_empty() && l.starts_with("http"))
             .collect();
 
-        Ok(files)
+        Ok(urls)
     }
 
-    /// Download and process a single JSONL file, inserting articles into the DB.
-    fn process_file(
+    /// Stream a JSONL file from a URL and insert articles into the DB.
+    fn process_url(
         &self,
         client: &reqwest::blocking::Client,
-        filename: &str,
+        url: &str,
         db: &lore_db::LoreDb,
         stats: &mut CollectStats,
         max_articles: usize,
     ) -> Result<()> {
-        let url = format!("{HF_RESOLVE}/{DATASET}/resolve/main/{SUBSET_PATH}/{filename}");
-
-        let mut req = client.get(&url);
-        if let Some(ref token) = self.hf_token {
-            req = req.header("Authorization", format!("Bearer {token}"));
-        }
-
-        let resp = req.send().context("download failed")?;
+        let resp = client
+            .get(url)
+            .send()
+            .context("download failed")?;
 
         if !resp.status().is_success() {
             anyhow::bail!("HTTP {}", resp.status());
         }
 
-        if filename.ends_with(".zst") {
-            // zstd-compressed JSONL
-            let decoder = zstd::stream::Decoder::new(resp)?;
-            let reader = BufReader::with_capacity(1024 * 1024, decoder);
-            self.process_lines(reader, db, stats, max_articles)?;
-        } else {
-            // Plain JSONL
-            let reader = BufReader::with_capacity(1024 * 1024, resp);
-            self.process_lines(reader, db, stats, max_articles)?;
-        }
-
-        Ok(())
+        let reader = BufReader::with_capacity(4 * 1024 * 1024, resp);
+        self.process_lines(reader, db, stats, max_articles)
     }
 
     /// Process JSONL lines from a reader.
@@ -234,6 +183,7 @@ impl RedPajamaArxivCollector {
         max_articles: usize,
     ) -> Result<()> {
         let conn = db.conn();
+        conn.execute_batch("BEGIN")?;
         let mut batch = 0usize;
 
         for line in reader.lines() {
@@ -352,6 +302,7 @@ impl RedPajamaArxivCollector {
             }
         }
 
+        conn.execute_batch("COMMIT")?;
         Ok(())
     }
 }
