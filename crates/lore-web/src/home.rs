@@ -1,6 +1,6 @@
-//! Landing page: a search box whose placeholder cycles through real leveled
-//! articles (shown at each reading level), live title suggestions while
-//! typing, and one article of the day below the fold.
+//! Landing page: a statement, one real leveled article shown at each reading
+//! level in turn, and one article of the day. Also the title suggestions the
+//! header search shows on every page.
 
 use anyhow::Result;
 use rusqlite::{params, OptionalExtension};
@@ -104,9 +104,17 @@ fn lead(body: &str, max: usize) -> String {
     if plain.chars().count() <= max {
         return plain;
     }
+    // No ellipses: stop at the last whole sentence that fits, else at a clause, else at a word.
     let cut: String = plain.chars().take(max).collect();
-    let end = cut.rfind(' ').unwrap_or(cut.len());
-    format!("{}…", cut[..end].trim_end_matches([',', ';', ':', ' ']))
+    if let Some(end) = cut.rfind(". ").filter(|e| *e >= 40) {
+        return cut[..=end].to_string();
+    }
+    let end = cut
+        .rfind([',', ';', ':'])
+        .filter(|e| *e >= max / 2)
+        .or_else(|| cut.rfind(' '))
+        .unwrap_or(cut.len());
+    cut[..end].trim_end_matches([',', ';', ':', ' ']).to_string()
 }
 
 fn title_body(db: &lore_db::LoreDb, slug: &str) -> Result<Option<(String, String)>> {
@@ -198,7 +206,6 @@ fn fmt_count(n: u64) -> String {
     }
 }
 
-const ICON_SEARCH: &str = r#"<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>"#;
 
 /// The `<main>` for the landing page.
 pub fn render_main(db: &lore_db::LoreDb, idx: &HomeIndex, total: u64) -> Result<String> {
@@ -223,43 +230,47 @@ pub fn render_main(db: &lore_db::LoreDb, idx: &HomeIndex, total: u64) -> Result<
     };
 
     let demo_json = serde_json::to_string(&demos)?.replace("</", "<\\/");
-    let (first_title, first_label, first_lead) = demos
-        .first()
-        .map(|d| (d.title.as_str(), d.levels[0].0.as_str(), d.levels[0].1.as_str()))
-        .unwrap_or(("Search anything", "", ""));
-    let dots: String = demos
-        .first()
-        .map(|d| {
-            (0..d.levels.len())
-                .map(|i| if i == 0 { r#"<i class="on"></i>"# } else { "<i></i>" })
-                .collect()
-        })
-        .unwrap_or_default();
-    let demo_html = if demos.is_empty() {
-        String::new()
-    } else {
-        format!(
-            r#"<a class="demo" id="demo" href="/article/{slug}" aria-hidden="true" tabindex="-1">
-<span class="demo-head"><span class="demo-level" id="demo-level">{label}</span><span class="demo-dots" id="demo-dots">{dots}</span></span>
-<span class="demo-text" id="demo-text">{lead}</span>
-</a>"#,
-            slug = esc(&demos[0].slug),
-            label = esc(first_label),
-            lead = esc(first_lead),
-        )
-    };
-
-    let daily_html = match today {
+    let demo_html = match demos.first() {
+        None => String::new(),
         Some(d) => {
             let levels: String = d
                 .levels
                 .iter()
-                .map(|(label, slug)| format!(r#"<a href="/article/{}">{label}</a>"#, esc(slug)))
-                .collect::<Vec<_>>()
-                .join(r#"<span class="dot">·</span>"#);
+                .enumerate()
+                .map(|(i, (label, _))| {
+                    let tag = if i == 0 { "b" } else { "span" };
+                    format!(" · <{tag}>{}</{tag}>", esc(&label.to_lowercase()))
+                })
+                .collect();
+            format!(
+                r#"<a class="demo" id="demo" href="/article/{slug}">
+<span class="demo-head" id="demo-head">{title}{levels}</span>
+<span class="demo-text" id="demo-text">{lead}</span>
+</a>"#,
+                slug = esc(&d.slug),
+                title = esc(&d.title),
+                lead = esc(&d.levels[0].1),
+            )
+        }
+    };
+
+    let daily_html = match today {
+        Some(d) => {
+            let links: Vec<String> = d
+                .levels
+                .iter()
+                .map(|(label, slug)| {
+                    format!(r#"<a class="ulink" href="/article/{}">{}</a>"#, esc(slug), label.to_lowercase())
+                })
+                .collect();
+            // "original, core or intro"
+            let levels = match links.split_last() {
+                Some((last, rest)) if !rest.is_empty() => format!("{} or {last}", rest.join(", ")),
+                _ => links.concat(),
+            };
             format!(
                 r#"<section class="daily">
-<p class="daily-date">Today · {date}</p>
+<p class="meta">Today, {date}</p>
 <h2 class="daily-title"><a href="/article/{slug}">{title}</a></h2>
 <p class="daily-lead">{lead}</p>
 <p class="daily-levels">Read at {levels}</p>
@@ -274,20 +285,13 @@ pub fn render_main(db: &lore_db::LoreDb, idx: &HomeIndex, total: u64) -> Result<
     };
 
     Ok(format!(
-        r#"<main class="home">
-<section class="hero">
-<h1 class="home-mark">lore</h1>
-<form class="search big" action="/search" role="search">{ICON_SEARCH}<input id="home-q" name="q" placeholder="{placeholder}" aria-label="Search" autofocus autocomplete="off" spellcheck="false"><kbd>/</kbd></form>
-<div class="under">
+        r#"<main class="page home"><div class="col">
+<h1 class="display">Everything worth knowing.<br><span class="dim">At the level you need it.</span></h1>
 {demo_html}
-<ol class="suggest" id="suggest" hidden></ol>
-</div>
-</section>
 {daily_html}
-<footer class="home-foot">{total} articles<span class="dot">·</span>{compressed} distilled<span class="dot">·</span>{leveled} leveled</footer>
+<p class="chips"><span class="chip">{total} articles</span><span class="chip">{compressed} distilled</span><span class="chip">{leveled} leveled</span></p>
 <script type="application/json" id="demo-data">{demo_json}</script>
-</main>"#,
-        placeholder = esc(first_title),
+</div></main>"#,
         total = fmt_count(total),
         compressed = fmt_count(idx.compressed),
         leveled = fmt_count(idx.leveled),
@@ -403,8 +407,10 @@ mod tests {
         let body = "## Title\n\nWhen *Joey* released it, he was still a teenager living in Brooklyn and uploading music.\n\nMore.";
         let l = lead(body, 60);
         assert!(l.starts_with("When Joey released"));
-        assert!(l.ends_with('…'));
-        assert!(l.chars().count() <= 61);
+        assert!(!l.contains('…'));
+        assert!(l.chars().count() <= 60);
+        let two = "The first sentence is here and it is long enough. The second one runs on past the limit for sure.";
+        assert_eq!(lead(two, 70), "The first sentence is here and it is long enough.");
     }
 
     #[test]

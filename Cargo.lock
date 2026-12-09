@@ -1440,6 +1440,7 @@ dependencies = [
  "lore-core",
  "lore-db",
  "reqwest",
+ "rusqlite",
  "serde",
  "serde_json",
  "tokio",
