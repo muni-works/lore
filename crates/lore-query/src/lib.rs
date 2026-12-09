@@ -362,7 +362,7 @@ impl Lore {
                 }
             }
         };
-        let Some(article) = self.with_db(|db| db.get_article(&slug))? else {
+        let Some(article) = self.article(&slug)? else {
             return Ok(None);
         };
         let base = self.levels.base(&article.slug).to_string();
@@ -374,7 +374,7 @@ impl Lore {
             .unwrap_or(Level::Original);
         let related = self.related_for(&base, &levels)?;
         let display_title = if base != article.slug {
-            self.with_db(|db| db.get_article(&base))?
+            self.article(&base)?
                 .map(|p| p.title)
                 .unwrap_or_else(|| clean_title(&article.title).to_string())
         } else {
@@ -391,8 +391,15 @@ impl Lore {
     }
 
     /// Raw article row, no extras (what `/api/article` serves).
+    /// ID-like titles are replaced with the body's first line.
     pub fn article(&self, slug: &str) -> Result<Option<Article>> {
-        self.with_db(|db| db.get_article(slug))
+        let mut a = self.with_db(|db| db.get_article(slug))?;
+        if let Some(a) = a.as_mut() {
+            if let Some(t) = lore_core::title_from_body(&a.title, &a.body) {
+                a.title = t;
+            }
+        }
+        Ok(a)
     }
 
     /// Linked articles, topped up with semantic neighbours, for any version of an article.
@@ -492,6 +499,30 @@ pub fn clean_title(t: &str) -> &str {
     t
 }
 
+/// Stored title, or the body's first line when the stored one is an ID
+/// (OpenAlex `W…`, patent numbers). One primary-key lookup, only for ID titles.
+fn readable_title(db: &LoreDb, slug: &str, title: String) -> Result<String> {
+    if !lore_core::title_is_id(&title) {
+        return Ok(title);
+    }
+    let head: Option<String> = db
+        .conn()
+        .prepare_cached("SELECT substr(body, 1, 400) FROM articles WHERE slug = ?1")?
+        .query_row(params![slug], |r| r.get(0))
+        .optional()?;
+    Ok(head
+        .and_then(|b| lore_core::title_from_body(&title, &b))
+        .unwrap_or(title))
+}
+
+fn fix_titles(db: &LoreDb, hits: &mut [Hit]) -> Result<()> {
+    for h in hits {
+        let t = std::mem::take(&mut h.title);
+        h.title = readable_title(db, &h.slug, t)?;
+    }
+    Ok(())
+}
+
 fn parse_domains(s: &str) -> Vec<String> {
     serde_json::from_str(s).unwrap_or_default()
 }
@@ -557,6 +588,7 @@ pub fn fts_search(db: &LoreDb, q: &str, limit: usize) -> Result<Vec<Hit>> {
         }
     }
     hits.truncate(limit);
+    fix_titles(db, &mut hits)?;
     Ok(hits)
 }
 
@@ -580,6 +612,7 @@ pub fn hits_by_rowid(db: &LoreDb, ids: &[u32]) -> Result<Vec<Hit>> {
             .optional()?;
         out.extend(row);
     }
+    fix_titles(db, &mut out)?;
     Ok(out)
 }
 
@@ -632,6 +665,7 @@ fn links(db: &LoreDb, slug: &str, skip: &[&str]) -> Result<Related> {
             continue;
         }
         let title: String = r.get(1)?;
+        let title = readable_title(db, &other, title)?;
         items.push((other, title));
     }
     let total = items.len();

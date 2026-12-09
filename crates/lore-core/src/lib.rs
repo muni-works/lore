@@ -138,6 +138,33 @@ impl Article {
     }
 }
 
+/// True for titles that are really identifiers (`W2033442379`, `7034926`,
+/// `2108.09675v1`): no spaces, and mostly digits. Bulk imports keyed by
+/// filename get these; the real title is usually the body's first line.
+pub fn title_is_id(title: &str) -> bool {
+    let t = title.trim();
+    let n = t.chars().count();
+    let digits = t.chars().filter(char::is_ascii_digit).count();
+    // pure numbers of 4 digits or fewer are years ("1984"), real titles
+    if digits == n && n <= 4 {
+        return false;
+    }
+    n > 0 && n <= 32 && !t.contains(char::is_whitespace) && digits * 2 >= n
+}
+
+/// A readable title for an article whose stored title is an identifier:
+/// the body's first non-empty line, if it looks like a title. `None` when the
+/// stored title is fine or the body has nothing better.
+pub fn title_from_body(title: &str, body: &str) -> Option<String> {
+    if !title_is_id(title) {
+        return None;
+    }
+    let line = body.lines().map(str::trim).find(|l| !l.is_empty())?;
+    let line = line.trim_start_matches('#').trim();
+    let n = line.chars().count();
+    (3..=200).contains(&n).then(|| line.to_string()).filter(|l| !title_is_id(l))
+}
+
 /// A named entity extracted from articles.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Entity {
@@ -296,5 +323,33 @@ mod license_tests {
         assert_eq!(split_for("x", 1.0), "val");
         let val = (0..10_000).filter(|i| split_for(&i.to_string(), 0.05) == "val").count();
         assert!((300..700).contains(&val), "{val}");
+    }
+}
+
+#[cfg(test)]
+mod title_tests {
+    use super::*;
+
+    #[test]
+    fn ids() {
+        for t in ["W2033442379", "7034926", "2108.09675v1", "a126972"] {
+            assert!(title_is_id(t), "{t}");
+        }
+        for t in ["Entropy", "General Relativity", "C++", "1984", "H2O", "2006"] {
+            assert!(!title_is_id(t), "{t}");
+        }
+    }
+
+    #[test]
+    fn from_body() {
+        let body = "\nLIGO and the Detection of Gravitational Waves\n\nThe idea of…";
+        assert_eq!(
+            title_from_body("W2033442379", body).as_deref(),
+            Some("LIGO and the Detection of Gravitational Waves")
+        );
+        assert_eq!(title_from_body("Entropy", body), None);
+        assert_eq!(title_from_body("W1", "# Heading\nx").as_deref(), Some("Heading"));
+        assert_eq!(title_from_body("W1", &"x".repeat(300)), None);
+        assert_eq!(title_from_body("W1", "12345\nbody"), None);
     }
 }
