@@ -164,23 +164,109 @@ enum FilterAction {
 
 #[derive(Subcommand)]
 enum SynthAction {
-    /// Generate compressed (NREM) rewrites.
+    /// Generate compressed (Core) rewrites: `<parent>-compressed`.
     Compressed {
-        #[arg(long)]
-        source: Option<String>,
-        #[arg(long, default_value = "100")]
-        limit: usize,
+        #[command(flatten)]
+        run: SynthRunArgs,
+        #[command(flatten)]
+        llm: SynthLlmArgs,
     },
     /// Generate cross-domain dreamed articles.
     Dreamed {
         #[arg(long, default_value = "100")]
         limit: usize,
+        #[command(flatten)]
+        llm: SynthLlmArgs,
     },
-    /// Generate multi-level complexity rewrites.
+    /// Generate intro/intermediate/expert rewrites: `<parent>-intro` etc.
     Leveled {
-        #[arg(long, default_value = "100")]
-        limit: usize,
+        #[command(flatten)]
+        run: SynthRunArgs,
+        #[command(flatten)]
+        llm: SynthLlmArgs,
     },
+}
+
+/// Which parents to rewrite: raw articles, best `quality` first.
+#[derive(clap::Args)]
+struct SynthRunArgs {
+    /// Only parents from this source (wikipedia, stackexchange, ...).
+    #[arg(long)]
+    source: Option<String>,
+    /// Only parents with quality >= this.
+    #[arg(long, default_value = "0.5")]
+    min_quality: f32,
+    /// Max parents to give new children this run.
+    #[arg(long, default_value = "100")]
+    limit: usize,
+    /// Parallel requests in flight.
+    #[arg(long, default_value = "4")]
+    concurrency: usize,
+    /// Cut parent bodies to this many chars before prompting.
+    #[arg(long, default_value = "12000")]
+    max_input_chars: usize,
+}
+
+/// Generation backend. The bearer key is read from LORE_SYNTH_KEY, never a flag.
+#[derive(clap::Args)]
+struct SynthLlmArgs {
+    /// "openai" (any /v1/chat/completions server, e.g. tang-llm serve) or "claude".
+    #[arg(long, default_value = "openai")]
+    backend: String,
+    /// Chat server base URL [env: LORE_SYNTH_URL, default http://127.0.0.1:8911].
+    #[arg(long)]
+    url: Option<String>,
+    /// Model name sent in the request [env: LORE_SYNTH_MODEL]; empty = server default.
+    #[arg(long)]
+    model: Option<String>,
+    /// max_tokens per child; a completion that hits it is discarded, not written.
+    #[arg(long, default_value = "2048")]
+    max_tokens: u32,
+    #[arg(long, default_value = "0.7")]
+    temperature: f32,
+    /// Per-request timeout in seconds (requests queue behind other work on a shared GPU).
+    #[arg(long, default_value = "900")]
+    timeout: u64,
+}
+
+impl SynthLlmArgs {
+    fn client(&self) -> anyhow::Result<Box<dyn lore_synth::llm::LlmClient>> {
+        let env = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
+        match self.backend.as_str() {
+            "openai" => {
+                let url = self.url.clone().or_else(|| env("LORE_SYNTH_URL"))
+                    .unwrap_or_else(|| "http://127.0.0.1:8911".into());
+                let model = self.model.clone().or_else(|| env("LORE_SYNTH_MODEL")).unwrap_or_default();
+                let mut c = lore_synth::llm::OpenAiClient::new(
+                    &url,
+                    &model,
+                    env("LORE_SYNTH_KEY"),
+                    std::time::Duration::from_secs(self.timeout),
+                )?;
+                c.max_tokens = self.max_tokens;
+                c.temperature = self.temperature;
+                Ok(Box::new(c))
+            }
+            "claude" => Ok(Box::new(lore_synth::llm::ClaudeClient::new(
+                String::new(),
+                self.model.clone().unwrap_or_default(),
+            )?)),
+            other => anyhow::bail!("unknown synth backend {other:?} (openai | claude)"),
+        }
+    }
+}
+
+impl SynthRunArgs {
+    fn opts(&self) -> lore_synth::synth::RunOpts {
+        lore_synth::synth::RunOpts {
+            source: self.source.clone(),
+            min_quality: self.min_quality,
+            limit: self.limit,
+            concurrency: self.concurrency,
+            max_input_chars: self.max_input_chars,
+            ..Default::default()
+        }
+    }
 }
 
 #[derive(Subcommand)]
@@ -684,48 +770,35 @@ fn cmd_synth(
     handle: &mut job::JobHandle,
 ) -> anyhow::Result<()> {
     let db = lore_db::LoreDb::open(db_path)?;
-    let llm = lore_synth::llm::ClaudeClient::new(String::new(), String::new())?;
 
-    match action {
-        SynthAction::Compressed { source, limit } => {
-            handle.update_progress(serde_json::json!({
-                "mode": "compressed",
-                "limit": limit,
-            }));
-            let count = lore_synth::synth::synthesize_compressed(
-                &db,
-                &llm,
-                source.as_deref(),
-                limit,
-            )?;
-            handle.complete(serde_json::json!({
-                "mode": "compressed",
-                "generated": count,
-            }));
+    let (mode, stats) = match action {
+        SynthAction::Compressed { run, llm } => {
+            handle.update_progress(serde_json::json!({ "mode": "compressed", "limit": run.limit }));
+            let stats = lore_synth::synth::synthesize_compressed(&db, &*llm.client()?, &run.opts())?;
+            ("compressed", stats)
         }
-        SynthAction::Dreamed { limit } => {
-            handle.update_progress(serde_json::json!({
-                "mode": "dreamed",
-                "limit": limit,
-            }));
-            let count = lore_synth::synth::synthesize_dreamed(&db, &llm, limit)?;
-            handle.complete(serde_json::json!({
-                "mode": "dreamed",
-                "generated": count,
-            }));
+        SynthAction::Leveled { run, llm } => {
+            handle.update_progress(serde_json::json!({ "mode": "leveled", "limit": run.limit }));
+            let stats = lore_synth::synth::synthesize_leveled(&db, &*llm.client()?, &run.opts())?;
+            ("leveled", stats)
         }
-        SynthAction::Leveled { limit } => {
-            handle.update_progress(serde_json::json!({
-                "mode": "leveled",
-                "limit": limit,
-            }));
-            let count = lore_synth::synth::synthesize_leveled(&db, &llm, limit)?;
-            handle.complete(serde_json::json!({
-                "mode": "leveled",
-                "generated": count,
-            }));
+        SynthAction::Dreamed { limit, llm } => {
+            handle.update_progress(serde_json::json!({ "mode": "dreamed", "limit": limit }));
+            let count = lore_synth::synth::synthesize_dreamed(&db, &*llm.client()?, limit)?;
+            handle.complete(serde_json::json!({ "mode": "dreamed", "generated": count }));
+            return Ok(());
         }
-    }
+    };
+    println!(
+        "{mode}: {} parents, {} children written, {} failed",
+        stats.parents, stats.generated, stats.failed
+    );
+    handle.complete(serde_json::json!({
+        "mode": mode,
+        "parents": stats.parents,
+        "generated": stats.generated,
+        "failed": stats.failed,
+    }));
     Ok(())
 }
 
