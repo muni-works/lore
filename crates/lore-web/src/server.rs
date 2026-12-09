@@ -29,6 +29,10 @@ const FONTS: &[(&str, &[u8])] = &[
     ("plex-serif-400.woff2", include_bytes!("../assets/fonts/plex-serif-400.woff2")),
     ("plex-serif-400i.woff2", include_bytes!("../assets/fonts/plex-serif-400i.woff2")),
     ("plex-serif-600.woff2", include_bytes!("../assets/fonts/plex-serif-600.woff2")),
+    ("plex-serif-ext-400.woff2", include_bytes!("../assets/fonts/plex-serif-ext-400.woff2")),
+    ("plex-serif-ext-400i.woff2", include_bytes!("../assets/fonts/plex-serif-ext-400i.woff2")),
+    ("plex-serif-ext-600.woff2", include_bytes!("../assets/fonts/plex-serif-ext-600.woff2")),
+    ("plex-serif-viet-400.woff2", include_bytes!("../assets/fonts/plex-serif-viet-400.woff2")),
 ];
 const FONTS_LICENSE: &str = include_str!("../assets/fonts/OFL.txt");
 
@@ -578,6 +582,11 @@ async fn suggest_handler(
 }
 
 #[derive(Deserialize)]
+struct LevelQuery {
+    level: Option<String>,
+}
+
+#[derive(Deserialize)]
 struct SearchQuery {
     #[serde(default)]
     q: String,
@@ -620,13 +629,19 @@ async fn search_json_handler(
 async fn article_handler(
     State(state): State<Arc<AppState>>,
     Path(slug): Path<String>,
+    Query(lq): Query<LevelQuery>,
     headers: HeaderMap,
 ) -> Response {
     let total = state.total;
     let s2 = slug.clone();
-    // A plain address opens at the reader's remembered level when the article has it;
-    // an address that names a level (`…-intro`) always wins.
-    let pref = preferred_level(&headers).filter(|l| *l != Level::Original);
+    // A plain address opens at the reader's remembered level when the article has it.
+    // An address that names a level (`…-intro`, or `?level=`) always wins.
+    let asked = lq.level.as_deref().and_then(Level::parse);
+    let pref = match asked {
+        Some(l) => Some(l),
+        None => preferred_level(&headers),
+    }
+    .filter(|l| *l != Level::Original);
     let res = blocking(&state, move |s| {
         if let Some(level) = pref {
             if s.levels.base(&s2) == s2 {
@@ -639,7 +654,8 @@ async fn article_handler(
     })
     .await;
     match res {
-        Ok(Some(v)) => render_article(&v, total).into_response(),
+        // the page depends on the level cookie, so caches must not share it across readers
+        Ok(Some(v)) => ([(header::VARY, "Cookie")], render_article(&v, total)).into_response(),
         Ok(None) => not_found(total, &slug),
         Err(e) => err500(e),
     }

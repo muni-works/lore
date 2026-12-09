@@ -95,7 +95,10 @@
     heads().forEach((h, i) => { if (h.getBoundingClientRect().top < 120) at = i; });
     return at;
   };
-  const swap = async (url, push) => {
+  // the address that returns exactly this level, whatever the remembered one is
+  const exact = (a) => a.href + "?level=" + a.dataset.level;
+  // `url` is fetched; `show`, when given, becomes the visible address (a new history entry)
+  const swap = async (url, show) => {
     const main = $("main");
     const at = sectionAt();
     main.classList.add("swapping");
@@ -107,11 +110,12 @@
       if (!next || !$(".article", next)) throw new Error("not an article");
       main.replaceWith(next);
       document.title = doc.title;
-      if (push) history.pushState({ href: url }, "", url);
+      if (show) history.pushState({ href: url }, "", show);
       const h = heads();
       if (at >= 0 && h.length) h[Math.min(at, h.length - 1)].scrollIntoView();
-      else if (!push) scrollTo(0, 0);
+      else if (!show) scrollTo(0, 0);
       watchToc();
+      $(".levels a.on")?.focus({ preventScroll: true });
     } catch {
       location.href = url;
     }
@@ -125,8 +129,8 @@
     if (a.classList.contains("on")) return;
     // note which level this history entry showed, so Back returns to it and not to the preference
     const cur = $(".levels a.on");
-    history.replaceState({ href: cur ? cur.href : location.href }, "");
-    swap(a.href, true);
+    history.replaceState({ href: cur ? exact(cur) : location.href }, "");
+    swap(exact(a), a.href);
   });
   addEventListener("popstate", (e) => {
     if ($(".article")) swap(e.state?.href || location.href, false); else location.reload();
@@ -137,7 +141,8 @@
   let pre = 0;
   document.addEventListener("mouseover", (e) => {
     const a = e.target.closest?.('a[href^="/article/"]');
-    if (!a || fetched.has(a.href) || a.href === location.href) return;
+    // not the level links: what they return depends on the remembered level
+    if (!a || a.closest(".levels") || fetched.has(a.href) || a.href === location.href) return;
     clearTimeout(pre);
     pre = setTimeout(() => {
       if (!a.matches(":hover")) return;
@@ -153,7 +158,7 @@
   document.addEventListener("keydown", (e) => {
     if (e.metaKey || e.ctrlKey || e.altKey) return;
     const tag = document.activeElement?.tagName || "";
-    if (/input|textarea|select/i.test(tag) || document.activeElement?.isContentEditable) return;
+    if (/input|textarea|select/i.test(tag) || document.activeElement?.closest?.(".search")) return;
     const k = e.key;
     if (k === "/") { e.preventDefault(); input.focus(); input.select(); return; }
     if (k === "?") { if (help) help.hidden = !help.hidden; return; }
