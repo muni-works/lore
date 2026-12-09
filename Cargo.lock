@@ -1231,6 +1231,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "lore-query"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "lore-core",
+ "lore-db",
+ "lore-embed",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tracing",
+]
+
+[[package]]
 name = "lore-synth"
 version = "0.1.0"
 dependencies = [
@@ -1255,6 +1269,7 @@ dependencies = [
  "lore-core",
  "lore-db",
  "lore-embed",
+ "lore-query",
  "pulldown-cmark",
  "rusqlite",
  "serde",

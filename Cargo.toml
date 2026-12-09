@@ -8,6 +8,8 @@ members = [
     "crates/lore-synth",
     "crates/lore-filter",
     "crates/lore-web",
+    "crates/lore-query",
+    
     "crates/lore-cli",
 ]
 
@@ -24,6 +26,7 @@ lore-embed = { path = "crates/lore-embed" }
 lore-synth = { path = "crates/lore-synth" }
 lore-filter = { path = "crates/lore-filter" }
 lore-web = { path = "crates/lore-web" }
+lore-query = { path = "crates/lore-query" }
 
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
