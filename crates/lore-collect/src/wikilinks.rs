@@ -435,6 +435,9 @@ pub fn extract_sections(text: &str) -> Vec<(usize, String)> {
         let lead = l.chars().take_while(|&c| c == '=').count();
         let trail = l.chars().rev().take_while(|&c| c == '=').count();
         let level = lead.min(trail);
+        if 2 * level >= l.len() {
+            continue; // a line of only '='
+        }
         let inner = &l[level..l.len() - level];
         let title = plain(inner.trim());
         if !title.is_empty() {
@@ -511,6 +514,8 @@ pub struct LinkStats {
     pub ext_links: u64,
     pub categories: u64,
     pub sections: u64,
+    /// Pages whose extras (refs/ext/categories/sections) panicked; links still kept.
+    pub extras_failed: u64,
     pub with_image: u64,
     pub complete: bool,
 }
@@ -655,21 +660,32 @@ pub fn build_links(
                                 seen_src.insert(title.clone());
                                 st.sources_matched += 1;
                                 process_page(&slug, &text, titles, &mut st, &mut ins_stage, &mut ins_pend, &mut ins_meta)?;
-                                for (i, r) in extract_refs(&text).into_iter().enumerate() {
-                                    st.refs += 1;
-                                    ins_ref.execute(params![slug, i as i64, r.name, r.title, r.url, r.author, r.date, r.work, r.text])?;
-                                }
-                                for (i, c) in extract_categories(&text).into_iter().enumerate() {
-                                    st.categories += 1;
-                                    ins_cat.execute(params![slug, i as i64, c])?;
-                                }
-                                for (i, (lv, t)) in extract_sections(&text).into_iter().enumerate() {
-                                    st.sections += 1;
-                                    ins_sec.execute(params![slug, i as i64, lv as i64, t])?;
-                                }
-                                for (i, (u, t)) in extract_external(&text).into_iter().enumerate() {
-                                    st.ext_links += 1;
-                                    ins_ext.execute(params![slug, i as i64, u, t])?;
+                                let extras = std::panic::catch_unwind(|| {
+                                    (extract_refs(&text), extract_categories(&text), extract_sections(&text), extract_external(&text))
+                                });
+                                match extras {
+                                    Ok((refs, cats, secs, exts)) => {
+                                        for (i, r) in refs.into_iter().enumerate() {
+                                            st.refs += 1;
+                                            ins_ref.execute(params![slug, i as i64, r.name, r.title, r.url, r.author, r.date, r.work, r.text])?;
+                                        }
+                                        for (i, c) in cats.into_iter().enumerate() {
+                                            st.categories += 1;
+                                            ins_cat.execute(params![slug, i as i64, c])?;
+                                        }
+                                        for (i, (lv, t)) in secs.into_iter().enumerate() {
+                                            st.sections += 1;
+                                            ins_sec.execute(params![slug, i as i64, lv as i64, t])?;
+                                        }
+                                        for (i, (u, t)) in exts.into_iter().enumerate() {
+                                            st.ext_links += 1;
+                                            ins_ext.execute(params![slug, i as i64, u, t])?;
+                                        }
+                                    }
+                                    Err(_) => {
+                                        st.extras_failed += 1;
+                                        eprintln!("  extras failed on {slug}");
+                                    }
                                 }
                                 if st.sources_matched % 20_000 == 0 {
                                     conn.execute_batch("COMMIT; BEGIN")?;

@@ -193,3 +193,8 @@ fn categories_and_sections() {
         vec![(2, "History".to_string()), (3, "Early work".into()), (2, "Notes".into())]
     );
 }
+
+#[test]
+fn sections_tolerate_rule_lines() {
+    assert_eq!(extract_sections("=====\n======\n== A ==\n"), vec![(2, "A".to_string())]);
+}
