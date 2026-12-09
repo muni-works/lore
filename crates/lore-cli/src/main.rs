@@ -5,10 +5,7 @@ mod telemetry;
 use clap::{Parser, Subcommand};
 
 #[derive(Parser)]
-#[command(
-    name = "lore",
-    about = "An open corpus of engineering and science knowledge."
-)]
+#[command(name = "lore", about = "An open corpus of engineering and science knowledge.")]
 struct Cli {
     /// Path to the lore database.
     #[arg(long, default_value = "data/lore.db")]
@@ -216,11 +213,7 @@ fn main() -> anyhow::Result<()> {
             | Command::Serve { .. }
             | Command::Synth { .. }
     );
-    let _otel_guard = if daemon && !cli.foreground {
-        None
-    } else {
-        telemetry::init()
-    };
+    let _otel_guard = if daemon && !cli.foreground { None } else { telemetry::init() };
 
     // Ensure data directory exists for default path.
     if cli.db.starts_with("data/") {
@@ -231,19 +224,7 @@ fn main() -> anyhow::Result<()> {
         // Fast commands — always foreground
         Command::Stats => cmd_stats(&cli.db),
         Command::Filter { action } => cmd_filter(&cli.db, action),
-        Command::Export {
-            format,
-            output,
-            min_quality,
-            stages,
-            bpe,
-            sources,
-            licenses,
-            val_frac,
-            split_files,
-            pairs,
-            limit,
-        } => {
+        Command::Export { format, output, min_quality, stages, bpe, sources, licenses, val_frac, split_files, pairs, limit } => {
             let opts = export::ExportOpts {
                 filter: lore_db::ExportFilter {
                     stages: parse_stages(stages.as_deref())?,
@@ -260,45 +241,22 @@ fn main() -> anyhow::Result<()> {
         Command::Jobs { action } => cmd_jobs(action),
 
         // Long-running commands — daemonize by default
-        Command::Collect {
-            source,
-            limit,
-            corpus_dir,
-        } => {
+        Command::Collect { source, limit, corpus_dir } => {
             let cmd_name = format!("collect-{source}");
             run_daemon(&cmd_name, cli.foreground, |handle| {
                 cmd_collect(&cli.db, &source, limit, corpus_dir, handle)
             })
         }
-        Command::VecBuild {
-            url,
-            model,
-            dims,
-            out,
-            batch,
-            concurrency,
-            chars,
-            limit,
-        } => run_daemon("vec-build", cli.foreground, |handle| {
-            cmd_vec_build(
-                &cli.db,
-                &url,
-                &model,
-                dims,
-                &out,
-                batch,
-                concurrency,
-                chars,
-                limit,
-                handle,
-            )
-        }),
-        Command::Embed {
-            min_quality,
-            backend,
-        } => run_daemon("embed", cli.foreground, |handle| {
-            cmd_embed(&cli.db, min_quality, &backend, handle)
-        }),
+        Command::VecBuild { url, model, dims, out, batch, concurrency, chars, limit } => {
+            run_daemon("vec-build", cli.foreground, |handle| {
+                cmd_vec_build(&cli.db, &url, &model, dims, &out, batch, concurrency, chars, limit, handle)
+            })
+        }
+        Command::Embed { min_quality, backend } => {
+            run_daemon("embed", cli.foreground, |handle| {
+                cmd_embed(&cli.db, min_quality, &backend, handle)
+            })
+        }
         Command::Synth { action } => {
             let cmd_name = match &action {
                 SynthAction::Compressed { .. } => "synth-compressed",
@@ -309,12 +267,16 @@ fn main() -> anyhow::Result<()> {
                 cmd_synth(&cli.db, action, handle)
             })
         }
-        Command::Link { threshold, k } => run_daemon("link", cli.foreground, |handle| {
-            cmd_link(&cli.db, threshold, k, handle)
-        }),
-        Command::Serve { port } => run_daemon("serve", cli.foreground, |handle| {
-            cmd_serve(&cli.db, port, handle)
-        }),
+        Command::Link { threshold, k } => {
+            run_daemon("link", cli.foreground, |handle| {
+                cmd_link(&cli.db, threshold, k, handle)
+            })
+        }
+        Command::Serve { port } => {
+            run_daemon("serve", cli.foreground, |handle| {
+                cmd_serve(&cli.db, port, handle)
+            })
+        }
     }
 }
 
@@ -470,12 +432,8 @@ fn cmd_collect(
         "stackexchange" | "se" => Box::new(lore_collect::StackExchangeCollector::default()),
         "ocw" | "mit-ocw" | "mit" => Box::new(lore_collect::OcwCollector::default()),
         "asknature" | "biomimicry" => Box::new(lore_collect::AskNatureCollector::default()),
-        "redpajama-arxiv" | "redpajama" | "rp-arxiv" => {
-            Box::new(lore_collect::RedPajamaArxivCollector::default())
-        }
-        other => anyhow::bail!(
-            "unknown source: {other}. supported: arxiv, redpajama-arxiv, import, wikipedia, s2orc, openstax, patent, fineweb-edu, oeis, gutenberg, github, thingiverse, stackexchange, ocw, asknature"
-        ),
+        "redpajama-arxiv" | "redpajama" | "rp-arxiv" => Box::new(lore_collect::RedPajamaArxivCollector::default()),
+        other => anyhow::bail!("unknown source: {other}. supported: arxiv, redpajama-arxiv, import, wikipedia, s2orc, openstax, patent, fineweb-edu, oeis, gutenberg, github, thingiverse, stackexchange, ocw, asknature"),
     };
 
     handle.update_progress(serde_json::json!({
@@ -519,21 +477,14 @@ fn cmd_vec_build(
     anyhow::ensure!(dims % 64 == 0, "--dims must be a multiple of 64");
     let mut writer = VecWriter::open(
         std::path::Path::new(out),
-        &Meta {
-            dims,
-            model: model.to_string(),
-        },
+        &Meta { dims, model: model.to_string() },
     )?;
     let start_id = writer.last_id().unwrap_or(0);
     let start_count = writer.count();
     tracing::info!(start_id, start_count, "vec-build resuming");
 
     let db = lore_db::LoreDb::open_readonly(db_path)?;
-    let max_id: i64 =
-        db.conn()
-            .query_row("SELECT COALESCE(MAX(rowid),0) FROM articles", [], |r| {
-                r.get(0)
-            })?;
+    let max_id: i64 = db.conn().query_row("SELECT COALESCE(MAX(rowid),0) FROM articles", [], |r| r.get(0))?;
 
     // One trace per batch: `vec.batch` (read → embed → ordered write) with `vec.read`,
     // `vec.embed` (one per attempt; tang's `embeddings` span is its child via traceparent)
@@ -551,17 +502,14 @@ fn cmd_vec_build(
         .f64_histogram("lore.vec.embed.duration")
         .with_unit("s")
         .with_description("One embeddings request, client side")
-        .with_boundaries(vec![
-            0.05, 0.1, 0.25, 0.5, 0.75, 1.0, 1.5, 2.0, 3.0, 5.0, 10.0, 30.0,
-        ])
+        .with_boundaries(vec![0.05, 0.1, 0.25, 0.5, 0.75, 1.0, 1.5, 2.0, 3.0, 5.0, 10.0, 30.0])
         .build();
     let (retries, embed_secs) = (&retries, &embed_secs);
 
     type Batch = (u64, Vec<u32>, Vec<String>, tracing::Span);
     let (tx_in, rx_in) = mpsc::sync_channel::<Batch>(concurrency * 2);
     let rx_in = std::sync::Arc::new(std::sync::Mutex::new(rx_in));
-    let (tx_out, rx_out) =
-        mpsc::channel::<anyhow::Result<(u64, Vec<u32>, Vec<Vec<f32>>, tracing::Span)>>();
+    let (tx_out, rx_out) = mpsc::channel::<anyhow::Result<(u64, Vec<u32>, Vec<Vec<f32>>, tracing::Span)>>();
 
     let t0 = std::time::Instant::now();
     std::thread::scope(|scope| -> anyhow::Result<()> {
@@ -601,47 +549,38 @@ fn cmd_vec_build(
         for _ in 0..concurrency.max(1) {
             let rx_in = rx_in.clone();
             let tx_out = tx_out.clone();
-            let emb = lore_embed::openai::OpenAiEmbedder::new(
-                url,
-                model,
-                dims,
-                std::time::Duration::from_secs(600),
-            );
-            scope.spawn(move || {
-                loop {
-                    let Ok((seq, ids, texts, span)) = rx_in.lock().unwrap().recv() else {
-                        break;
-                    };
-                    let mut tries = 0;
-                    let res = loop {
-                        let call = tracing::info_span!(
-                            parent: &span,
-                            "vec.embed",
-                            otel.kind = "client",
-                            seq,
-                            inputs = texts.len(),
-                            attempt = tries,
-                            chars = texts.iter().map(String::len).sum::<usize>(),
-                        );
-                        let t = std::time::Instant::now();
-                        let tp = telemetry::traceparent(&call);
-                        let r = call.in_scope(|| emb.embed_batch_traced(&texts, tp.as_deref()));
-                        embed_secs.record(t.elapsed().as_secs_f64(), &[]);
-                        drop(call);
-                        match r {
-                            Ok(v) => break Ok((seq, ids, v, span)),
-                            Err(e) if tries < 5 => {
-                                tries += 1;
-                                retries.add(1, &[]);
-                                tracing::warn!("embed batch {seq} failed ({e:#}), retry {tries}");
-                                std::thread::sleep(std::time::Duration::from_secs(2u64.pow(tries)));
-                            }
-                            Err(e) => break Err(e),
+            let emb = lore_embed::openai::OpenAiEmbedder::new(url, model, dims, std::time::Duration::from_secs(600));
+            scope.spawn(move || loop {
+                let Ok((seq, ids, texts, span)) = rx_in.lock().unwrap().recv() else { break };
+                let mut tries = 0;
+                let res = loop {
+                    let call = tracing::info_span!(
+                        parent: &span,
+                        "vec.embed",
+                        otel.kind = "client",
+                        seq,
+                        inputs = texts.len(),
+                        attempt = tries,
+                        chars = texts.iter().map(String::len).sum::<usize>(),
+                    );
+                    let t = std::time::Instant::now();
+                    let tp = telemetry::traceparent(&call);
+                    let r = call.in_scope(|| emb.embed_batch_traced(&texts, tp.as_deref()));
+                    embed_secs.record(t.elapsed().as_secs_f64(), &[]);
+                    drop(call);
+                    match r {
+                        Ok(v) => break Ok((seq, ids, v, span)),
+                        Err(e) if tries < 5 => {
+                            tries += 1;
+                            retries.add(1, &[]);
+                            tracing::warn!("embed batch {seq} failed ({e:#}), retry {tries}");
+                            std::thread::sleep(std::time::Duration::from_secs(2u64.pow(tries)));
                         }
-                    };
-                    if tx_out.send(res).is_err() {
-                        break;
+                        Err(e) => break Err(e),
                     }
+                };
+                if tx_out.send(res).is_err() {
+                    break;
                 }
             });
         }
@@ -667,12 +606,7 @@ fn cmd_vec_build(
                 if next % 50 == 0 {
                     let rate = done as f64 / t0.elapsed().as_secs_f64();
                     let last = writer.last_id().unwrap_or(0);
-                    tracing::info!(
-                        done,
-                        rate = format!("{rate:.0}/s"),
-                        last,
-                        "vec-build progress"
-                    );
+                    tracing::info!(done, rate = format!("{rate:.0}/s"), last, "vec-build progress");
                     handle.update_progress(serde_json::json!({
                         "vectors": writer.count(), "rate": rate, "last_rowid": last, "max_rowid": max_id,
                     }));
@@ -819,8 +753,12 @@ fn cmd_synth(
                 "mode": "compressed",
                 "limit": limit,
             }));
-            let count =
-                lore_synth::synth::synthesize_compressed(&db, &llm, source.as_deref(), limit)?;
+            let count = lore_synth::synth::synthesize_compressed(
+                &db,
+                &llm,
+                source.as_deref(),
+                limit,
+            )?;
             handle.complete(serde_json::json!({
                 "mode": "compressed",
                 "generated": count,
@@ -877,14 +815,8 @@ fn cmd_export(
         (_, true) => anyhow::bail!("--pairs requires --format jsonl"),
         ("gtok", _) => return export_gtok(&db, output, stage_list, min_quality, bpe_path),
         ("corpus", _) => return export_corpus_dir(&db, output, stage_list, min_quality),
-        ("jsonl", _) => {
-            export::write_articles(&db, &opts, &mut export::open_sink(output, split_files)?)?
-        }
-        ("txt", _) => export::write_txt(
-            &db,
-            &opts,
-            &mut std::io::BufWriter::new(std::fs::File::create(output)?),
-        )?,
+        ("jsonl", _) => export::write_articles(&db, &opts, &mut export::open_sink(output, split_files)?)?,
+        ("txt", _) => export::write_txt(&db, &opts, &mut std::io::BufWriter::new(std::fs::File::create(output)?))?,
         (other, _) => anyhow::bail!("unknown format: {other}. supported: gtok, corpus, jsonl, txt"),
     };
 
@@ -966,8 +898,12 @@ fn export_gtok(
 
     loop {
         // Fetch batch from SQLite using fast rowid cursor
-        let (bodies, new_rowid) =
-            db.fetch_article_bodies_batch(stages, min_quality, last_rowid, batch_size)?;
+        let (bodies, new_rowid) = db.fetch_article_bodies_batch(
+            stages,
+            min_quality,
+            last_rowid,
+            batch_size,
+        )?;
 
         if bodies.is_empty() {
             break;
@@ -999,8 +935,9 @@ fn export_gtok(
 
         // Write batch to disk
         for toks in &tokenized {
-            let buf =
-                unsafe { std::slice::from_raw_parts(toks.as_ptr() as *const u8, toks.len() * 4) };
+            let buf = unsafe {
+                std::slice::from_raw_parts(toks.as_ptr() as *const u8, toks.len() * 4)
+            };
             writer.write_all(buf)?;
             total_tokens += toks.len() as u64;
         }
@@ -1053,8 +990,9 @@ fn export_corpus_dir(
     let mut bytes: u64 = 0;
 
     loop {
-        let (bodies, new_rowid) =
-            db.fetch_article_bodies_batch(stages, min_quality, last_rowid, batch_size)?;
+        let (bodies, new_rowid) = db.fetch_article_bodies_batch(
+            stages, min_quality, last_rowid, batch_size,
+        )?;
         if bodies.is_empty() {
             break;
         }

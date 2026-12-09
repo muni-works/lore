@@ -1,6 +1,6 @@
 //! OpenAI-compatible `/v1/embeddings` client (tang, TEI's OpenAI route, etc).
 
-use anyhow::{Context, Result, bail};
+use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::Embedder;
@@ -46,9 +46,7 @@ impl OpenAiEmbedder {
             model: model.to_string(),
             dims,
             // bearer token for keyed servers (tang on a non-loopback address)
-            key: std::env::var("LORE_EMBED_KEY")
-                .ok()
-                .filter(|k| !k.trim().is_empty()),
+            key: std::env::var("LORE_EMBED_KEY").ok().filter(|k| !k.trim().is_empty()),
         }
     }
 

@@ -5,10 +5,10 @@
 
 pub mod ollama;
 pub mod openai;
+pub mod vecstore;
 pub mod pipeline;
 pub mod similarity;
 pub mod tei;
-pub mod vecstore;
 
 /// Trait for embedding text into a fixed-dimension vector.
 pub trait Embedder {

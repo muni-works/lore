@@ -21,9 +21,7 @@ pub struct ExportOpts {
 
 impl ExportOpts {
     fn license_ok(&self, license: &str) -> bool {
-        self.licenses
-            .as_ref()
-            .is_none_or(|ls| ls.iter().any(|l| l == license))
+        self.licenses.as_ref().is_none_or(|ls| ls.iter().any(|l| l == license))
     }
 }
 
@@ -63,13 +61,7 @@ impl<W: Write> Sink<W> {
     fn write_line(&mut self, split: &str, v: &serde_json::Value) -> anyhow::Result<()> {
         let w = match self {
             Sink::One(w) => w,
-            Sink::Split { train, val } => {
-                if split == "val" {
-                    val
-                } else {
-                    train
-                }
-            }
+            Sink::Split { train, val } => if split == "val" { val } else { train },
         };
         serde_json::to_writer(&mut *w, v)?;
         w.write_all(b"\n")?;
@@ -89,11 +81,7 @@ impl<W: Write> Sink<W> {
 }
 
 /// One JSON object per article.
-pub fn write_articles<W: Write>(
-    db: &LoreDb,
-    opts: &ExportOpts,
-    sink: &mut Sink<W>,
-) -> anyhow::Result<u64> {
+pub fn write_articles<W: Write>(db: &LoreDb, opts: &ExportOpts, sink: &mut Sink<W>) -> anyhow::Result<u64> {
     let mut n = 0u64;
     db.for_each_export_row(&opts.filter, |row| {
         if opts.limit.is_some_and(|l| n >= l) {
@@ -126,11 +114,7 @@ pub fn write_articles<W: Write>(
 
 /// One JSON object per (original, rewrite) pair. Quality/source/license
 /// filters apply to the original; stage filters do not apply.
-pub fn write_pairs<W: Write>(
-    db: &LoreDb,
-    opts: &ExportOpts,
-    sink: &mut Sink<W>,
-) -> anyhow::Result<u64> {
+pub fn write_pairs<W: Write>(db: &LoreDb, opts: &ExportOpts, sink: &mut Sink<W>) -> anyhow::Result<u64> {
     let mut n = 0u64;
     let f = &opts.filter;
     db.for_each_level_pair(|orig, rw| {
@@ -138,11 +122,8 @@ pub fn write_pairs<W: Write>(
             return Ok(false);
         }
         if !opts.license_ok(&orig.license)
-            || f.sources
-                .as_ref()
-                .is_some_and(|s| !s.contains(&orig.source))
-            || f.min_quality
-                .is_some_and(|q| orig.quality.is_none_or(|oq| oq < q as f64))
+            || f.sources.as_ref().is_some_and(|s| !s.contains(&orig.source))
+            || f.min_quality.is_some_and(|q| orig.quality.is_none_or(|oq| oq < q as f64))
         {
             return Ok(true);
         }
@@ -196,12 +177,8 @@ pub fn write_txt<W: Write>(db: &LoreDb, opts: &ExportOpts, w: &mut W) -> anyhow:
 
 /// Open the output sink. With `split_files`, `out.jsonl` becomes
 /// `out.train.jsonl` + `out.val.jsonl`.
-pub fn open_sink(
-    output: &str,
-    split_files: bool,
-) -> anyhow::Result<Sink<std::io::BufWriter<std::fs::File>>> {
-    let open =
-        |p: &str| -> anyhow::Result<_> { Ok(std::io::BufWriter::new(std::fs::File::create(p)?)) };
+pub fn open_sink(output: &str, split_files: bool) -> anyhow::Result<Sink<std::io::BufWriter<std::fs::File>>> {
+    let open = |p: &str| -> anyhow::Result<_> { Ok(std::io::BufWriter::new(std::fs::File::create(p)?)) };
     if !split_files {
         return Ok(Sink::One(open(output)?));
     }
@@ -213,12 +190,7 @@ pub fn open_sink(
 }
 
 pub fn split_list(s: Option<&str>) -> Option<Vec<String>> {
-    s.map(|s| {
-        s.split(',')
-            .map(|x| x.trim().to_string())
-            .filter(|x| !x.is_empty())
-            .collect()
-    })
+    s.map(|s| s.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect())
 }
 
 #[cfg(test)]
@@ -227,13 +199,7 @@ mod tests {
     use chrono::Utc;
     use lore_core::{Article, Complexity, Source, Stage};
 
-    fn art(
-        slug: &str,
-        stage: Stage,
-        source: Source,
-        parent: Option<&str>,
-        q: Option<f32>,
-    ) -> Article {
+    fn art(slug: &str, stage: Stage, source: Source, parent: Option<&str>, q: Option<f32>) -> Article {
         Article {
             slug: slug.into(),
             title: slug.into(),
@@ -252,63 +218,24 @@ mod tests {
 
     fn fixture() -> LoreDb {
         let db = LoreDb::open_memory().unwrap();
-        db.upsert_article(&art(
-            "wiki-a",
-            Stage::Raw,
-            Source::Wikipedia,
-            None,
-            Some(0.9),
-        ))
-        .unwrap();
-        db.upsert_article(&art("nasa-b", Stage::Raw, Source::Nasa, None, Some(0.4)))
-            .unwrap();
-        db.upsert_article(&art("arx-c", Stage::Raw, Source::Arxiv, None, Some(0.8)))
-            .unwrap();
+        db.upsert_article(&art("wiki-a", Stage::Raw, Source::Wikipedia, None, Some(0.9))).unwrap();
+        db.upsert_article(&art("nasa-b", Stage::Raw, Source::Nasa, None, Some(0.4))).unwrap();
+        db.upsert_article(&art("arx-c", Stage::Raw, Source::Arxiv, None, Some(0.8))).unwrap();
         db.set_license("arx-c", "CC-BY-4.0").unwrap();
-        db.upsert_article(&art("arx-d", Stage::Raw, Source::Arxiv, None, None))
+        db.upsert_article(&art("arx-d", Stage::Raw, Source::Arxiv, None, None)).unwrap();
+        db.upsert_article(&art("wiki-a-compressed", Stage::Compressed, Source::Wikipedia, Some("wiki-a"), None))
             .unwrap();
-        db.upsert_article(&art(
-            "wiki-a-compressed",
-            Stage::Compressed,
-            Source::Wikipedia,
-            Some("wiki-a"),
-            None,
-        ))
-        .unwrap();
-        let mut lv = art(
-            "arx-c-intro",
-            Stage::Leveled,
-            Source::Arxiv,
-            Some("arx-c"),
-            None,
-        );
+        let mut lv = art("arx-c-intro", Stage::Leveled, Source::Arxiv, Some("arx-c"), None);
         lv.complexity = Some(Complexity::Intro);
         db.upsert_article(&lv).unwrap();
-        db.upsert_article(&art(
-            "wiki-a-expert",
-            Stage::Leveled,
-            Source::Wikipedia,
-            Some("wiki-a"),
-            Some(0.912345678),
-        ))
-        .unwrap();
-        db.upsert_article(&art(
-            "orphan-leveled",
-            Stage::Leveled,
-            Source::Nasa,
-            Some("missing"),
-            None,
-        ))
-        .unwrap();
+        db.upsert_article(&art("wiki-a-expert", Stage::Leveled, Source::Wikipedia, Some("wiki-a"), Some(0.912345678)))
+            .unwrap();
+        db.upsert_article(&art("orphan-leveled", Stage::Leveled, Source::Nasa, Some("missing"), None)).unwrap();
         db
     }
 
     fn lines(buf: Vec<u8>) -> Vec<serde_json::Value> {
-        String::from_utf8(buf)
-            .unwrap()
-            .lines()
-            .map(|l| serde_json::from_str(l).unwrap())
-            .collect()
+        String::from_utf8(buf).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect()
     }
 
     fn run(db: &LoreDb, opts: &ExportOpts) -> Vec<serde_json::Value> {
@@ -319,10 +246,7 @@ mod tests {
     }
 
     fn slugs(v: &[serde_json::Value]) -> Vec<String> {
-        let mut s: Vec<String> = v
-            .iter()
-            .map(|r| r["slug"].as_str().unwrap().to_string())
-            .collect();
+        let mut s: Vec<String> = v.iter().map(|r| r["slug"].as_str().unwrap().to_string()).collect();
         s.sort();
         s
     }
@@ -341,17 +265,7 @@ mod tests {
         // rewrite inherits its parent's override
         assert_eq!(by("arx-c-intro")["license"], "CC-BY-4.0");
         assert_eq!(by("arx-c-intro")["parent_slug"], "arx-c");
-        for k in [
-            "slug",
-            "title",
-            "body",
-            "stage",
-            "source",
-            "license",
-            "quality",
-            "parent_slug",
-            "split",
-        ] {
+        for k in ["slug", "title", "body", "stage", "source", "license", "quality", "parent_slug", "split"] {
             assert!(by("wiki-a").get(k).is_some(), "missing {k}");
         }
     }
@@ -359,86 +273,28 @@ mod tests {
     #[test]
     fn filters() {
         let db = fixture();
-        let o = |f: ExportFilter, licenses: Option<Vec<String>>| ExportOpts {
-            filter: f,
-            licenses,
-            ..Default::default()
-        };
+        let o = |f: ExportFilter, licenses: Option<Vec<String>>| ExportOpts { filter: f, licenses, ..Default::default() };
 
-        let q = run(
-            &db,
-            &o(
-                ExportFilter {
-                    min_quality: Some(0.5),
-                    ..Default::default()
-                },
-                None,
-            ),
-        );
+        let q = run(&db, &o(ExportFilter { min_quality: Some(0.5), ..Default::default() }, None));
         assert_eq!(slugs(&q), ["arx-c", "wiki-a", "wiki-a-expert"]);
 
-        let st = run(
-            &db,
-            &o(
-                ExportFilter {
-                    stages: vec![Stage::Leveled],
-                    ..Default::default()
-                },
-                None,
-            ),
-        );
-        assert_eq!(
-            slugs(&st),
-            ["arx-c-intro", "orphan-leveled", "wiki-a-expert"]
-        );
+        let st = run(&db, &o(ExportFilter { stages: vec![Stage::Leveled], ..Default::default() }, None));
+        assert_eq!(slugs(&st), ["arx-c-intro", "orphan-leveled", "wiki-a-expert"]);
 
-        let src = run(
-            &db,
-            &o(
-                ExportFilter {
-                    sources: Some(vec!["nasa".into()]),
-                    ..Default::default()
-                },
-                None,
-            ),
-        );
+        let src = run(&db, &o(ExportFilter { sources: Some(vec!["nasa".into()]), ..Default::default() }, None));
         assert_eq!(slugs(&src), ["nasa-b", "orphan-leveled"]);
 
-        let lic = run(
-            &db,
-            &o(
-                ExportFilter::default(),
-                Some(vec!["CC-BY-4.0".into(), "CC-BY-SA-4.0".into()]),
-            ),
-        );
-        assert_eq!(
-            slugs(&lic),
-            [
-                "arx-c",
-                "arx-c-intro",
-                "wiki-a",
-                "wiki-a-compressed",
-                "wiki-a-expert"
-            ]
-        );
+        let lic = run(&db, &o(ExportFilter::default(), Some(vec!["CC-BY-4.0".into(), "CC-BY-SA-4.0".into()])));
+        assert_eq!(slugs(&lic), ["arx-c", "arx-c-intro", "wiki-a", "wiki-a-compressed", "wiki-a-expert"]);
 
-        let lim = run(
-            &db,
-            &ExportOpts {
-                limit: Some(2),
-                ..Default::default()
-            },
-        );
+        let lim = run(&db, &ExportOpts { limit: Some(2), ..Default::default() });
         assert_eq!(lim.len(), 2);
     }
 
     #[test]
     fn split_is_deterministic_and_family_aligned() {
         let db = fixture();
-        let opts = ExportOpts {
-            val_frac: 0.5,
-            ..Default::default()
-        };
+        let opts = ExportOpts { val_frac: 0.5, ..Default::default() };
         let a = run(&db, &opts);
         let b = run(&db, &opts);
         assert_eq!(a, b);
@@ -446,14 +302,9 @@ mod tests {
         assert_eq!(split("arx-c"), split("arx-c-intro"));
         assert_eq!(split("wiki-a"), split("wiki-a-compressed"));
 
-        let mut sink = Sink::Split {
-            train: Vec::new(),
-            val: Vec::new(),
-        };
+        let mut sink = Sink::Split { train: Vec::new(), val: Vec::new() };
         write_articles(&db, &opts, &mut sink).unwrap();
-        let Sink::Split { train, val } = sink else {
-            unreachable!()
-        };
+        let Sink::Split { train, val } = sink else { unreachable!() };
         let (train, val) = (lines(train), lines(val));
         assert_eq!(train.len() + val.len(), 8);
         assert!(train.iter().all(|r| r["split"] == "train"));
@@ -468,30 +319,18 @@ mod tests {
         let Sink::One(buf) = sink else { unreachable!() };
         let out = lines(buf);
         assert_eq!(n, 3); // orphan skipped
-        let e = out
-            .iter()
-            .find(|r| r["rewritten"]["slug"] == "wiki-a-expert")
-            .unwrap();
+        let e = out.iter().find(|r| r["rewritten"]["slug"] == "wiki-a-expert").unwrap();
         assert_eq!(e["level"], "expert"); // from slug suffix, no complexity
-        let p = out
-            .iter()
-            .find(|r| r["original"]["slug"] == "arx-c")
-            .unwrap();
+        let p = out.iter().find(|r| r["original"]["slug"] == "arx-c").unwrap();
         assert_eq!(p["level"], "intro");
         assert_eq!(p["license"], "CC-BY-4.0");
         assert_eq!(p["rewritten"]["slug"], "arx-c-intro");
         assert_eq!(p["original"]["body"], "body of arx-c");
-        let c = out
-            .iter()
-            .find(|r| r["original"]["slug"] == "wiki-a")
-            .unwrap();
+        let c = out.iter().find(|r| r["original"]["slug"] == "wiki-a").unwrap();
         assert_eq!(c["level"], "compressed");
 
         let mut sink = Sink::One(Vec::new());
-        let opts = ExportOpts {
-            licenses: Some(vec!["CC-BY-SA-4.0".into()]),
-            ..Default::default()
-        };
+        let opts = ExportOpts { licenses: Some(vec!["CC-BY-SA-4.0".into()]), ..Default::default() };
         assert_eq!(write_pairs(&db, &opts, &mut sink).unwrap(), 2);
     }
 
@@ -520,10 +359,7 @@ mod tests {
         assert_eq!(out.len(), 2);
         assert!(out.iter().all(|r| r["license"] == "CC-BY-SA-4.0"));
         let mut sink = Sink::One(Vec::new());
-        assert_eq!(
-            write_pairs(&db, &ExportOpts::default(), &mut sink).unwrap(),
-            1
-        );
+        assert_eq!(write_pairs(&db, &ExportOpts::default(), &mut sink).unwrap(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

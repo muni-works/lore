@@ -53,7 +53,11 @@ pub fn find_near_duplicates(
         for j in (i + 1)..embeddings.len() {
             let sim = cosine_similarity(&embeddings[i].1, &embeddings[j].1);
             if sim >= threshold {
-                pairs.push((embeddings[i].0.clone(), embeddings[j].0.clone(), sim));
+                pairs.push((
+                    embeddings[i].0.clone(),
+                    embeddings[j].0.clone(),
+                    sim,
+                ));
             }
         }
     }

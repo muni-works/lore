@@ -111,10 +111,7 @@ pub fn daemonize(command_name: &str, foreground: bool) -> Result<Option<JobHandl
     match unsafe { nix::unistd::fork() }.context("fork failed")? {
         nix::unistd::ForkResult::Parent { child } => {
             // Parent: print job info and return None (caller should exit).
-            eprintln!(
-                "job {id} started (pid {child}, log: {})",
-                log_path.display()
-            );
+            eprintln!("job {id} started (pid {child}, log: {})", log_path.display());
             return Ok(None);
         }
         nix::unistd::ForkResult::Child => {
@@ -188,8 +185,8 @@ pub fn list_jobs() -> Result<Vec<Job>> {
 /// Read the log file for a job.
 pub fn job_log(id: &str, tail: usize) -> Result<String> {
     let log_path = PathBuf::from(JOBS_DIR).join(format!("{id}.log"));
-    let contents =
-        fs::read_to_string(&log_path).with_context(|| format!("no log file for job {id}"))?;
+    let contents = fs::read_to_string(&log_path)
+        .with_context(|| format!("no log file for job {id}"))?;
 
     if tail == 0 {
         return Ok(contents);
@@ -203,8 +200,8 @@ pub fn job_log(id: &str, tail: usize) -> Result<String> {
 /// Cancel a running job by sending SIGTERM.
 pub fn cancel_job(id: &str) -> Result<()> {
     let job_path = PathBuf::from(JOBS_DIR).join(format!("{id}.json"));
-    let contents =
-        fs::read_to_string(&job_path).with_context(|| format!("no job file for {id}"))?;
+    let contents = fs::read_to_string(&job_path)
+        .with_context(|| format!("no job file for {id}"))?;
     let job: Job = serde_json::from_str(&contents)?;
 
     if job.status != JobStatus::Running {
