@@ -73,7 +73,9 @@ Every article passes through cognitive stages inspired by how brains consolidate
 | **[`lore-embed`](crates/lore-embed)** | Ollama + TEI backends, batch pipeline, KNN similarity |
 | **[`lore-filter`](crates/lore-filter)** | Quality scoring, domain classification, entity extraction, semantic dedup |
 | **[`lore-synth`](crates/lore-synth)** | Claude API client, compressed/dreamed/leveled synthesis |
-| **[`lore-web`](crates/lore-web)** | Axum dev server + static site generator |
+| **[`lore-query`](crates/lore-query)** | Shared read side: hybrid search (FTS5 + vectors, RRF), articles at a reading level, related, random |
+| **[`lore-web`](crates/lore-web)** | Axum reader (wiki.pedersen.garden) + static site generator, rendering over `lore-query` |
+| **[`lore-mcp`](crates/lore-mcp)** | MCP server for local agents: `search`, `get_article`, `related`, `random` |
 | **[`lore-cli`](crates/lore-cli)** | Everything wired up: `collect`, `embed`, `filter`, `link`, `synth`, `export`, `serve`, `publish`, `stats` |
 
 ## What it looks like
@@ -138,6 +140,58 @@ lore publish --output ./site/
 # stats
 lore stats
 ```
+
+## MCP server
+
+`lore-mcp` exposes the corpus to agents over MCP. Tools:
+
+| Tool | Args | Returns |
+|------|------|---------|
+| `search` | `query`, `limit?` (8), `max_chars?` (240 per snippet) | ranked hits: title, slug, source, URL, snippet |
+| `get_article` | `slug`, `level?` (`original`/`core`/`intro`/`intermediate`/`expert`), `max_chars?` (4000) | title, slug, source, level, other levels, URL, body |
+| `related` | `slug` | linked articles, topped up with semantic neighbours |
+| `random` | `max_chars?` (1500) | a random article |
+
+Every result carries a `https://wiki.pedersen.garden/article/<slug>` URL to cite.
+
+It reads the same env as the reader: `LORE_DB` (or `--db`), and optionally
+`LORE_VEC_DIR`, `LORE_EMBED_URL`, `LORE_EMBED_KEY` for semantic search
+(keyword-only without them). Logs go to stderr.
+
+```bash
+cargo build --release -p lore-mcp
+```
+
+**Claude Code, db on this machine (stdio):**
+
+```bash
+claude mcp add lore -e LORE_DB=$PWD/data/lore.db -- $PWD/target/release/lore-mcp
+```
+
+**Claude Code, db on mew (stdio over ssh):** the server runs remotely, so put
+the env on the remote side. A small wrapper on mew keeps the key out of your config:
+
+```bash
+# on mew: ~/bin/lore-mcp
+#!/bin/sh
+export LORE_DB=~/code/lore/data/lore.db LORE_VEC_DIR=~/code/lore/data/vec
+export LORE_EMBED_URL=http://127.0.0.1:8093 LORE_EMBED_KEY=$(cat ~/.config/tang-embed/api-key)
+exec ~/code/lore/target/release/lore-mcp "$@"
+```
+
+```bash
+claude mcp add lore -- ssh -T mew '~/bin/lore-mcp'
+```
+
+**Streamable HTTP:** `lore-mcp --http 127.0.0.1:8095` serves `/mcp`
+(bind loopback; tunnel with `ssh -L 8095:127.0.0.1:8095 mew` to use it remotely), then:
+
+```bash
+claude mcp add --transport http lore http://127.0.0.1:8095/mcp
+```
+
+The db is opened in the background after the handshake, so the first call
+may wait a few seconds while the level index loads.
 
 ## Storage
 
