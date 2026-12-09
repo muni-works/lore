@@ -14,7 +14,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use memmap2::Mmap;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -34,7 +34,10 @@ fn quantize(v: &[f32]) -> (Vec<u8>, Vec<i8>, f32) {
     }
     let max = v.iter().fold(0f32, |m, x| m.max(x.abs())).max(1e-12);
     let s = max / 127.0;
-    let q = v.iter().map(|x| (x / s).round().clamp(-127.0, 127.0) as i8).collect();
+    let q = v
+        .iter()
+        .map(|x| (x / s).round().clamp(-127.0, 127.0) as i8)
+        .collect();
     (bits, q, s)
 }
 
@@ -64,7 +67,10 @@ impl VecWriter {
         if mp.exists() {
             let existing: Meta = serde_json::from_slice(&std::fs::read(&mp)?)?;
             if existing != *meta {
-                bail!("store at {} has {existing:?}, asked for {meta:?}", dir.display());
+                bail!(
+                    "store at {} has {existing:?}, asked for {meta:?}",
+                    dir.display()
+                );
             }
         } else {
             std::fs::write(&mp, serde_json::to_vec_pretty(meta)?)?;
@@ -78,11 +84,18 @@ impl VecWriter {
         ];
         let count = files
             .iter()
-            .map(|(n, w)| std::fs::metadata(dir.join(n)).map(|m| m.len() / w).unwrap_or(0))
+            .map(|(n, w)| {
+                std::fs::metadata(dir.join(n))
+                    .map(|m| m.len() / w)
+                    .unwrap_or(0)
+            })
             .min()
             .unwrap_or(0);
         let open = |n: &str, w: u64| -> Result<BufWriter<File>> {
-            let f = OpenOptions::new().create(true).append(true).open(dir.join(n))?;
+            let f = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(dir.join(n))?;
             f.set_len(count * w)?;
             Ok(BufWriter::with_capacity(1 << 20, f))
         };
@@ -168,13 +181,31 @@ impl VecIndex {
             // SAFETY: files are append-only; we only read within `n` vectors.
             Ok(unsafe { Mmap::map(&f)? })
         };
-        let (ids, bits, i8s, scales) = (map("ids.u32")?, map("bits.bin")?, map("i8.bin")?, map("scale.f32")?);
+        let (ids, bits, i8s, scales) = (
+            map("ids.u32")?,
+            map("bits.bin")?,
+            map("i8.bin")?,
+            map("scale.f32")?,
+        );
         let d = meta.dims;
-        let n = [ids.len() / 4, bits.len() / (d / 8), i8s.len() / d, scales.len() / 4]
-            .into_iter()
-            .min()
-            .unwrap_or(0);
-        Ok(Self { meta, dir: dir.to_path_buf(), ids, bits, i8s, scales, n })
+        let n = [
+            ids.len() / 4,
+            bits.len() / (d / 8),
+            i8s.len() / d,
+            scales.len() / 4,
+        ]
+        .into_iter()
+        .min()
+        .unwrap_or(0);
+        Ok(Self {
+            meta,
+            dir: dir.to_path_buf(),
+            ids,
+            bits,
+            i8s,
+            scales,
+            n,
+        })
     }
 
     pub fn len(&self) -> usize {
@@ -207,7 +238,10 @@ impl VecIndex {
     pub fn vector(&self, i: usize) -> Vec<f32> {
         let d = self.meta.dims;
         let s = f32::from_le_bytes(self.scales[i * 4..i * 4 + 4].try_into().unwrap());
-        self.i8s[i * d..(i + 1) * d].iter().map(|b| (*b as i8) as f32 * s).collect()
+        self.i8s[i * d..(i + 1) * d]
+            .iter()
+            .map(|b| (*b as i8) as f32 * s)
+            .collect()
     }
 
     /// Nearest neighbours of `q` (unit-length, `dims` long) as (rowid, cosine).
@@ -295,7 +329,10 @@ mod tests {
     fn roundtrip_and_search() {
         let dir = std::env::temp_dir().join(format!("lore-vec-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let meta = Meta { dims: 128, model: "t".into() };
+        let meta = Meta {
+            dims: 128,
+            model: "t".into(),
+        };
         {
             let mut w = VecWriter::open(&dir, &meta).unwrap();
             let ids: Vec<u32> = (1..=500).map(|i| i * 3).collect();

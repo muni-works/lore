@@ -3,7 +3,7 @@
 //! TEI is a high-performance embedding server with continuous batching,
 //! flash attention, and CUDA graphs. 5-10x faster than ollama for embeddings.
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use serde::Serialize;
 
 use crate::Embedder;
