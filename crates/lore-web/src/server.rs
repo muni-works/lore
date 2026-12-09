@@ -74,6 +74,7 @@ struct AppState {
     levels: Levels,
     total: u64,
     semantic: Option<Semantic>,
+    home: crate::home::HomeIndex,
 }
 
 /// Optional semantic search: a flat vector store plus the embeddings server
@@ -189,6 +190,7 @@ pub async fn serve(db_path: String, port: u16) -> Result<()> {
         total,
         "loaded level index"
     );
+    let home = crate::home::HomeIndex::load(&pool[0].lock().unwrap())?;
     let semantic = Semantic::from_env();
     tracing::info!(enabled = semantic.is_some(), "semantic search");
     let state = Arc::new(AppState {
@@ -197,6 +199,7 @@ pub async fn serve(db_path: String, port: u16) -> Result<()> {
         levels,
         total,
         semantic,
+        home,
     });
     if state.semantic.is_some() {
         let st = state.clone();
@@ -221,6 +224,7 @@ pub async fn serve(db_path: String, port: u16) -> Result<()> {
         .route("/search", get(search_page_handler))
         .route("/article/{slug}", get(article_handler))
         .route("/random", get(random_handler))
+        .route("/api/suggest", get(suggest_handler))
         .route("/api/article/{slug}", get(article_json_handler))
         .route("/api/search", get(search_json_handler))
         .route("/api/stats", get(stats_handler))
@@ -856,20 +860,6 @@ fn render_article(v: &ArticleView, total: u64) -> Html<String> {
     page(&format!("{} — lore", v.display_title), total, "", true, &main)
 }
 
-fn render_home(total: u64) -> Html<String> {
-    let main = format!(
-        r#"<main class="home">
-<h1 class="home-mark">lore</h1>
-<p class="home-sub">{} articles, read at your level.</p>
-<form class="search big" action="/search" role="search">{ICON_SEARCH}<input name="q" placeholder="Search anything" aria-label="Search" autofocus autocomplete="off" spellcheck="false"></form>
-<p class="home-links"><a href="/random">Random article</a></p>
-</main>"#,
-        fmt_count(total)
-    );
-    // Home has its own big search; keep the top bar minimal.
-    page("lore", total, "", false, &main)
-}
-
 fn render_results(q: &str, hits: &[Hit], total: u64, ms: u128, semantic: bool) -> Html<String> {
     let body = if hits.is_empty() {
         format!(
@@ -917,7 +907,26 @@ fn not_found(total: u64, slug: &str) -> Response {
 // ------------------------------------------------------------------
 
 async fn index_handler(State(state): State<Arc<AppState>>) -> Response {
-    render_home(state.total).into_response()
+    let total = state.total;
+    let main = blocking(&state, move |s| {
+        s.with_db(|db| crate::home::render_main(db, &s.home, s.total))
+    })
+    .await;
+    match main {
+        Ok(main) => page("lore", total, "", false, &main).into_response(),
+        Err(e) => err500(e),
+    }
+}
+
+async fn suggest_handler(
+    State(state): State<Arc<AppState>>,
+    Query(params): Query<SearchQuery>,
+) -> Response {
+    let q = params.q;
+    match blocking(&state, move |s| s.with_db(|db| crate::home::suggest(db, &q, 6))).await {
+        Ok(items) => Json(items).into_response(),
+        Err(e) => err500(e),
+    }
 }
 
 #[derive(Deserialize)]
