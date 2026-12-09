@@ -198,3 +198,45 @@ fn categories_and_sections() {
 fn sections_tolerate_rule_lines() {
     assert_eq!(extract_sections("=====\n======\n== A ==\n"), vec![(2, "A".to_string())]);
 }
+
+#[test]
+fn recased_titles_match_by_slug_with_importer_rules() {
+    let filler = "Physics of engines and heat transfer. ".repeat(10);
+    let dump = format!(r#"<mediawiki>
+<page><title>Heat Engine (thermo)</title><ns>0</ns><revision><text>short page with the same slug</text></revision></page>
+<page><title>Heat engine (thermo)</title><ns>0</ns><revision><text>{filler} See [[Carnot Cycle]].</text></revision></page>
+<page><title>Carnot Cycle</title><ns>0</ns><redirect title="Carnot cycle" /><revision><text>#REDIRECT [[Carnot cycle]]</text></revision></page>
+<page><title>Carnot cycle</title><ns>0</ns><revision><text>{filler} Back to [[heat engine (thermo)|engines]].</text></revision></page>
+</mediawiki>"#);
+    // Stored titles were re-cased after import; slugs are the importer's.
+    let titles: HashMap<String, String> = [
+        ("Heat Engine (Thermo)", "heat-engine-thermo"),
+        ("Carnot Cycle", "carnot-cycle"),
+    ]
+    .into_iter()
+    .map(|(a, b)| (a.to_string(), b.to_string()))
+    .collect();
+    let dir = std::env::temp_dir().join(format!("lore-links-recase-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let out = dir.join("links.db");
+    let st = build_links(dump.as_bytes(), &titles, &out, None).unwrap();
+    // The short page fails the importer's filters, so the real one claims the slug.
+    assert_eq!(st.sources_rejected, 1);
+    assert_eq!((st.sources_matched, st.sources_by_slug), (2, 2));
+    let c = Connection::open(out.with_extension("db.tmp")).unwrap();
+    let rows: Vec<(String, String, String)> = c
+        .prepare("SELECT src, anchor, dst FROM links ORDER BY src, ord")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect();
+    assert_eq!(
+        rows,
+        vec![
+            ("carnot-cycle".into(), "engines".into(), "heat-engine-thermo".into()),
+            ("heat-engine-thermo".into(), "Carnot Cycle".into(), "carnot-cycle".into()),
+        ]
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}

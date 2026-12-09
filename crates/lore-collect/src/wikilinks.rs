@@ -499,6 +499,10 @@ pub struct LinkStats {
     pub main_pages: u64,
     pub redirects: u64,
     pub sources_matched: u64,
+    /// Of those, matched by slug because the stored title differs (re-cased).
+    pub sources_by_slug: u64,
+    /// Pages whose slug is in lore but that the importer's filters would have skipped.
+    pub sources_rejected: u64,
     /// Lore wikipedia titles never seen as a non-redirect dump page.
     pub sources_missing: u64,
     pub links_seen: u64,
@@ -582,7 +586,13 @@ pub fn build_links(
 
     let mut st = LinkStats::default();
     let mut redirects: HashMap<String, String> = HashMap::new();
-    let mut seen_src: HashSet<String> = HashSet::new();
+    // Match sources by slug, not title: many stored titles were re-cased after
+    // import, but slugs never changed. Claim rule mirrors the importer: the
+    // first page whose slug is free wins, if it would have passed its filters.
+    let slugs: HashSet<&str> = titles.values().map(String::as_str).collect();
+    let mut claimed: HashMap<String, String> = HashMap::new(); // dump title -> slug
+    let mut claimed_slugs: HashSet<String> = HashSet::new();
+    let mut page_slug = String::new();
 
     let mut xml = Reader::from_reader(reader);
     let mut buf = Vec::with_capacity(1 << 16);
@@ -618,8 +628,12 @@ pub fn build_links(
                     b"ns" if in_page => in_ns = true,
                     b"text" if in_page => {
                         in_text = true;
-                        want_text = ns == "0" && redirect.is_none() && titles.contains_key(&title)
-                            && !seen_src.contains(&title);
+                        want_text = false;
+                        if ns == "0" && redirect.is_none() {
+                            page_slug = crate::clean::make_slug(&title, 80);
+                            want_text = !page_slug.is_empty() && slugs.contains(page_slug.as_str())
+                                && !claimed_slugs.contains(&page_slug);
+                        }
                     }
                     _ => {}
                 },
@@ -656,10 +670,19 @@ pub fn build_links(
                                     redirects.insert(title.clone(), to);
                                 }
                             } else if want_text {
-                                let slug = titles[&title].clone();
-                                seen_src.insert(title.clone());
+                                let slug = page_slug.clone();
+                                let exact = titles.get(&title) == Some(&slug);
+                                let passes = exact || (crate::wikipedia::is_stem_article(&title, &text)
+                                    && crate::clean::clean_text(&crate::wikipedia::strip_wikitext(&text)).len() >= 200);
+                                if !passes {
+                                    st.sources_rejected += 1;
+                                    continue;
+                                }
+                                claimed_slugs.insert(slug.clone());
+                                claimed.insert(title.clone(), slug.clone());
                                 st.sources_matched += 1;
-                                process_page(&slug, &text, titles, &mut st, &mut ins_stage, &mut ins_pend, &mut ins_meta)?;
+                                st.sources_by_slug += (!exact) as u64;
+                                process_page(&slug, &text, &mut st, &mut ins_pend, &mut ins_meta)?;
                                 let extras = std::panic::catch_unwind(|| {
                                     (extract_refs(&text), extract_categories(&text), extract_sections(&text), extract_external(&text))
                                 });
@@ -737,10 +760,10 @@ pub fn build_links(
         while let Some(r) = rows.next()? {
             let (src, ord, anchor, target): (String, i64, String, String) =
                 (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?);
-            match resolve_redirect(&target, &redirects, titles) {
-                Some(dst) if dst == src => st.dropped_self += 1,
-                Some(dst) => {
-                    st.resolved_via_redirect += 1;
+            match resolve(&target, &redirects, &claimed) {
+                Some((dst, _)) if dst == src => st.dropped_self += 1,
+                Some((dst, via)) => {
+                    st.resolved_via_redirect += via as u64;
                     resolved.push((src, ord, anchor, dst.to_string()));
                 }
                 None => st.dropped_not_in_lore += 1,
@@ -757,7 +780,7 @@ pub fn build_links(
     }
     conn.execute_batch("COMMIT")?;
 
-    st.sources_missing = titles.len() as u64 - st.sources_matched;
+    st.sources_missing = slugs.len() as u64 - st.sources_matched;
     eprintln!("  deduplicating and indexing");
     conn.execute_batch(
         "DROP TABLE pending;
@@ -796,16 +819,21 @@ pub fn install(out: &Path) -> Result<()> {
     Ok(())
 }
 
-fn resolve_redirect<'a>(
+/// Target title -> claimed slug, directly or through up to 5 redirect hops.
+/// The bool says whether a redirect was followed.
+fn resolve<'a>(
     target: &str,
     redirects: &HashMap<String, String>,
-    titles: &'a HashMap<String, String>,
-) -> Option<&'a str> {
+    claimed: &'a HashMap<String, String>,
+) -> Option<(&'a str, bool)> {
+    if let Some(s) = claimed.get(target) {
+        return Some((s, false));
+    }
     let mut cur = target;
     for _ in 0..5 {
         cur = redirects.get(cur)?;
-        if let Some(s) = titles.get(cur) {
-            return Some(s);
+        if let Some(s) = claimed.get(cur) {
+            return Some((s, true));
         }
     }
     None
@@ -815,9 +843,7 @@ fn resolve_redirect<'a>(
 fn process_page(
     slug: &str,
     text: &str,
-    titles: &HashMap<String, String>,
     st: &mut LinkStats,
-    ins_stage: &mut rusqlite::Statement,
     ins_pend: &mut rusqlite::Statement,
     ins_meta: &mut rusqlite::Statement,
 ) -> Result<()> {
@@ -831,14 +857,6 @@ fn process_page(
         st.links_seen += 1;
         if l.target.is_empty() {
             st.dropped_section_only += 1;
-            continue;
-        }
-        if let Some(dst) = titles.get(&l.target) {
-            if dst == slug {
-                st.dropped_self += 1;
-                continue;
-            }
-            ins_stage.execute(params![slug, ord as i64, l.anchor, dst])?;
             continue;
         }
         if is_namespaced(&l.target) {

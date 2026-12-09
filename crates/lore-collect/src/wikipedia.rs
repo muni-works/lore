@@ -78,7 +78,7 @@ const NON_STEM_CATEGORIES: &[&str] = &[
     "political", "military history", "religious",
 ];
 
-fn is_stem_article(title: &str, text: &str) -> bool {
+pub(crate) fn is_stem_article(title: &str, text: &str) -> bool {
     let lower_title = title.to_lowercase();
     // Take first ~2000 bytes but on a char boundary
     let end = text.len().min(2000);
