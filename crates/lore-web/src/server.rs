@@ -112,6 +112,7 @@ pub async fn serve(db_path: String, port: u16) -> Result<()> {
         "loaded level index"
     );
     tracing::info!(enabled = state.semantic_enabled(), "semantic search");
+    place_today_soon(&state);
     if state.semantic_enabled() {
         let st = state.clone();
         tokio::spawn(async move {
@@ -572,25 +573,18 @@ async fn index_handler(State(state): State<Arc<AppState>>) -> Response {
         let Some(atlas) = &s.atlas else {
             return s.with_db(|db| crate::home::render_main(db, &s.home, s.total));
         };
-        let today = match s.with_db(|db| crate::home::today(db, &s.home))? {
-            None => None,
-            Some(t) => {
-                let cached = s.today_at.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                let at = match cached {
-                    Some((slug, at)) if slug == t.slug => at,
-                    _ => {
-                        let at = place_today(s, atlas, &t);
-                        *s.today_at.lock().unwrap_or_else(|e| e.into_inner()) = Some((t.slug.clone(), at));
-                        at
-                    }
-                };
-                Some((t, at))
-            }
-        };
+        // The marker's position is worked out in the background (it can need the
+        // embedding server); until it is known the page shows no marker.
+        let today = s.with_db(|db| crate::home::today(db, &s.home))?.map(|t| {
+            let cached = s.today_at.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let at = cached.filter(|(slug, _)| *slug == t.slug).and_then(|(_, at)| at);
+            (t, at)
+        });
         let view = crate::home::AtlasView { built_at: atlas.built_at, placed: atlas.len(), today };
         Ok(crate::home::render_atlas_main(&view, s.total))
     })
     .await;
+    place_today_soon(&state);
     match main {
         Ok(main) => page("lore", total, "", true, &main).into_response(),
         Err(e) => err500(e),
@@ -610,32 +604,50 @@ fn rowid_of(s: &AppState, slug: &str) -> Result<Option<u32>> {
     })
 }
 
-/// The best search hit for `q` that is on the map, with its position.
-fn locate(s: &AppState, atlas: &Atlas, q: &str) -> Result<Option<([f32; 3], lore_query::Hit)>> {
-    for h in s.search(q, 10)?.hits {
+/// The best search hit for `q` that is on the map, with its position, and
+/// whether the search used meaning as well as keywords.
+fn locate(s: &AppState, atlas: &Atlas, q: &str) -> Result<(Option<([f32; 3], lore_query::Hit)>, bool)> {
+    let r = s.search(q, 10)?;
+    for h in r.hits {
         if let Some(p) = rowid_of(s, &h.slug)?.and_then(|r| atlas.position(r)) {
-            return Ok(Some((p, h)));
+            return Ok((Some((p, h)), r.semantic));
         }
     }
-    Ok(None)
+    Ok((None, r.semantic))
 }
 
 /// Today's article on the map: its own position when it is placed, otherwise
-/// that of the placed article closest to it in meaning.
-fn place_today(s: &AppState, atlas: &Atlas, t: &crate::home::Today) -> Option<[f32; 3]> {
-    if let Ok(Some(p)) = rowid_of(s, &t.slug).map(|r| r.and_then(|r| atlas.position(r))) {
-        return Some(p);
+/// that of the best placed hit of a search for its opening text. `Err` means
+/// "ask again later": a keyword-only answer is not a placement by meaning.
+fn place_today(s: &AppState, atlas: &Atlas, t: &crate::home::Today) -> Result<Option<[f32; 3]>> {
+    if let Some(p) = rowid_of(s, &t.slug)?.and_then(|r| atlas.position(r)) {
+        return Ok(Some(p));
     }
-    if !s.semantic_enabled() {
-        return None;
+    let (found, semantic) = locate(s, atlas, &format!("{}. {}", t.title, t.lead))?;
+    anyhow::ensure!(semantic, "semantic search unavailable");
+    Ok(found.map(|(p, _)| p))
+}
+
+/// Work out where today's article sits, off the request path, unless that is
+/// already known. A failure is not remembered, so a later page view tries again.
+fn place_today_soon(state: &Arc<AppState>) {
+    if state.atlas.is_none() {
+        return;
     }
-    match locate(s, atlas, &format!("{}. {}", t.title, t.lead)) {
-        Ok(found) => found.map(|(p, _)| p),
-        Err(e) => {
-            tracing::warn!("could not place today's article: {e:#}");
-            None
+    let st = state.clone();
+    tokio::task::spawn_blocking(move || {
+        let (Some(atlas), Ok(Some(t))) = (&st.atlas, st.with_db(|db| crate::home::today(db, &st.home))) else {
+            return;
+        };
+        let known = matches!(&*st.today_at.lock().unwrap_or_else(|e| e.into_inner()), Some((slug, _)) if *slug == t.slug);
+        if known {
+            return;
         }
-    }
+        match place_today(&st, atlas, &t) {
+            Ok(at) => *st.today_at.lock().unwrap_or_else(|e| e.into_inner()) = Some((t.slug, at)),
+            Err(e) => tracing::warn!("today's article not placed yet: {e:#}"),
+        }
+    });
 }
 
 /// Atlas files are fetched with the build time in the address, so they can be cached for good.
@@ -683,7 +695,7 @@ async fn atlas_locate_handler(
     }
     let found = blocking(&state, move |s| {
         let Some(atlas) = &s.atlas else { return Ok(None) };
-        Ok(locate(s, atlas, &q)?.map(|(p, h)| Located {
+        Ok(locate(s, atlas, &q)?.0.map(|(p, h)| Located {
             p,
             title: clean_title(&h.title).to_string(),
             slug: h.slug,

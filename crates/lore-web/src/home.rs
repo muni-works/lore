@@ -260,6 +260,7 @@ pub fn render_atlas_main(view: &AtlasView, total: u64) -> String {
     format!(
         r#"<main class="home-atlas">
 <h1 class="display">Everything worth knowing.<br><span class="dim">At the level you need it.</span></h1>
+<noscript><style>.atlas {{ display: none; }}</style></noscript>
 <section class="atlas" id="atlas" data-built="{built}"{marker}>
 <canvas id="atlas-canvas" role="img" aria-label="Map of {placed} articles, placed by meaning"></canvas>
 </section>

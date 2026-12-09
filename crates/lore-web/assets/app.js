@@ -197,7 +197,7 @@
         fetch("/api/atlas" + v).then((r) => r.json()),
         fetch("/api/atlas/points" + v).then((r) => r.arrayBuffer()),
       ]);
-    } catch { return; }
+    } catch { atlas.hidden = true; return; }
     const m = meta.points, ids = new Uint32Array(buf, 0, m), raw = new Uint16Array(buf, m * 4, m * 3);
     const P = Float32Array.from(raw, (x) => x / 32767.5 - 1);
     const SX = new Float32Array(m), SY = new Float32Array(m), SZ = new Float32Array(m);
@@ -239,16 +239,20 @@
       return [w / 2 + X * scale * k, h / 2 - Y * scale * k, Z];
     };
     const put = (e, x, y, shift) => { e.style.transform = `translate(${Math.round(x)}px,${Math.round(y)}px) translate(${shift})`; };
-    const frame = () => {
+    let last = 0;
+    const frame = (now) => {
       requestAnimationFrame(frame);
       if (!seen || document.hidden) return;
+      // the slow turn needs no more than 30 frames a second; dragging gets every frame
+      if (!drag && now - last < 32) return;
+      const dt = Math.min(100, now - last); last = now;
       const nw = atlas.clientWidth, nh = atlas.clientHeight, nd = Math.min(2, devicePixelRatio || 1);
       if (nw !== w || nh !== h || nd !== dpr || !img) {
         w = nw; h = nh; dpr = nd; cv.width = Math.round(w * dpr); cv.height = Math.round(h * dpr);
         img = g.createImageData(cv.width, cv.height); px = new Uint32Array(img.data.buffer);
       }
       scale = Math.min(w * 0.6, h * 0.62);
-      if (!still && !drag) ry += 0.0022;
+      if (!still && !drag) ry += dt * 0.00013;
       cy = Math.cos(ry); sy = Math.sin(ry); cx = Math.cos(rx); sx = Math.sin(rx);
       if (cur && target) for (let j = 0; j < 3; j++) cur[j] += (target.p[j] - cur[j]) * 0.12;
 
