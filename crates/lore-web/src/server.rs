@@ -138,6 +138,7 @@ pub async fn serve(db_path: String, port: u16) -> Result<()> {
         .route("/api/atlas", get(atlas_handler))
         .route("/api/atlas/points", get(atlas_points_handler))
         .route("/api/atlas/locate", get(atlas_locate_handler))
+        .route("/api/atlas/peek", get(atlas_peek_handler))
         .route("/atlas/open", get(atlas_open_handler))
         .route("/healthz", get(|| async { "ok" }))
         .route("/static/style.css", get(|| async { asset(CSS, "text/css; charset=utf-8") }))
@@ -711,6 +712,43 @@ async fn atlas_locate_handler(
 #[derive(Deserialize)]
 struct OpenQuery {
     id: u32,
+}
+
+#[derive(Serialize)]
+struct Peek {
+    slug: String,
+    title: String,
+    source: String,
+    lead: String,
+}
+
+/// What a point on the map stands for, for the preview shown before a click.
+async fn atlas_peek_handler(State(state): State<Arc<AppState>>, Query(q): Query<OpenQuery>) -> Response {
+    let peek = blocking(&state, move |s| {
+        let slug: Option<String> = s.with_db(|db| {
+            Ok(rusqlite::OptionalExtension::optional(db.conn().query_row(
+                "SELECT slug FROM articles WHERE rowid = ?1",
+                [q.id],
+                |r| r.get(0),
+            ))?)
+        })?;
+        let Some(a) = slug.map(|slug| s.article(&slug)).transpose()?.flatten() else {
+            return Ok(None);
+        };
+        Ok(Some(Peek {
+            title: clean_title(&a.title).to_string(),
+            lead: crate::home::lead(&a.body, 170),
+            source: source_label(&source_str(&a.source)).to_lowercase(),
+            slug: a.slug,
+        }))
+    })
+    .await;
+    match peek {
+        // a point always stands for the same article, so the preview can be kept
+        Ok(Some(p)) => ([(header::CACHE_CONTROL, "public, max-age=86400")], Json(p)).into_response(),
+        Ok(None) => StatusCode::NOT_FOUND.into_response(),
+        Err(e) => err500(e),
+    }
 }
 
 /// Open the article a point on the map stands for.

@@ -83,7 +83,7 @@ impl HomeIndex {
 }
 
 /// First paragraph of a markdown/plaintext body as plain text, cut at a word.
-fn lead(body: &str, max: usize) -> String {
+pub(crate) fn lead(body: &str, max: usize) -> String {
     let para = body
         .split("\n\n")
         .map(str::trim)
@@ -249,7 +249,7 @@ pub fn render_atlas_main(view: &AtlasView, total: u64) -> String {
                 None => String::new(),
             };
             let link = format!(
-                r#"Today, {}: <a class="ulink" href="/article/{}">{}</a> · "#,
+                r#"<span>{} <a href="/article/{}">{}</a></span>"#,
                 chrono::Utc::now().format("%-d %B"),
                 esc(&t.slug),
                 esc(&t.title)
@@ -264,7 +264,7 @@ pub fn render_atlas_main(view: &AtlasView, total: u64) -> String {
 <section class="atlas" id="atlas" data-built="{built}"{marker}>
 <canvas id="atlas-canvas" role="img" aria-label="Map of {placed} articles, placed by meaning"></canvas>
 </section>
-<p class="meta atlas-cap">{today_html}{placed} of {total} articles, placed by meaning · drag to turn, click a point to open it</p>
+<p class="atlas-foot">{today_html}<span>{placed} of {total} articles mapped</span></p>
 </main>"#,
         built = view.built_at,
         placed = fmt_count(view.placed as u64),

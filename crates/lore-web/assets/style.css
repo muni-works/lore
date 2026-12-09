@@ -108,7 +108,16 @@ h1, h2, h3, h4 { font-family: var(--sans); font-weight: 600; letter-spacing: -0.
 .atlas-label { font: 11.5px var(--mono); color: var(--mu); background: var(--bg); padding: 0 5px; white-space: nowrap; pointer-events: none; }
 .atlas-flame { width: 9px; height: 9px; background: var(--ac); pointer-events: none; }
 .atlas-tag { font: 12px var(--mono); background: var(--fg); color: var(--bg); padding: 1px 7px; white-space: nowrap; text-decoration: none; cursor: pointer; }
-.atlas-cap { margin: 14px 0 0; padding: 0 24px; }
+.atlas-foot { display: flex; justify-content: space-between; gap: 6px 24px; flex-wrap: wrap; max-width: 1180px; margin: 16px auto 0; padding: 0 24px; font: 12.5px var(--mono); color: var(--mu); text-align: left; }
+.atlas-foot a { margin-left: 10px; color: var(--fg); text-decoration: underline; text-decoration-color: var(--bd); text-underline-offset: 3px; }
+.atlas-foot a:hover { text-decoration-color: var(--fg); }
+/* what a point stands for, shown before the click */
+.atlas-peek { position: absolute; left: 0; top: 0; width: 280px; max-width: calc(100% - 24px); padding: 10px 12px 11px; background: var(--sf); border: 1px solid var(--bd); color: var(--fg); text-align: left; text-decoration: none; pointer-events: none; }
+.atlas-peek.tap { pointer-events: auto; }
+.atlas-peek b { display: block; font: 600 14px/1.3 var(--sans); letter-spacing: -0.01em; overflow-wrap: anywhere; }
+.atlas-peek i { display: block; font: 11.5px var(--mono); font-style: normal; color: var(--mu); margin: 3px 0 5px; }
+.atlas-peek span { display: block; font: 13.5px/1.5 var(--serif); color: var(--mu); }
+.atlas.aim { cursor: pointer; }
 .daily { margin-top: 28px; }
 .daily-title { font-size: 28px; line-height: 1.15; margin: 8px 0 8px; overflow-wrap: anywhere; }
 .daily-lead { font: 17px/1.7 var(--serif); color: var(--mu); margin: 0 0 10px; }

@@ -208,7 +208,8 @@
       const e = el("span", "atlas-label" + (i >= 7 ? " minor" : "")); e.textContent = name;
       return { e, p: [x, y, z] };
     });
-    const flame = el("span", "atlas-flame"), tag = el("a", "atlas-tag");
+    const flame = el("span", "atlas-flame"), tag = el("a", "atlas-tag"), peek = el("a", "atlas-peek");
+    peek.hidden = true;
     const home = atlas.dataset.pos
       ? { p: atlas.dataset.pos.split(",").map(Number), title: atlas.dataset.title, href: "/article/" + atlas.dataset.slug }
       : null;
@@ -252,7 +253,7 @@
         img = g.createImageData(cv.width, cv.height); px = new Uint32Array(img.data.buffer);
       }
       scale = Math.min(w * 0.6, h * 0.62);
-      if (!still && !drag) ry += dt * 0.00013;
+      if (!still && !drag && aim < 0) ry += dt * 0.00013;    // hold still while a point is being read
       cy = Math.cos(ry); sy = Math.sin(ry); cx = Math.cos(rx); sx = Math.sin(rx);
       if (cur && target) for (let j = 0; j < 3; j++) cur[j] += (target.p[j] - cur[j]) * 0.12;
 
@@ -275,6 +276,10 @@
         const a = P[o] - cur[0], b = P[o + 1] - cur[1], c = P[o + 2] - cur[2];
         if (a * a + b * b + c * c < 0.018) dot(i, fg);
       }
+      if (aim >= 0) {   // the point under the pointer, larger; not amber: the marker is the only flame
+        const x0 = Math.round(SX[aim] * dpr) - d, y0 = Math.round(SY[aim] * dpr) - d, e = d * 3;
+        if (x0 >= 0 && y0 >= 0 && x0 + e <= W && y0 + e <= H) for (let b = 0; b < e; b++) px.fill(fg, (y0 + b) * W + x0, (y0 + b) * W + x0 + e);
+      }
       g.putImageData(img, 0, 0);
       for (const l of labels) { const q = project(...l.p); put(l.e, q[0], q[1], "-50%,-50%"); l.e.style.opacity = q[2] > 0.25 ? 0.35 : 1; }
       if (cur) {
@@ -286,31 +291,70 @@
     new IntersectionObserver((es) => { seen = es[0].isIntersecting; }).observe(atlas);
     requestAnimationFrame(frame);
 
-    // drag turns; a press that does not move is a click on the nearest point
+    // ---- pointing at points: a preview of the article before the click ----
+    let aim = -1, peekT = 0, peekCtl = null;
+    const peeks = new Map();
+    const nearest = (e) => {
+      const r = atlas.getBoundingClientRect(), x = e.clientX - r.left, y = e.clientY - r.top;
+      let best = -1, bd = 14 * 14;
+      for (let i = 0; i < m; i++) {
+        const dd = (SX[i] - x) ** 2 + (SY[i] - y) ** 2 + (SZ[i] > 0 ? 40 : 0);   // prefer the near side
+        if (dd < bd) { bd = dd; best = i; }
+      }
+      return best;
+    };
+    const unaim = () => { aim = -1; clearTimeout(peekT); if (peekCtl) peekCtl.abort(); peek.hidden = true; atlas.classList.remove("aim"); };
+    const fill = (i, p, tap) => {
+      if (aim !== i) return;
+      const node = (t, text) => { const e = document.createElement(t); e.textContent = text; return e; };
+      peek.replaceChildren(node("b", p.title), node("i", p.source), node("span", p.lead));
+      peek.href = "/article/" + p.slug; peek.classList.toggle("tap", tap); peek.hidden = false;
+      // beside the point, flipped to stay inside the map
+      const pw = peek.offsetWidth, ph = peek.offsetHeight;
+      const x = SX[i] + 16 + pw > w ? SX[i] - 16 - pw : SX[i] + 16, y = Math.min(h - ph - 8, Math.max(8, SY[i] - 14));
+      peek.style.transform = `translate(${Math.round(Math.max(8, x))}px,${Math.round(y)}px)`;
+    };
+    const point = (i, tap) => {
+      if (i === aim) return;
+      unaim();
+      if (i < 0) return;
+      aim = i; atlas.classList.add("aim");
+      const id = ids[i];
+      if (peeks.has(id)) { fill(i, peeks.get(id), tap); return; }
+      peekT = setTimeout(async () => {
+        peekCtl = new AbortController();
+        try {
+          const r = await fetch("/api/atlas/peek?id=" + id, { signal: peekCtl.signal });
+          if (!r.ok) return;
+          const p = await r.json(); peeks.set(id, p); fill(i, p, tap);
+        } catch {}
+      }, 70);
+    };
+
+    // drag turns; a press that does not move is a click on the nearest point.
+    // with a mouse the preview follows the pointer and a click opens the article;
+    // by touch, a tap shows the preview and tapping the preview opens it
     atlas.addEventListener("pointerdown", (e) => {
-      if (e.target === tag) return;
+      if (e.target === tag || peek.contains(e.target)) return;
       drag = { x: e.clientX, y: e.clientY, ry, rx, moved: false };
       atlas.setPointerCapture(e.pointerId);
     });
     atlas.addEventListener("pointermove", (e) => {
-      if (!drag) return;
+      if (!drag) { if (e.pointerType === "mouse" && e.target !== tag) point(nearest(e), false); return; }
       const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
-      if (Math.abs(dx) + Math.abs(dy) > 5) { drag.moved = true; atlas.classList.add("turning"); }
+      if (Math.abs(dx) + Math.abs(dy) > 5 && !drag.moved) { drag.moved = true; atlas.classList.add("turning"); unaim(); }
       if (drag.moved) { ry = drag.ry + dx * 0.007; rx = Math.max(-1.3, Math.min(1.3, drag.rx + dy * 0.007)); }
     });
     const release = (e) => {
       const was = drag; drag = null; atlas.classList.remove("turning");
       if (!was || was.moved || e.type !== "pointerup") return;
-      const r = atlas.getBoundingClientRect(), px = e.clientX - r.left, py = e.clientY - r.top;
-      let best = -1, bd = 14 * 14;
-      for (let i = 0; i < m; i++) {
-        const dd = (SX[i] - px) ** 2 + (SY[i] - py) ** 2 + (SZ[i] > 0 ? 40 : 0);   // prefer the near side
-        if (dd < bd) { bd = dd; best = i; }
-      }
+      const best = nearest(e);
+      if (e.pointerType !== "mouse") { point(best, true); return; }
       if (best >= 0) location.href = "/atlas/open?id=" + ids[best];
     };
     atlas.addEventListener("pointerup", release);
     atlas.addEventListener("pointercancel", release);
+    atlas.addEventListener("pointerleave", (e) => { if (e.pointerType === "mouse") unaim(); });
 
     // the marker follows the search box: where would this query land?
     let lt = 0, ctl = null;
