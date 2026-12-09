@@ -266,6 +266,33 @@ pub struct Lore {
     links_db: Option<Mutex<rusqlite::Connection>>,
 }
 
+/// A citation recovered from the dump (`refs` in links.db).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct Citation {
+    pub title: Option<String>,
+    pub url: Option<String>,
+    pub author: Option<String>,
+    pub date: Option<String>,
+    /// Journal / website / publisher.
+    pub work: Option<String>,
+    /// Readable one-line rendering; always set.
+    pub text: String,
+}
+
+/// An external link from the page (mostly its "External links" section).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ExtLink {
+    pub url: String,
+    pub text: Option<String>,
+}
+
+/// Per-page extras: lead image file name (not fetched) and infobox flag.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct PageMeta {
+    pub image: Option<String>,
+    pub infobox: bool,
+}
+
 /// Default `links.db` location: `LORE_LINKS_DB`, else next to `lore.db`.
 pub fn links_db_path(db_path: &str) -> PathBuf {
     if let Ok(p) = std::env::var("LORE_LINKS_DB") {
@@ -339,6 +366,58 @@ impl Lore {
         let mut stmt = c.prepare_cached("SELECT anchor, dst FROM links WHERE src = ?1 ORDER BY ord")?;
         let rows = stmt.query_map(params![base], |r| Ok((r.get(0)?, r.get(1)?)))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Run a query on links.db; a missing file or table (older build) is empty.
+    fn on_links<T: Default>(&self, f: impl FnOnce(&rusqlite::Connection) -> rusqlite::Result<T>) -> Result<T> {
+        let Some(c) = &self.links_db else { return Ok(T::default()) };
+        let c = c.lock().unwrap_or_else(|e| e.into_inner());
+        match f(&c) {
+            Ok(v) => Ok(v),
+            Err(rusqlite::Error::SqliteFailure(_, Some(m))) if m.starts_with("no such table") => Ok(T::default()),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Citations of an article (original version), in document order.
+    pub fn refs(&self, slug: &str) -> Result<Vec<Citation>> {
+        let base = self.levels.base(slug).to_string();
+        self.on_links(|c| {
+            c.prepare_cached(
+                "SELECT title, url, author, date, work, text FROM refs WHERE src = ?1 ORDER BY ord",
+            )?
+            .query_map(params![base], |r| {
+                Ok(Citation {
+                    title: r.get(0)?,
+                    url: r.get(1)?,
+                    author: r.get(2)?,
+                    date: r.get(3)?,
+                    work: r.get(4)?,
+                    text: r.get(5)?,
+                })
+            })?
+            .collect()
+        })
+    }
+
+    /// External links of an article (original version), in document order.
+    pub fn external_links(&self, slug: &str) -> Result<Vec<ExtLink>> {
+        let base = self.levels.base(slug).to_string();
+        self.on_links(|c| {
+            c.prepare_cached("SELECT url, text FROM ext_links WHERE src = ?1 ORDER BY ord")?
+                .query_map(params![base], |r| Ok(ExtLink { url: r.get(0)?, text: r.get(1)? }))?
+                .collect()
+        })
+    }
+
+    /// Lead image and infobox flag, if the page was in the dump.
+    pub fn page_meta(&self, slug: &str) -> Result<Option<PageMeta>> {
+        let base = self.levels.base(slug).to_string();
+        self.on_links(|c| {
+            c.prepare_cached("SELECT image, infobox FROM page_meta WHERE slug = ?1")?
+                .query_row(params![base], |r| Ok(PageMeta { image: r.get(0)?, infobox: r.get::<_, i64>(1)? != 0 }))
+                .optional()
+        })
     }
 
     /// Articles that link here: `(slug, title)`, at most `limit`, plus the total count.

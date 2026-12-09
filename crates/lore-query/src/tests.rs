@@ -204,7 +204,14 @@ fn links_fixture() -> (Lore, std::path::PathBuf) {
                                   ('entropy', 1, 'heat', 'heat'),
                                   ('heat', 0, 'entropy', 'entropy'),
                                   ('heat', 3, 'Entropy', 'entropy'),
-                                  ('temperature', 2, 'entropy', 'entropy');",
+                                  ('temperature', 2, 'entropy', 'entropy');
+         CREATE TABLE refs (src TEXT NOT NULL, ord INTEGER NOT NULL, name TEXT, title TEXT, url TEXT, author TEXT,
+                            date TEXT, work TEXT, text TEXT NOT NULL, PRIMARY KEY (src, ord)) WITHOUT ROWID;
+         INSERT INTO refs VALUES ('entropy', 1, NULL, NULL, NULL, NULL, NULL, NULL, 'Plain note.'),
+                                 ('entropy', 0, 'w', 'General properties', 'https://doi.org/x', 'Wehrl, A.', '1978', 'RMP',
+                                  'Wehrl, A. 1978. General properties. RMP');
+         CREATE TABLE page_meta (slug TEXT PRIMARY KEY, image TEXT, infobox INTEGER NOT NULL) WITHOUT ROWID;
+         INSERT INTO page_meta VALUES ('entropy', 'Ice.jpg', 1);",
     )
     .unwrap();
     drop(c);
@@ -240,4 +247,18 @@ fn links_missing_file_is_empty() {
     assert!(!l.links_enabled());
     assert!(l.links("entropy").unwrap().is_empty());
     assert_eq!(l.backlinks("entropy", 5).unwrap(), (vec![], 0));
+}
+
+#[test]
+fn refs_meta_and_missing_tables() {
+    let (l, dir) = links_fixture();
+    let r = l.refs("entropy-intro").unwrap();
+    assert_eq!(r.len(), 2);
+    assert_eq!(r[0].author.as_deref(), Some("Wehrl, A."));
+    assert_eq!(r[1].text, "Plain note.");
+    assert_eq!(l.page_meta("entropy").unwrap(), Some(PageMeta { image: Some("Ice.jpg".into()), infobox: true }));
+    assert_eq!(l.page_meta("heat").unwrap(), None);
+    // ext_links table absent in this fixture: empty, not an error.
+    assert!(l.external_links("entropy").unwrap().is_empty());
+    std::fs::remove_dir_all(dir).ok();
 }
