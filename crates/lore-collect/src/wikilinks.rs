@@ -257,18 +257,26 @@ pub struct LinkStats {
 }
 
 /// Map of lore wikipedia titles to slugs, read from `lore.db` read-only.
-/// Synth-derived rows copy `source`, so only stage `raw` counts.
+///
+/// Walks `idx_articles_source`, which yields rows in rowid order (mostly
+/// sequential reads), and reads only `title`/`slug`: they precede `body`, so no
+/// overflow pages are touched. Synth rewrites copy `source` but come later in
+/// rowid order, so on a title clash the original (first) row wins.
 pub fn load_titles(db_path: &str) -> Result<HashMap<String, String>> {
     let db = lore_db::LoreDb::open_readonly(db_path)?;
     let mut stmt = db.conn().prepare(
-        "SELECT title, slug FROM articles WHERE source = 'wikipedia' AND stage = 'raw'",
+        "SELECT title, slug FROM articles INDEXED BY idx_articles_source WHERE source = 'wikipedia'",
     )?;
     let mut rows = stmt.query([])?;
     let mut m = HashMap::new();
+    let t0 = std::time::Instant::now();
     while let Some(r) = rows.next()? {
         let t: String = r.get(0)?;
         let s: String = r.get(1)?;
-        m.insert(t, s);
+        m.entry(t).or_insert(s);
+        if m.len() % 1_000_000 == 0 {
+            eprintln!("  {} titles ({:.0}s)", m.len(), t0.elapsed().as_secs_f64());
+        }
     }
     Ok(m)
 }
