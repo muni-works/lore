@@ -3,5 +3,6 @@
 //! `lore serve` — local axum dev server for browsing articles.
 //! `lore publish` — pre-renders entire corpus to static HTML + JSON.
 
+mod home;
 pub mod publish;
 pub mod server;

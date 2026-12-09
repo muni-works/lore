@@ -24,7 +24,18 @@ const FAVICON: &str = include_str!("../assets/favicon.svg");
 // State
 // ------------------------------------------------------------------
 
-type AppState = Lore;
+/// The shared query layer plus the reader's own home-page index.
+struct AppState {
+    lore: Lore,
+    home: crate::home::HomeIndex,
+}
+
+impl std::ops::Deref for AppState {
+    type Target = Lore;
+    fn deref(&self) -> &Lore {
+        &self.lore
+    }
+}
 
 /// Search hit as `/api/search` serves it: snippet is escaped HTML with `<mark>`.
 #[derive(Serialize)]
@@ -58,7 +69,13 @@ fn hybrid_search(s: &AppState, q: &str, limit: usize) -> Result<(Vec<Hit>, bool)
 
 /// Start the reader on the given port, backed by the DB at `db_path` (opened read-only).
 pub async fn serve(db_path: String, port: u16) -> Result<()> {
-    let state = Arc::new(tokio::task::spawn_blocking(move || Lore::open(&db_path)).await??);
+    let (lore, home) = tokio::task::spawn_blocking(move || -> Result<_> {
+        let lore = Lore::open(&db_path)?;
+        let home = lore.with_db(crate::home::HomeIndex::load)?;
+        Ok((lore, home))
+    })
+    .await??;
+    let state = Arc::new(AppState { lore, home });
     tracing::info!(
         parents = state.levels.children.len(),
         total = state.total,
@@ -73,7 +90,7 @@ pub async fn serve(db_path: String, port: u16) -> Result<()> {
             loop {
                 tick.tick().await;
                 let st = st.clone();
-                let _ = tokio::task::spawn_blocking(move || st.refresh()).await;
+                let _ = tokio::task::spawn_blocking(move || st.lore.refresh()).await;
             }
         });
     }
@@ -83,6 +100,7 @@ pub async fn serve(db_path: String, port: u16) -> Result<()> {
         .route("/search", get(search_page_handler))
         .route("/article/{slug}", get(article_handler))
         .route("/random", get(random_handler))
+        .route("/api/suggest", get(suggest_handler))
         .route("/api/article/{slug}", get(article_json_handler))
         .route("/api/search", get(search_json_handler))
         .route("/api/stats", get(stats_handler))
@@ -413,20 +431,6 @@ fn render_article(v: &ArticleView, total: u64) -> Html<String> {
     page(&format!("{} — lore", v.display_title), total, "", true, &main)
 }
 
-fn render_home(total: u64) -> Html<String> {
-    let main = format!(
-        r#"<main class="home">
-<h1 class="home-mark">lore</h1>
-<p class="home-sub">{} articles, read at your level.</p>
-<form class="search big" action="/search" role="search">{ICON_SEARCH}<input name="q" placeholder="Search anything" aria-label="Search" autofocus autocomplete="off" spellcheck="false"></form>
-<p class="home-links"><a href="/random">Random article</a></p>
-</main>"#,
-        fmt_count(total)
-    );
-    // Home has its own big search; keep the top bar minimal.
-    page("lore", total, "", false, &main)
-}
-
 fn render_results(q: &str, hits: &[Hit], total: u64, ms: u128, semantic: bool) -> Html<String> {
     let body = if hits.is_empty() {
         format!(
@@ -474,7 +478,26 @@ fn not_found(total: u64, slug: &str) -> Response {
 // ------------------------------------------------------------------
 
 async fn index_handler(State(state): State<Arc<AppState>>) -> Response {
-    render_home(state.total).into_response()
+    let total = state.total;
+    let main = blocking(&state, move |s| {
+        s.with_db(|db| crate::home::render_main(db, &s.home, s.total))
+    })
+    .await;
+    match main {
+        Ok(main) => page("lore", total, "", false, &main).into_response(),
+        Err(e) => err500(e),
+    }
+}
+
+async fn suggest_handler(
+    State(state): State<Arc<AppState>>,
+    Query(params): Query<SearchQuery>,
+) -> Response {
+    let q = params.q;
+    match blocking(&state, move |s| s.with_db(|db| crate::home::suggest(db, &q, 6))).await {
+        Ok(items) => Json(items).into_response(),
+        Err(e) => err500(e),
+    }
 }
 
 #[derive(Deserialize)]
