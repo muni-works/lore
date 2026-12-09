@@ -37,6 +37,9 @@ pub fn strip_with_links(text: &str) -> (String, Vec<RawLink>) {
     let mut out = String::with_capacity(text.len());
     let mut links = Vec::new();
     let mut chars = text.chars().peekable();
+    // The stored bodies have <ref> contents removed (the import evidently ran
+    // a stricter stripper than this one), so links inside refs are not emitted.
+    let mut in_ref = false;
 
     while let Some(ch) = chars.next() {
         match ch {
@@ -49,6 +52,11 @@ pub fn strip_with_links(text: &str) -> (String, Vec<RawLink>) {
                     tag.push(c);
                 }
                 let tag_lower = tag.to_lowercase();
+                if tag_lower.starts_with("ref") && !tag_lower.trim_end().ends_with('/') {
+                    in_ref = true;
+                } else if tag_lower.starts_with("/ref") {
+                    in_ref = false;
+                }
                 if tag_lower.starts_with("ref") || tag_lower.starts_with("/ref")
                     || tag_lower.starts_with("nowiki") || tag_lower.starts_with("/nowiki")
                     || tag_lower.starts_with("!--")
@@ -97,7 +105,7 @@ pub fn strip_with_links(text: &str) -> (String, Vec<RawLink>) {
                 let target_raw = link.split('|').next().unwrap_or("");
                 let anchor = format!("{display}{trail}");
                 let anchor = anchor.split_whitespace().collect::<Vec<_>>().join(" ");
-                if !anchor.is_empty() && !display.contains('\n') {
+                if !in_ref && !anchor.is_empty() && !display.contains('\n') {
                     links.push(RawLink { target: normalize_title(target_raw), anchor });
                 }
             }

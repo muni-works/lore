@@ -33,8 +33,10 @@ fn skipped_forms() {
 
 #[test]
 fn refs_and_tables_keep_links() {
-    // strip_wikitext drops the <ref> tags but keeps their content.
-    assert_eq!(links("x<ref>see [[Atom]]</ref>"), vec![l("Atom", "Atom")]);
+    // Stored bodies lose <ref> contents, so links there are not emitted;
+    // a self-closing <ref name=x/> doesn't open a ref.
+    assert!(links("x<ref>see [[Atom]]</ref>").is_empty());
+    assert_eq!(links("a<ref name=\"n\" /> [[Ion]]<ref>[[X]]</ref> [[Atom]]"), vec![l("Ion", "Ion"), l("Atom", "Atom")]);
     assert_eq!(
         links("{|\n|-\n| [[Hydrogen|H]] || [[Helium]]\n|}"),
         vec![l("Hydrogen", "H"), l("Helium", "Helium")]
