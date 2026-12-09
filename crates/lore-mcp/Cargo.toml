@@ -1,0 +1,22 @@
+[package]
+name = "lore-mcp"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "lore-mcp"
+path = "src/main.rs"
+
+[dependencies]
+lore-query = { workspace = true }
+lore-core = { workspace = true }
+anyhow = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+clap = { workspace = true, features = ["env"] }
+rmcp = { version = "3.13.0", features = ["server", "macros", "transport-io", "transport-streamable-http-server"] }
+schemars = "1"
+axum = "0.8"

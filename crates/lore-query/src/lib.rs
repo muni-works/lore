@@ -1,0 +1,678 @@
+//! lore-query: the shared read side of lore.
+//!
+//! One [`Lore`] handle owns a small pool of read-only db connections, the
+//! reading-level index, and (optionally) the vector store plus the embeddings
+//! client used for semantic search. The wiki reader (`lore-web`) and the MCP
+//! server (`lore-mcp`) are both thin faces over it.
+//!
+//! Everything here is blocking (rusqlite + `reqwest::blocking`); async callers
+//! should wrap calls in `spawn_blocking`.
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+
+use anyhow::Result;
+use lore_core::Article;
+use lore_db::LoreDb;
+use lore_embed::openai::OpenAiEmbedder;
+use lore_embed::vecstore::VecIndex;
+use rusqlite::{params, OptionalExtension};
+use serde::Serialize;
+
+/// Connections in the default pool.
+pub const POOL: usize = 4;
+/// How many related items an article shows.
+pub const RELATED: usize = 8;
+
+/// Start of a highlighted match in [`Hit::snippet`].
+pub const MARK_START: char = '\u{2}';
+/// End of a highlighted match in [`Hit::snippet`].
+pub const MARK_END: char = '\u{3}';
+
+// ------------------------------------------------------------------
+// Levels
+// ------------------------------------------------------------------
+
+/// Reading levels, in switcher order.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Hash, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Level {
+    Original,
+    Core,
+    Intro,
+    Intermediate,
+    Expert,
+}
+
+impl Level {
+    pub const ALL: [Level; 5] = [
+        Level::Original,
+        Level::Core,
+        Level::Intro,
+        Level::Intermediate,
+        Level::Expert,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Level::Original => "Original",
+            Level::Core => "Core",
+            Level::Intro => "Intro",
+            Level::Intermediate => "Intermediate",
+            Level::Expert => "Expert",
+        }
+    }
+
+    /// Slug suffix used by derived articles (`<parent>-<suffix>`).
+    pub fn from_suffix(s: &str) -> Option<Self> {
+        match s {
+            "compressed" => Some(Level::Core),
+            "intro" => Some(Level::Intro),
+            "intermediate" => Some(Level::Intermediate),
+            "expert" => Some(Level::Expert),
+            _ => None,
+        }
+    }
+
+    /// Parse a user-supplied level name (label, lowercase, or slug suffix).
+    pub fn parse(s: &str) -> Option<Self> {
+        let s = s.trim().to_ascii_lowercase();
+        match s.as_str() {
+            "original" | "raw" => Some(Level::Original),
+            "core" => Some(Level::Core),
+            other => Self::from_suffix(other),
+        }
+    }
+}
+
+/// parent slug -> derived versions, and child slug -> parent slug.
+/// Built once at startup from the (small, indexed) compressed/leveled stages,
+/// because `parent_slug` has no index and a lookup scans 10M rows.
+#[derive(Default, Debug)]
+pub struct Levels {
+    pub children: HashMap<String, Vec<(Level, String)>>,
+    pub parent: HashMap<String, String>,
+}
+
+impl Levels {
+    pub fn load(db: &LoreDb) -> Result<Self> {
+        let mut lv = Levels::default();
+        let mut stmt = db.conn().prepare(
+            "SELECT slug, parent_slug FROM articles
+             WHERE stage IN ('compressed','leveled') AND parent_slug IS NOT NULL",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            let slug: String = r.get(0)?;
+            let parent: String = r.get(1)?;
+            let Some(level) = slug
+                .strip_prefix(parent.as_str())
+                .and_then(|s| s.strip_prefix('-'))
+                .and_then(Level::from_suffix)
+            else {
+                continue;
+            };
+            lv.parent.insert(slug.clone(), parent.clone());
+            lv.children.entry(parent).or_default().push((level, slug));
+        }
+        for v in lv.children.values_mut() {
+            v.sort();
+        }
+        Ok(lv)
+    }
+
+    /// The original (parent) slug for any slug.
+    pub fn base<'a>(&'a self, slug: &'a str) -> &'a str {
+        self.parent.get(slug).map(String::as_str).unwrap_or(slug)
+    }
+
+    /// All versions of `base`, Original first. Empty when it has no derived versions.
+    pub fn versions(&self, base: &str) -> Vec<(Level, String)> {
+        let mut out = Vec::new();
+        if let Some(kids) = self.children.get(base) {
+            out.push((Level::Original, base.to_string()));
+            out.extend(kids.iter().cloned());
+        }
+        out
+    }
+}
+
+// ------------------------------------------------------------------
+// Semantic
+// ------------------------------------------------------------------
+
+/// Optional semantic search: a flat vector store plus the embeddings server
+/// used for queries. Configured via `LORE_VEC_DIR` and `LORE_EMBED_URL`
+/// (and `LORE_EMBED_KEY`, read by the embedder).
+pub struct Semantic {
+    dir: PathBuf,
+    index: RwLock<Option<Arc<VecIndex>>>,
+    embedder: OpenAiEmbedder,
+}
+
+impl Semantic {
+    pub fn from_env() -> Option<Self> {
+        let dir = std::env::var("LORE_VEC_DIR").ok()?;
+        let url = std::env::var("LORE_EMBED_URL").ok()?;
+        Some(Self::new(PathBuf::from(dir), &url))
+    }
+
+    pub fn new(dir: PathBuf, url: &str) -> Self {
+        let index = Self::load(&dir);
+        let dims = index.as_ref().map(|i| i.meta.dims).unwrap_or(512);
+        let model = index
+            .as_ref()
+            .map(|i| i.meta.model.clone())
+            .unwrap_or_else(|| "Qwen/Qwen3-Embedding-0.6B".into());
+        Self {
+            dir,
+            index: RwLock::new(index),
+            embedder: OpenAiEmbedder::new(url, &model, dims, std::time::Duration::from_secs(3)),
+        }
+    }
+
+    fn load(dir: &Path) -> Option<Arc<VecIndex>> {
+        match VecIndex::open(dir) {
+            Ok(i) if !i.is_empty() => {
+                tracing::info!(vectors = i.len(), dims = i.meta.dims, "vector store loaded");
+                Some(Arc::new(i))
+            }
+            Ok(_) => None,
+            Err(e) => {
+                tracing::warn!("no vector store at {}: {e:#}", dir.display());
+                None
+            }
+        }
+    }
+
+    fn current(&self) -> Option<Arc<VecIndex>> {
+        self.index.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Re-map the store if the backfill has appended to it.
+    fn refresh(&self) {
+        let cur = self.current().map(|i| i.len()).unwrap_or(0);
+        if let Some(new) = Self::load(&self.dir) {
+            if new.len() > cur {
+                *self.index.write().unwrap_or_else(|e| e.into_inner()) = Some(new);
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------------
+// Results
+// ------------------------------------------------------------------
+
+/// A search hit. `snippet` is plain text with [`MARK_START`]..[`MARK_END`]
+/// around FTS matches (not HTML-escaped).
+#[derive(Clone, Debug, Serialize)]
+pub struct Hit {
+    pub slug: String,
+    pub title: String,
+    pub source: String,
+    pub domains: Vec<String>,
+    pub snippet: String,
+}
+
+impl Hit {
+    /// Snippet with the match markers removed.
+    pub fn plain_snippet(&self) -> String {
+        self.snippet.replace([MARK_START, MARK_END], "")
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct SearchResults {
+    pub hits: Vec<Hit>,
+    /// True when semantic results were fused in.
+    pub semantic: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Related {
+    pub items: Vec<(String, String)>, // slug, title
+    pub total: usize,
+}
+
+/// An article plus everything a reader needs around it.
+#[derive(Debug)]
+pub struct ArticleView {
+    pub article: Article,
+    /// The original (parent) slug.
+    pub base: String,
+    /// The parent's title for derived versions; the article's own otherwise.
+    pub display_title: String,
+    /// All versions incl. Original; empty if the article has no derived versions.
+    pub levels: Vec<(Level, String)>,
+    pub current: Level,
+    pub related: Related,
+}
+
+// ------------------------------------------------------------------
+// Lore
+// ------------------------------------------------------------------
+
+pub struct Lore {
+    pool: Vec<Mutex<LoreDb>>,
+    next: AtomicUsize,
+    pub levels: Levels,
+    /// max(rowid): instant, unlike COUNT(*) over 10M rows.
+    pub total: u64,
+    semantic: Option<Semantic>,
+}
+
+impl Lore {
+    /// Open the db at `path` read-only, build the level index, and configure
+    /// semantic search from the environment.
+    pub fn open(path: &str) -> Result<Self> {
+        let pool = (0..POOL)
+            .map(|_| LoreDb::open_readonly(path))
+            .collect::<Result<Vec<_>>>()?;
+        let lore = Self::from_pool(pool, Semantic::from_env())?;
+        tracing::info!(
+            parents = lore.levels.children.len(),
+            total = lore.total,
+            semantic = lore.semantic.is_some(),
+            "lore opened"
+        );
+        Ok(lore)
+    }
+
+    /// Build from already-open connections (e.g. one `LoreDb::open_memory()` in tests).
+    pub fn from_pool(pool: Vec<LoreDb>, semantic: Option<Semantic>) -> Result<Self> {
+        anyhow::ensure!(!pool.is_empty(), "empty db pool");
+        let levels = Levels::load(&pool[0])?;
+        let total: i64 = pool[0]
+            .conn()
+            .query_row("SELECT COALESCE(MAX(rowid),0) FROM articles", [], |r| r.get(0))?;
+        Ok(Self {
+            pool: pool.into_iter().map(Mutex::new).collect(),
+            next: AtomicUsize::new(0),
+            levels,
+            total: total as u64,
+            semantic,
+        })
+    }
+
+    pub fn semantic_enabled(&self) -> bool {
+        self.semantic.is_some()
+    }
+
+    /// Re-map the vector store if it grew. Cheap; call periodically.
+    pub fn refresh(&self) {
+        if let Some(s) = &self.semantic {
+            s.refresh();
+        }
+    }
+
+    pub fn with_db<T>(&self, f: impl FnOnce(&LoreDb) -> Result<T>) -> Result<T> {
+        let i = self.next.fetch_add(1, Ordering::Relaxed) % self.pool.len();
+        let db = self.pool[i].lock().unwrap_or_else(|e| e.into_inner());
+        f(&db)
+    }
+
+    /// Hybrid search: FTS (exact slug, titles, then bodies) fused with vector
+    /// hits by reciprocal rank fusion. Falls back to FTS alone if semantic is
+    /// off or the embeddings server is unreachable.
+    pub fn search(&self, q: &str, limit: usize) -> Result<SearchResults> {
+        let fts = self.with_db(|db| fts_search(db, q, limit))?;
+        let fts_only = |fts| Ok(SearchResults { hits: fts, semantic: false });
+        let Some(sem) = &self.semantic else {
+            return fts_only(fts);
+        };
+        let Some(index) = sem.current() else {
+            return fts_only(fts);
+        };
+        let qv = match sem.embedder.embed_query(q) {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::warn!("query embedding failed, FTS only: {e:#}");
+                return fts_only(fts);
+            }
+        };
+        let ids: Vec<u32> = index.search(&qv, limit, 400).into_iter().map(|(id, _)| id).collect();
+        let vec_hits = self.with_db(|db| hits_by_rowid(db, &ids))?;
+        let pinned = fts
+            .first()
+            .filter(|h| h.slug == slugify(q))
+            .map(|h| h.slug.clone());
+        Ok(SearchResults {
+            hits: fuse(fts, vec_hits, pinned.as_deref(), limit),
+            semantic: true,
+        })
+    }
+
+    /// Fetch an article. With `level`, returns that reading level of the
+    /// article's family (None if that level doesn't exist).
+    pub fn get_article(&self, slug: &str, level: Option<Level>) -> Result<Option<ArticleView>> {
+        let slug = match level {
+            None => slug.to_string(),
+            Some(l) => {
+                let base = self.levels.base(slug);
+                if l == Level::Original {
+                    base.to_string()
+                } else {
+                    match self.levels.versions(base).into_iter().find(|(x, _)| *x == l) {
+                        Some((_, s)) => s,
+                        None => return Ok(None),
+                    }
+                }
+            }
+        };
+        let Some(article) = self.with_db(|db| db.get_article(&slug))? else {
+            return Ok(None);
+        };
+        let base = self.levels.base(&article.slug).to_string();
+        let levels = self.levels.versions(&base);
+        let current = levels
+            .iter()
+            .find(|(_, sl)| *sl == article.slug)
+            .map(|(l, _)| *l)
+            .unwrap_or(Level::Original);
+        let related = self.related_for(&base, &levels)?;
+        let display_title = if base != article.slug {
+            self.with_db(|db| db.get_article(&base))?
+                .map(|p| p.title)
+                .unwrap_or_else(|| clean_title(&article.title).to_string())
+        } else {
+            article.title.clone()
+        };
+        Ok(Some(ArticleView {
+            article,
+            base,
+            display_title,
+            levels,
+            current,
+            related,
+        }))
+    }
+
+    /// Raw article row, no extras (what `/api/article` serves).
+    pub fn article(&self, slug: &str) -> Result<Option<Article>> {
+        self.with_db(|db| db.get_article(slug))
+    }
+
+    /// Linked articles, topped up with semantic neighbours, for any version of an article.
+    pub fn related(&self, slug: &str) -> Result<Related> {
+        let base = self.levels.base(slug).to_string();
+        let levels = self.levels.versions(&base);
+        self.related_for(&base, &levels)
+    }
+
+    fn related_for(&self, base: &str, levels: &[(Level, String)]) -> Result<Related> {
+        let skip: Vec<&str> = levels.iter().map(|(_, s)| s.as_str()).collect();
+        let mut related = self.with_db(|db| links(db, base, &skip))?;
+        if related.items.len() < RELATED {
+            let have: HashSet<String> = related.items.iter().map(|(sl, _)| sl.clone()).collect();
+            for (sl, t) in self.neighbours(base, RELATED).unwrap_or_default() {
+                if related.items.len() >= RELATED {
+                    break;
+                }
+                if !have.contains(&sl) && !skip.contains(&sl.as_str()) {
+                    related.items.push((sl, t));
+                    related.total += 1;
+                }
+            }
+        }
+        Ok(related)
+    }
+
+    /// Semantic neighbours of an article, if it has a vector.
+    pub fn neighbours(&self, slug: &str, k: usize) -> Result<Vec<(String, String)>> {
+        let Some(index) = self.semantic.as_ref().and_then(|x| x.current()) else {
+            return Ok(vec![]);
+        };
+        let rowid: Option<i64> = self.with_db(|db| {
+            Ok(db
+                .conn()
+                .query_row("SELECT rowid FROM articles WHERE slug = ?1", params![slug], |r| r.get(0))
+                .optional()?)
+        })?;
+        let Some(pos) = rowid.and_then(|r| index.position(r as u32)) else {
+            return Ok(vec![]);
+        };
+        let v = index.vector(pos);
+        let n = v.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-12);
+        let v: Vec<f32> = v.into_iter().map(|x| x / n).collect();
+        let ids: Vec<u32> = index
+            .search(&v, k + 1, 200)
+            .into_iter()
+            .map(|(id, _)| id)
+            .filter(|id| Some(*id as i64) != rowid)
+            .take(k)
+            .collect();
+        let hits = self.with_db(|db| hits_by_rowid(db, &ids))?;
+        Ok(hits.into_iter().map(|h| (h.slug, h.title)).collect())
+    }
+
+    /// A random article slug, preferring ones with some substance.
+    pub fn random(&self) -> Result<Option<String>> {
+        let max = self.total;
+        self.with_db(|db| random_slug(db, max))
+    }
+}
+
+// ------------------------------------------------------------------
+// Query helpers
+// ------------------------------------------------------------------
+
+/// Turn free text into a safe FTS5 query: every token quoted, implicit AND.
+pub fn fts_query(q: &str) -> Option<String> {
+    let toks: Vec<String> = q
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .take(12)
+        .map(|t| format!("\"{t}\""))
+        .collect();
+    (!toks.is_empty()).then(|| toks.join(" "))
+}
+
+pub fn slugify(q: &str) -> String {
+    let mut out = String::new();
+    for c in q.trim().chars().flat_map(char::to_lowercase) {
+        if c.is_alphanumeric() {
+            out.push(c);
+        } else if !out.ends_with('-') && !out.is_empty() {
+            out.push('-');
+        }
+    }
+    out.trim_end_matches('-').to_string()
+}
+
+/// Strip trailing " (intro)" etc. from derived titles.
+pub fn clean_title(t: &str) -> &str {
+    for suf in [" (compressed)", " (intro)", " (intermediate)", " (expert)"] {
+        if let Some(s) = t.strip_suffix(suf) {
+            return s;
+        }
+    }
+    t
+}
+
+fn parse_domains(s: &str) -> Vec<String> {
+    serde_json::from_str(s).unwrap_or_default()
+}
+
+/// Keyword search: exact slug first, then title matches, then body matches,
+/// deduped by slug and by (case-insensitive) title.
+pub fn fts_search(db: &LoreDb, q: &str, limit: usize) -> Result<Vec<Hit>> {
+    let Some(fq) = fts_query(q) else {
+        return Ok(vec![]);
+    };
+    let conn = db.conn();
+    let mut hits: Vec<Hit> = Vec::new();
+    let mut seen = HashSet::new();
+    let mut titles = HashSet::new();
+
+    // 1. exact slug match (instant, via primary key)
+    let exact = conn
+        .query_row(
+            "SELECT slug, title, source, domains, substr(body, 1, 240) FROM articles WHERE slug = ?1",
+            params![slugify(q)],
+            |r| {
+                Ok(Hit {
+                    slug: r.get(0)?,
+                    title: r.get(1)?,
+                    source: r.get(2)?,
+                    domains: parse_domains(&r.get::<_, String>(3)?),
+                    snippet: r.get::<_, String>(4)? + "…",
+                })
+            },
+        )
+        .optional()?;
+    if let Some(h) = exact {
+        seen.insert(h.slug.clone());
+        titles.insert(h.title.to_lowercase());
+        hits.push(h);
+    }
+
+    // 2. title matches, then 3. body matches. Title postings are small,
+    // so ranking them is fast; body ranking on common words can take seconds.
+    let sql = "SELECT a.slug, a.title, a.source, a.domains,
+                      snippet(articles_fts, 1, char(2), char(3), '…', 28)
+               FROM articles_fts JOIN articles a ON a.rowid = articles_fts.rowid
+               WHERE articles_fts MATCH ?1 ORDER BY rank LIMIT ?2";
+    for (query, n) in [(format!("{{title}} : {fq}"), 10), (fq.clone(), limit)] {
+        if hits.len() >= limit {
+            break;
+        }
+        let mut stmt = conn.prepare_cached(sql)?;
+        let mut rows = stmt.query(params![query, n as i64])?;
+        while let Some(r) = rows.next()? {
+            let slug: String = r.get(0)?;
+            let title: String = r.get(1)?;
+            if !seen.insert(slug.clone()) || !titles.insert(title.to_lowercase()) {
+                continue;
+            }
+            hits.push(Hit {
+                slug,
+                title,
+                source: r.get(2)?,
+                domains: parse_domains(&r.get::<_, String>(3)?),
+                snippet: r.get(4)?,
+            });
+        }
+    }
+    hits.truncate(limit);
+    Ok(hits)
+}
+
+/// Load display rows for rowids (vector hits), preserving order.
+pub fn hits_by_rowid(db: &LoreDb, ids: &[u32]) -> Result<Vec<Hit>> {
+    let mut stmt = db.conn().prepare_cached(
+        "SELECT slug, title, source, domains, substr(body, 1, 260) FROM articles WHERE rowid = ?1",
+    )?;
+    let mut out = Vec::with_capacity(ids.len());
+    for id in ids {
+        let row = stmt
+            .query_row(params![*id as i64], |r| {
+                Ok(Hit {
+                    slug: r.get(0)?,
+                    title: r.get(1)?,
+                    source: r.get(2)?,
+                    domains: parse_domains(&r.get::<_, String>(3)?),
+                    snippet: r.get::<_, String>(4)? + "…",
+                })
+            })
+            .optional()?;
+        out.extend(row);
+    }
+    Ok(out)
+}
+
+/// Reciprocal rank fusion (k = 60) of FTS and vector hits. `pinned` (the
+/// exact-slug hit) stays first; the FTS row wins for duplicates (it has
+/// highlighted snippets); results are deduped by lowercase title.
+pub fn fuse(fts: Vec<Hit>, vec_hits: Vec<Hit>, pinned: Option<&str>, limit: usize) -> Vec<Hit> {
+    const K: f32 = 60.0;
+    let mut score: HashMap<String, f32> = HashMap::new();
+    let mut rows: HashMap<String, Hit> = HashMap::new();
+    for list in [fts, vec_hits] {
+        for (rank, h) in list.into_iter().enumerate() {
+            *score.entry(h.slug.clone()).or_default() += 1.0 / (K + rank as f32 + 1.0);
+            rows.entry(h.slug.clone()).or_insert(h);
+        }
+    }
+    let mut order: Vec<(String, f32)> = score.into_iter().collect();
+    order.sort_by(|a, b| b.1.total_cmp(&a.1));
+    if let Some(p) = pinned {
+        if let Some(i) = order.iter().position(|(s, _)| s == p) {
+            let e = order.remove(i);
+            order.insert(0, e);
+        }
+    }
+    let mut titles = HashSet::new();
+    order
+        .into_iter()
+        .filter_map(|(slug, _)| rows.remove(&slug))
+        .filter(|h| titles.insert(h.title.to_lowercase()))
+        .take(limit)
+        .collect()
+}
+
+fn links(db: &LoreDb, slug: &str, skip: &[&str]) -> Result<Related> {
+    let conn = db.conn();
+    let mut stmt = conn.prepare_cached(
+        "SELECT CASE WHEN l.src_slug = ?1 THEN l.dst_slug ELSE l.src_slug END AS other,
+                COALESCE(a.title, '')
+         FROM article_links l
+         LEFT JOIN articles a ON a.slug = (CASE WHEN l.src_slug = ?1 THEN l.dst_slug ELSE l.src_slug END)
+         WHERE l.src_slug = ?1 OR l.dst_slug = ?1
+         LIMIT 200",
+    )?;
+    let mut items = Vec::new();
+    let mut seen = HashSet::new();
+    let mut rows = stmt.query(params![slug])?;
+    while let Some(r) = rows.next()? {
+        let other: String = r.get(0)?;
+        if skip.contains(&other.as_str()) || !seen.insert(other.clone()) {
+            continue;
+        }
+        let title: String = r.get(1)?;
+        items.push((other, title));
+    }
+    let total = items.len();
+    items.truncate(RELATED);
+    Ok(Related { items, total })
+}
+
+fn random_slug(db: &LoreDb, max: u64) -> Result<Option<String>> {
+    // Random rowid probe instead of ORDER BY RANDOM() over 10M rows.
+    let mut fallback = None;
+    for _ in 0..12 {
+        let n = (rand_u64() % max.max(1)) as i64 + 1;
+        let row: Option<(String, i64)> = db
+            .conn()
+            .query_row(
+                "SELECT slug, length(body) FROM articles WHERE rowid >= ?1 LIMIT 1",
+                params![n],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        if let Some((slug, len)) = row {
+            if len > 1500 {
+                return Ok(Some(slug));
+            }
+            fallback.get_or_insert(slug);
+        }
+    }
+    Ok(fallback)
+}
+
+fn rand_u64() -> u64 {
+    use std::hash::{BuildHasher, Hasher};
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    h.write_u128(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0),
+    );
+    h.finish()
+}
+
+#[cfg(test)]
+mod tests;

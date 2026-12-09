@@ -1,0 +1,175 @@
+use super::*;
+
+// Rows go in with raw SQL rather than `Article` literals, so adding fields to
+// `lore_core::Article` doesn't break these tests.
+fn insert(db: &LoreDb, slug: &str, title: &str, body: &str, stage: &str, parent: Option<&str>) {
+    db.conn()
+        .execute(
+            "INSERT INTO articles (slug, title, body, stage, source, parent_slug, domains, created_at)
+             VALUES (?1, ?2, ?3, ?4, 'wikipedia', ?5, '[\"physics\"]', '2026-01-01T00:00:00Z')",
+            params![slug, title, body, stage, parent],
+        )
+        .unwrap();
+}
+
+fn link(db: &LoreDb, src: &str, dst: &str) {
+    db.conn()
+        .execute(
+            "INSERT INTO article_links (src_slug, dst_slug, relation) VALUES (?1, ?2, 'related')",
+            params![src, dst],
+        )
+        .unwrap();
+}
+
+fn fixture() -> Lore {
+    let db = LoreDb::open_memory().unwrap();
+    insert(&db, "entropy", "Entropy", "Entropy measures disorder in thermodynamics.", "raw", None);
+    insert(&db, "entropy-intro", "Entropy (intro)", "Entropy is how messy things get.", "leveled", Some("entropy"));
+    insert(&db, "entropy-expert", "Entropy (expert)", "Entropy S = k ln W.", "leveled", Some("entropy"));
+    insert(&db, "entropy-compressed", "Entropy (compressed)", "Disorder.", "compressed", Some("entropy"));
+    // a derived row whose suffix isn't a level: ignored by the index
+    insert(&db, "entropy-dream", "Entropy dream", "x", "leveled", Some("entropy"));
+    insert(&db, "heat", "Heat", "Heat flows from hot to cold; see entropy.", "raw", None);
+    insert(&db, "Heat-dup", "heat", "A duplicate title about entropy.", "raw", None);
+    insert(&db, "temperature", "Temperature", "Temperature and heat.", "raw", None);
+    link(&db, "entropy", "heat");
+    link(&db, "temperature", "entropy");
+    link(&db, "entropy", "entropy-intro");
+    Lore::from_pool(vec![db], None).unwrap()
+}
+
+fn hit(slug: &str, title: &str) -> Hit {
+    Hit {
+        slug: slug.into(),
+        title: title.into(),
+        source: "wikipedia".into(),
+        domains: vec![],
+        snippet: format!("{slug} snippet"),
+    }
+}
+
+fn slugs(h: &[Hit]) -> Vec<&str> {
+    h.iter().map(|h| h.slug.as_str()).collect()
+}
+
+#[test]
+fn fts_query_quotes_tokens() {
+    assert_eq!(fts_query("foo-bar \"baz"), Some("\"foo\" \"bar\" \"baz\"".into()));
+    assert_eq!(fts_query("  ()  "), None);
+}
+
+#[test]
+fn slugify_matches_slugs() {
+    assert_eq!(slugify("  General Relativity! "), "general-relativity");
+    assert_eq!(slugify("C++ (language)"), "c-language");
+}
+
+#[test]
+fn level_parse() {
+    assert_eq!(Level::parse("Intro"), Some(Level::Intro));
+    assert_eq!(Level::parse("compressed"), Some(Level::Core));
+    assert_eq!(Level::parse("core"), Some(Level::Core));
+    assert_eq!(Level::parse("original"), Some(Level::Original));
+    assert_eq!(Level::parse("nope"), None);
+}
+
+#[test]
+fn fuse_rewards_agreement() {
+    // b is 2nd in both lists, a is 1st in only one: b wins.
+    let fts = vec![hit("a", "A"), hit("b", "B")];
+    let vec = vec![hit("c", "C"), hit("b", "B")];
+    let out = fuse(fts, vec, None, 10);
+    assert_eq!(slugs(&out)[0], "b");
+    assert_eq!(out.len(), 3);
+}
+
+#[test]
+fn fuse_pins_exact_slug() {
+    let fts = vec![hit("x", "X"), hit("b", "B")];
+    let vec = vec![hit("b", "B"), hit("c", "C")];
+    let out = fuse(fts, vec, Some("x"), 10);
+    assert_eq!(slugs(&out), vec!["x", "b", "c"]);
+}
+
+#[test]
+fn fuse_prefers_fts_row_and_dedupes_titles() {
+    let mut f = hit("a", "Alpha");
+    f.snippet = "fts snippet".into();
+    let fts = vec![f];
+    let vec = vec![hit("a", "Alpha"), hit("a2", "ALPHA"), hit("z", "Zed")];
+    let out = fuse(fts, vec, None, 10);
+    assert_eq!(slugs(&out), vec!["a", "z"]);
+    assert_eq!(out[0].snippet, "fts snippet");
+}
+
+#[test]
+fn fuse_respects_limit() {
+    let fts = (0..10).map(|i| hit(&format!("f{i}"), &format!("F{i}"))).collect();
+    let vec = (0..10).map(|i| hit(&format!("v{i}"), &format!("V{i}"))).collect();
+    assert_eq!(fuse(fts, vec, None, 5).len(), 5);
+}
+
+#[test]
+fn levels_index() {
+    let lore = fixture();
+    let lv = &lore.levels;
+    assert_eq!(lv.base("entropy-intro"), "entropy");
+    assert_eq!(lv.base("entropy"), "entropy");
+    assert!(!lv.parent.contains_key("entropy-dream"));
+    let order: Vec<Level> = lv.versions("entropy").into_iter().map(|(l, _)| l).collect();
+    assert_eq!(order, vec![Level::Original, Level::Core, Level::Intro, Level::Expert]);
+    assert!(lv.versions("heat").is_empty());
+}
+
+#[test]
+fn get_article_levels() {
+    let lore = fixture();
+    let v = lore.get_article("entropy-intro", None).unwrap().unwrap();
+    assert_eq!(v.current, Level::Intro);
+    assert_eq!(v.base, "entropy");
+    assert_eq!(v.display_title, "Entropy");
+
+    // switch level from any member of the family
+    let v = lore.get_article("entropy-intro", Some(Level::Expert)).unwrap().unwrap();
+    assert_eq!(v.article.slug, "entropy-expert");
+    let v = lore.get_article("entropy-expert", Some(Level::Original)).unwrap().unwrap();
+    assert_eq!(v.article.slug, "entropy");
+    assert!(lore.get_article("entropy", Some(Level::Intermediate)).unwrap().is_none());
+    assert!(lore.get_article("missing", None).unwrap().is_none());
+
+    // no derived versions: level list empty, Original
+    let v = lore.get_article("heat", None).unwrap().unwrap();
+    assert!(v.levels.is_empty());
+    assert_eq!(v.current, Level::Original);
+}
+
+#[test]
+fn related_uses_links_both_ways_and_skips_versions() {
+    let lore = fixture();
+    let r = lore.related("entropy-expert").unwrap();
+    let got: Vec<&str> = r.items.iter().map(|(s, _)| s.as_str()).collect();
+    assert_eq!(got.len(), 2);
+    assert!(got.contains(&"heat") && got.contains(&"temperature"));
+    assert_eq!(r.total, 2);
+}
+
+#[test]
+fn search_exact_slug_first_then_titles() {
+    let lore = fixture();
+    let r = lore.search("entropy", 10).unwrap();
+    assert!(!r.semantic);
+    assert_eq!(r.hits[0].slug, "entropy");
+    // title dedupe: only one of Heat / heat
+    let heats = r.hits.iter().filter(|h| h.title.eq_ignore_ascii_case("heat")).count();
+    assert!(heats <= 1);
+    // body matches carry FTS highlight markers
+    assert!(r.hits.iter().any(|h| h.snippet.contains(MARK_START)));
+    assert!(!r.hits[1].plain_snippet().contains(MARK_START));
+    assert!(lore.search("()", 10).unwrap().hits.is_empty());
+}
+
+#[test]
+fn random_finds_something() {
+    let lore = fixture();
+    assert!(lore.random().unwrap().is_some());
+}
