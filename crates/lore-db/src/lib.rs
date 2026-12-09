@@ -1,8 +1,33 @@
 use anyhow::Result;
 use chrono::Utc;
 use lore_core::{Article, ArticleLink, Entity, LinkRelation, Stage};
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use tracing::instrument;
+
+/// Filter for streaming exports.
+#[derive(Debug, Clone, Default)]
+pub struct ExportFilter {
+    /// Stages to include; empty means all.
+    pub stages: Vec<Stage>,
+    /// Source allow list; `None` means all.
+    pub sources: Option<Vec<String>>,
+    /// Minimum quality; rows with NULL quality are excluded when set.
+    pub min_quality: Option<f32>,
+}
+
+/// One article as seen by the exporter, with its effective license resolved.
+#[derive(Debug, Clone)]
+pub struct ExportRow {
+    pub slug: String,
+    pub title: String,
+    pub body: String,
+    pub stage: String,
+    pub source: String,
+    pub license: String,
+    pub quality: Option<f64>,
+    pub parent_slug: Option<String>,
+    pub complexity: Option<i64>,
+}
 
 /// Handle to the lore SQLite database.
 pub struct LoreDb {
@@ -121,7 +146,191 @@ impl LoreDb {
             ",
         )?;
 
+        // Per-row license override (nullable; default is derived from `source`
+        // in code). ADD COLUMN on a nullable column is a schema-only change.
+        if !self.has_column("articles", "license")? {
+            self.conn.execute_batch("ALTER TABLE articles ADD COLUMN license TEXT")?;
+        }
+
         Ok(())
+    }
+
+    fn has_column(&self, table: &str, column: &str) -> Result<bool> {
+        let mut stmt = self.conn.prepare(&format!("PRAGMA table_info({table})"))?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let name: String = row.get(1)?;
+            if name == column {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Set the per-row license override. Call after `upsert_article`
+    /// (which replaces the row and clears any override).
+    pub fn set_license(&self, slug: &str, license: &str) -> Result<()> {
+        self.conn
+            .execute("UPDATE articles SET license = ?2 WHERE slug = ?1", params![slug, license])?;
+        Ok(())
+    }
+
+    /// Effective license of one article (override, else parent's, else source default).
+    pub fn license_of(&self, slug: &str) -> Result<Option<String>> {
+        let lic_col = self.license_col()?;
+        let sql = format!("SELECT source, {lic_col}, parent_slug FROM articles WHERE slug = ?1");
+        let row: Option<(String, Option<String>, Option<String>)> = self
+            .conn
+            .query_row(&sql, params![slug], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .optional()?;
+        let Some((source, lic, parent)) = row else { return Ok(None) };
+        if lic.is_some() {
+            return Ok(Some(lore_core::effective_license(&source, lic.as_deref())));
+        }
+        // Rewrites inherit their parent's override (synth copies `source` only).
+        if let Some(p) = parent {
+            if let Some((psrc, Some(plic))) = self
+                .conn
+                .query_row(&format!("SELECT source, {lic_col} FROM articles WHERE slug = ?1"), params![p], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+                })
+                .optional()?
+            {
+                return Ok(Some(lore_core::effective_license(&psrc, Some(&plic))));
+            }
+        }
+        Ok(Some(lore_core::effective_license(&source, None)))
+    }
+
+    /// `license` if the column exists, else `NULL` (read-only dbs that were
+    /// never migrated).
+    fn license_col(&self) -> Result<&'static str> {
+        Ok(if self.has_column("articles", "license")? { "license" } else { "NULL" })
+    }
+
+    /// Stream articles for export, one row at a time, in rowid order of the
+    /// chosen index (no ORDER BY, no buffering). `f` returns `false` to stop.
+    /// `min_quality` excludes rows with NULL quality.
+    pub fn for_each_export_row(
+        &self,
+        filter: &ExportFilter,
+        mut f: impl FnMut(ExportRow) -> Result<bool>,
+    ) -> Result<()> {
+        let lic_col = self.license_col()?;
+        let mut clauses = Vec::new();
+        let mut vals: Vec<rusqlite::types::Value> = Vec::new();
+        let mut push_in = |col: &str, items: &[String], clauses: &mut Vec<String>| {
+            let ph: Vec<String> = items
+                .iter()
+                .map(|v| {
+                    vals.push(v.clone().into());
+                    format!("?{}", vals.len())
+                })
+                .collect();
+            clauses.push(format!("{col} IN ({})", ph.join(", ")));
+        };
+        if !filter.stages.is_empty() {
+            let st: Vec<String> = filter.stages.iter().map(|s| s.as_str().to_string()).collect();
+            push_in("stage", &st, &mut clauses);
+        }
+        if let Some(src) = &filter.sources {
+            push_in("source", src, &mut clauses);
+        }
+        if let Some(q) = filter.min_quality {
+            vals.push((q as f64).into());
+            clauses.push(format!("quality >= ?{}", vals.len()));
+        }
+        let where_sql = if clauses.is_empty() { String::new() } else { format!("WHERE {}", clauses.join(" AND ")) };
+        let sql = format!(
+            "SELECT slug, title, body, stage, source, quality, parent_slug, complexity, {lic_col}
+             FROM articles {where_sql}"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let mut parent_stmt =
+            self.conn.prepare(&format!("SELECT source, {lic_col} FROM articles WHERE slug = ?1"))?;
+        let mut rows = stmt.query(rusqlite::params_from_iter(vals))?;
+        while let Some(r) = rows.next()? {
+            let source: String = r.get(4)?;
+            let parent_slug: Option<String> = r.get(6)?;
+            let mut lic: Option<String> = r.get(8)?;
+            let mut lic_source = source.clone();
+            if lic.is_none() && lic_col != "NULL" {
+                if let Some(p) = &parent_slug {
+                    if let Some((psrc, plic)) = parent_stmt
+                        .query_row(params![p], |pr| Ok((pr.get::<_, String>(0)?, pr.get::<_, Option<String>>(1)?)))
+                        .optional()?
+                    {
+                        if plic.is_some() {
+                            lic = plic;
+                            lic_source = psrc;
+                        }
+                    }
+                }
+            }
+            let row = ExportRow {
+                slug: r.get(0)?,
+                title: r.get(1)?,
+                body: r.get(2)?,
+                stage: r.get(3)?,
+                license: lore_core::effective_license(&lic_source, lic.as_deref()),
+                source,
+                quality: r.get(5)?,
+                parent_slug,
+                complexity: r.get(7)?,
+            };
+            if !f(row)? {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// Stream (parent, child) pairs for compressed/leveled rewrites. Children
+    /// come from the stage index; parents are fetched by primary key.
+    /// Children whose parent is missing are skipped.
+    pub fn for_each_level_pair(&self, mut f: impl FnMut(ExportRow, ExportRow) -> Result<bool>) -> Result<()> {
+        let filter = ExportFilter {
+            stages: vec![Stage::Compressed, Stage::Leveled],
+            ..Default::default()
+        };
+        let lic_col = self.license_col()?;
+        let mut parent_stmt = self.conn.prepare(&format!(
+            "SELECT slug, title, body, stage, source, quality, parent_slug, complexity, {lic_col}
+             FROM articles WHERE slug = ?1"
+        ))?;
+        let mut err: Option<anyhow::Error> = None;
+        self.for_each_export_row(&filter, |child| {
+            let Some(p) = child.parent_slug.clone() else { return Ok(true) };
+            let parent = parent_stmt
+                .query_row(params![p], |r| {
+                    let source: String = r.get(4)?;
+                    let lic: Option<String> = r.get(8)?;
+                    Ok(ExportRow {
+                        slug: r.get(0)?,
+                        title: r.get(1)?,
+                        body: r.get(2)?,
+                        stage: r.get(3)?,
+                        license: lore_core::effective_license(&source, lic.as_deref()),
+                        source,
+                        quality: r.get(5)?,
+                        parent_slug: r.get(6)?,
+                        complexity: r.get(7)?,
+                    })
+                })
+                .optional();
+            match parent {
+                Ok(Some(parent)) => f(parent, child),
+                Ok(None) => Ok(true),
+                Err(e) => {
+                    err = Some(e.into());
+                    Ok(false)
+                }
+            }
+        })?;
+        match err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     }
 
     /// Insert or replace an article.
@@ -922,5 +1131,21 @@ mod tests {
         let results = db.search("ftstest", 10).unwrap();
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].slug, "ftstest");
+    }
+
+    #[test]
+    fn license_override_and_migration() {
+        let db = LoreDb::open_memory().unwrap();
+        db.migrate().unwrap(); // idempotent
+        db.upsert_article(&make_article("p", Stage::Raw, None)).unwrap();
+        let mut c = make_article("c", Stage::Compressed, None);
+        c.parent_slug = Some("p".into());
+        db.upsert_article(&c).unwrap();
+        let default = lore_core::default_license(&make_article("p", Stage::Raw, None).source.to_string());
+        assert_eq!(db.license_of("p").unwrap().unwrap(), default);
+        db.set_license("p", "CC0-1.0").unwrap();
+        assert_eq!(db.license_of("p").unwrap().unwrap(), "CC0-1.0");
+        assert_eq!(db.license_of("c").unwrap().unwrap(), "CC0-1.0");
+        assert!(db.license_of("nope").unwrap().is_none());
     }
 }

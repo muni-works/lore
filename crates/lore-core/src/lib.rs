@@ -164,3 +164,135 @@ pub struct EntityEdge {
     /// Co-occurrence weight.
     pub weight: f32,
 }
+
+// ──────────────────────────────────────────────────────────────────────
+// Licensing
+// ──────────────────────────────────────────────────────────────────────
+
+/// License identifiers (SPDX where one exists, `LicenseRef-*` otherwise).
+pub mod license {
+    pub const CC_BY_SA_4: &str = "CC-BY-SA-4.0";
+    pub const CC_BY_4: &str = "CC-BY-4.0";
+    pub const CC_BY_NC_SA_4: &str = "CC-BY-NC-SA-4.0";
+    pub const CC0: &str = "CC0-1.0";
+    pub const ODC_BY: &str = "ODC-By-1.0";
+    /// US public domain (federal government works, expired copyright).
+    pub const PUBLIC_DOMAIN: &str = "LicenseRef-public-domain";
+    /// arXiv's default non-exclusive distribution license (no reuse grant).
+    pub const ARXIV_NONEXCLUSIVE: &str = "LicenseRef-arxiv-nonexclusive";
+    /// Per-paper arXiv license that we did not capture.
+    pub const ARXIV_UNKNOWN: &str = "LicenseRef-arxiv-unknown";
+    /// Semantic Scholar API license agreement.
+    pub const S2_API: &str = "LicenseRef-semantic-scholar-api";
+    /// Not known; treat as all rights reserved.
+    pub const UNKNOWN: &str = "LicenseRef-unknown";
+}
+
+/// Default license for a `source` column value. Derived in code so the
+/// 10M-row table never needs a license column rewrite; rows whose license
+/// differs carry an override in `articles.license`.
+pub fn default_license(source: &str) -> &'static str {
+    use license::*;
+    match source {
+        "wikipedia" => CC_BY_SA_4,
+        "stackexchange" => CC_BY_SA_4,
+        "oeis" => CC_BY_SA_4,
+        "arxiv" => ARXIV_UNKNOWN,
+        "fineweb-edu" => ODC_BY,
+        "s2orc" => S2_API,
+        "openstax" => CC_BY_4,
+        "materials-project" => CC_BY_4,
+        "openalex" => CC0,
+        "ocw" | "mit-ocw" => CC_BY_NC_SA_4,
+        "patent" | "nasa" | "nist" | "gutenberg" => PUBLIC_DOMAIN,
+        // per-item licenses we don't capture yet; synthetic cross-source mixes.
+        _ => UNKNOWN,
+    }
+}
+
+/// The license that applies to a row: the override if set, else the source default.
+pub fn effective_license(source: &str, license_override: Option<&str>) -> String {
+    match license_override {
+        Some(l) if !l.is_empty() => l.to_string(),
+        _ => default_license(source).to_string(),
+    }
+}
+
+/// Map an arXiv license URL (from the OAI `arXiv` metadata `<license>` tag)
+/// to an identifier. Returns `ARXIV_NONEXCLUSIVE` for arXiv's own license.
+pub fn arxiv_license_from_url(url: &str) -> &'static str {
+    use license::*;
+    let u = url.trim().trim_end_matches('/').to_ascii_lowercase();
+    if u.contains("arxiv.org/licenses/nonexclusive-distrib") {
+        return ARXIV_NONEXCLUSIVE;
+    }
+    if u.contains("publicdomain/zero") {
+        return CC0;
+    }
+    let ver = if u.ends_with("/4.0") { "4.0" } else if u.ends_with("/3.0") { "3.0" } else { "" };
+    let kind = ["by-nc-nd", "by-nc-sa", "by-nc", "by-sa", "by"]
+        .into_iter()
+        .find(|k| u.contains(&format!("/licenses/{k}/")));
+    match (kind, ver) {
+        (Some("by"), "4.0") => CC_BY_4,
+        (Some("by-sa"), "4.0") => CC_BY_SA_4,
+        (Some("by-nc-sa"), "4.0") => CC_BY_NC_SA_4,
+        (Some("by"), "3.0") => "CC-BY-3.0",
+        (Some("by-sa"), "3.0") => "CC-BY-SA-3.0",
+        (Some("by-nc-sa"), "3.0") => "CC-BY-NC-SA-3.0",
+        (Some("by-nc"), "4.0") => "CC-BY-NC-4.0",
+        (Some("by-nc-nd"), "4.0") => "CC-BY-NC-ND-4.0",
+        _ => ARXIV_UNKNOWN,
+    }
+}
+
+/// Stable 64-bit FNV-1a hash. Used for deterministic train/val splits;
+/// `DefaultHasher` is not stable across Rust releases.
+pub fn fnv1a64(s: &str) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in s.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+/// Deterministic split: `"val"` for roughly `val_frac` of keys, else `"train"`.
+pub fn split_for(key: &str, val_frac: f64) -> &'static str {
+    let bucket = fnv1a64(key) % 10_000;
+    if (bucket as f64) < val_frac * 10_000.0 { "val" } else { "train" }
+}
+
+#[cfg(test)]
+mod license_tests {
+    use super::*;
+
+    #[test]
+    fn defaults() {
+        assert_eq!(default_license("wikipedia"), "CC-BY-SA-4.0");
+        assert_eq!(default_license("nasa"), license::PUBLIC_DOMAIN);
+        assert_eq!(default_license("dreamed"), license::UNKNOWN);
+        assert_eq!(effective_license("arxiv", Some("CC-BY-4.0")), "CC-BY-4.0");
+        assert_eq!(effective_license("arxiv", None), license::ARXIV_UNKNOWN);
+    }
+
+    #[test]
+    fn arxiv_urls() {
+        assert_eq!(arxiv_license_from_url("http://creativecommons.org/licenses/by/4.0/"), "CC-BY-4.0");
+        assert_eq!(arxiv_license_from_url("http://creativecommons.org/licenses/by-nc-sa/4.0/"), "CC-BY-NC-SA-4.0");
+        assert_eq!(arxiv_license_from_url("http://creativecommons.org/publicdomain/zero/1.0/"), "CC0-1.0");
+        assert_eq!(
+            arxiv_license_from_url("http://arxiv.org/licenses/nonexclusive-distrib/1.0/"),
+            license::ARXIV_NONEXCLUSIVE
+        );
+    }
+
+    #[test]
+    fn split_is_stable() {
+        assert_eq!(fnv1a64(""), 0xcbf29ce484222325);
+        assert_eq!(split_for("x", 0.0), "train");
+        assert_eq!(split_for("x", 1.0), "val");
+        let val = (0..10_000).filter(|i| split_for(&i.to_string(), 0.05) == "val").count();
+        assert!((300..700).contains(&val), "{val}");
+    }
+}

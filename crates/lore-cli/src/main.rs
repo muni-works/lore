@@ -1,3 +1,4 @@
+mod export;
 mod job;
 mod telemetry;
 
@@ -87,9 +88,9 @@ enum Command {
         #[command(subcommand)]
         action: SynthAction,
     },
-    /// Export corpus for gaia training.
+    /// Export corpus for training (see README "Export").
     Export {
-        /// Output format: gtok, jsonl, txt
+        /// Output format: gtok, corpus, jsonl, txt
         #[arg(long, default_value = "gtok")]
         format: String,
         /// Output path.
@@ -104,6 +105,24 @@ enum Command {
         /// Path to trained BPE tokenizer JSON (for gtok format).
         #[arg(long, default_value = "~/.gaia/corpus/tokenizer.json")]
         bpe: String,
+        /// Sources to include (comma-separated). Default: all. (jsonl/txt/pairs)
+        #[arg(long)]
+        sources: Option<String>,
+        /// License allow list (comma-separated identifiers). Default: all. (jsonl/txt/pairs)
+        #[arg(long)]
+        licenses: Option<String>,
+        /// Fraction of article families assigned to the val split (by slug hash).
+        #[arg(long, default_value = "0.01")]
+        val_frac: f64,
+        /// Write `<out>.train.jsonl` and `<out>.val.jsonl` instead of one file.
+        #[arg(long)]
+        split_files: bool,
+        /// Emit (original, rewritten, level) pairs for compressed/leveled rewrites (jsonl).
+        #[arg(long)]
+        pairs: bool,
+        /// Stop after this many records. (jsonl/txt/pairs)
+        #[arg(long)]
+        limit: Option<u64>,
     },
     /// Start local development server.
     Serve {
@@ -194,8 +213,18 @@ fn main() -> anyhow::Result<()> {
         // Fast commands — always foreground
         Command::Stats => cmd_stats(&cli.db),
         Command::Filter { action } => cmd_filter(&cli.db, action),
-        Command::Export { format, output, min_quality, stages, bpe } => {
-            cmd_export(&cli.db, &format, &output, min_quality, stages, &bpe)
+        Command::Export { format, output, min_quality, stages, bpe, sources, licenses, val_frac, split_files, pairs, limit } => {
+            let opts = export::ExportOpts {
+                filter: lore_db::ExportFilter {
+                    stages: parse_stages(stages.as_deref())?,
+                    sources: export::split_list(sources.as_deref()),
+                    min_quality,
+                },
+                licenses: export::split_list(licenses.as_deref()),
+                val_frac,
+                limit,
+            };
+            cmd_export(&cli.db, &format, &output, opts, split_files, pairs, &bpe)
         }
         Command::Publish { output } => cmd_publish(&cli.db, &output),
         Command::Jobs { action } => cmd_jobs(action),
@@ -708,33 +737,29 @@ fn cmd_export(
     db_path: &str,
     format: &str,
     output: &str,
-    min_quality: Option<f32>,
-    stages: Option<String>,
+    opts: export::ExportOpts,
+    split_files: bool,
+    pairs: bool,
     bpe_path: &str,
 ) -> anyhow::Result<()> {
-    let db = lore_db::LoreDb::open(db_path)?;
-    let stage_list = parse_stages(stages.as_deref())?;
+    // Read-only: export must never migrate or write the corpus db.
+    let db = lore_db::LoreDb::open_readonly(db_path)?;
+    let stage_list = &opts.filter.stages;
+    let min_quality = opts.filter.min_quality;
 
-    match format {
-        "gtok" => export_gtok(&db, output, &stage_list, min_quality, bpe_path)?,
-        "corpus" => export_corpus_dir(&db, output, &stage_list, min_quality)?,
-        "jsonl" | "txt" => {
-            let articles = db.iter_articles_by_stage(&stage_list, min_quality)?;
-            if articles.is_empty() {
-                println!("no articles match the filter");
-                return Ok(());
-            }
-            println!("exporting {} articles as {format} to {output}...", articles.len());
-            match format {
-                "jsonl" => export_jsonl(&articles, output)?,
-                "txt" => export_txt(&articles, output)?,
-                _ => unreachable!(),
-            }
+    let n = match (format, pairs) {
+        ("jsonl", true) => {
+            export::write_pairs(&db, &opts, &mut export::open_sink(output, split_files)?)?
         }
-        other => anyhow::bail!("unknown format: {other}. supported: gtok, corpus, jsonl, txt"),
-    }
+        (_, true) => anyhow::bail!("--pairs requires --format jsonl"),
+        ("gtok", _) => return export_gtok(&db, output, stage_list, min_quality, bpe_path),
+        ("corpus", _) => return export_corpus_dir(&db, output, stage_list, min_quality),
+        ("jsonl", _) => export::write_articles(&db, &opts, &mut export::open_sink(output, split_files)?)?,
+        ("txt", _) => export::write_txt(&db, &opts, &mut std::io::BufWriter::new(std::fs::File::create(output)?))?,
+        (other, _) => anyhow::bail!("unknown format: {other}. supported: gtok, corpus, jsonl, txt"),
+    };
 
-    println!("done");
+    println!("exported {n} records to {output}");
     Ok(())
 }
 
@@ -948,31 +973,6 @@ fn export_corpus_dir(
         t0.elapsed().as_secs_f64(),
     );
     println!("gaia can tokenize this directory directly via load_text_corpus()");
-    Ok(())
-}
-
-fn export_jsonl(articles: &[lore_core::Article], output: &str) -> anyhow::Result<()> {
-    use std::io::Write;
-    let file = std::fs::File::create(output)?;
-    let mut writer = std::io::BufWriter::new(file);
-
-    for article in articles {
-        serde_json::to_writer(&mut writer, article)?;
-        writeln!(writer)?;
-    }
-    Ok(())
-}
-
-fn export_txt(articles: &[lore_core::Article], output: &str) -> anyhow::Result<()> {
-    use std::io::Write;
-    let file = std::fs::File::create(output)?;
-    let mut writer = std::io::BufWriter::new(file);
-
-    for article in articles {
-        writeln!(writer, "--- {} ---", article.slug)?;
-        writeln!(writer, "{}", article.body)?;
-        writeln!(writer)?;
-    }
     Ok(())
 }
 

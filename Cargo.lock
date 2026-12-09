@@ -1150,6 +1150,7 @@ dependencies = [
  "opentelemetry-otlp",
  "opentelemetry_sdk",
  "rayon",
+ "rusqlite",
  "serde",
  "serde_json",
  "tokio",
