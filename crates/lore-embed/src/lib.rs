@@ -4,6 +4,8 @@
 //! search, deduplication, and cross-domain dreaming.
 
 pub mod ollama;
+pub mod openai;
+pub mod vecstore;
 pub mod pipeline;
 pub mod similarity;
 pub mod tei;
