@@ -183,3 +183,13 @@ fn external_links() {
         vec![("https://a.org".into(), Some("A site".into())), ("http://b.org".into(), None)]
     );
 }
+
+#[test]
+fn categories_and_sections() {
+    let t = "x\n== History ==\ny\n=== Early [[work]] ===\n==Notes==\n[[Category:Thermodynamics|S]] [[category:state_functions]] [[Category:Thermodynamics]]";
+    assert_eq!(extract_categories(t), vec!["Thermodynamics".to_string(), "State functions".into()]);
+    assert_eq!(
+        extract_sections(t),
+        vec![(2, "History".to_string()), (3, "Early work".into()), (2, "Notes".into())]
+    );
+}

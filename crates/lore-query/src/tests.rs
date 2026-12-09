@@ -211,7 +211,11 @@ fn links_fixture() -> (Lore, std::path::PathBuf) {
                                  ('entropy', 0, 'w', 'General properties', 'https://doi.org/x', 'Wehrl, A.', '1978', 'RMP',
                                   'Wehrl, A. 1978. General properties. RMP');
          CREATE TABLE page_meta (slug TEXT PRIMARY KEY, image TEXT, infobox INTEGER NOT NULL) WITHOUT ROWID;
-         INSERT INTO page_meta VALUES ('entropy', 'Ice.jpg', 1);",
+         INSERT INTO page_meta VALUES ('entropy', 'Ice.jpg', 1);
+         CREATE TABLE categories (src TEXT NOT NULL, ord INTEGER NOT NULL, name TEXT NOT NULL, PRIMARY KEY (src, ord)) WITHOUT ROWID;
+         INSERT INTO categories VALUES ('entropy', 1, 'State functions'), ('entropy', 0, 'Thermodynamics');
+         CREATE TABLE sections (src TEXT NOT NULL, ord INTEGER NOT NULL, level INTEGER NOT NULL, title TEXT NOT NULL, PRIMARY KEY (src, ord)) WITHOUT ROWID;
+         INSERT INTO sections VALUES ('entropy', 0, 2, 'History'), ('entropy', 1, 3, 'Clausius');",
     )
     .unwrap();
     drop(c);
@@ -258,6 +262,8 @@ fn refs_meta_and_missing_tables() {
     assert_eq!(r[1].text, "Plain note.");
     assert_eq!(l.page_meta("entropy").unwrap(), Some(PageMeta { image: Some("Ice.jpg".into()), infobox: true }));
     assert_eq!(l.page_meta("heat").unwrap(), None);
+    assert_eq!(l.categories("entropy-expert").unwrap(), vec!["Thermodynamics".to_string(), "State functions".into()]);
+    assert_eq!(l.sections("entropy").unwrap(), vec![(2, "History".to_string()), (3, "Clausius".into())]);
     // ext_links table absent in this fixture: empty, not an error.
     assert!(l.external_links("entropy").unwrap().is_empty());
     std::fs::remove_dir_all(dir).ok();

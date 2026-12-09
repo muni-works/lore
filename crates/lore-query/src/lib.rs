@@ -410,6 +410,27 @@ impl Lore {
         })
     }
 
+    /// Wikipedia categories of an article, in page order.
+    pub fn categories(&self, slug: &str) -> Result<Vec<String>> {
+        let base = self.levels.base(slug).to_string();
+        self.on_links(|c| {
+            c.prepare_cached("SELECT name FROM categories WHERE src = ?1 ORDER BY ord")?
+                .query_map(params![base], |r| r.get(0))?
+                .collect()
+        })
+    }
+
+    /// Section headings of the original page: (level, title), level 2 = top level.
+    /// Titles match the heading text left in the body.
+    pub fn sections(&self, slug: &str) -> Result<Vec<(u8, String)>> {
+        let base = self.levels.base(slug).to_string();
+        self.on_links(|c| {
+            c.prepare_cached("SELECT level, title FROM sections WHERE src = ?1 ORDER BY ord")?
+                .query_map(params![base], |r| Ok((r.get::<_, i64>(0)? as u8, r.get(1)?)))?
+                .collect()
+        })
+    }
+
     /// Lead image and infobox flag, if the page was in the dump.
     pub fn page_meta(&self, slug: &str) -> Result<Option<PageMeta>> {
         let base = self.levels.base(slug).to_string();

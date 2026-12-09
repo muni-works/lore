@@ -406,6 +406,44 @@ fn first_url(s: &str) -> Option<String> {
     Some(u)
 }
 
+/// `[[Category:Name|sortkey]]` names in order, deduplicated.
+pub fn extract_categories(text: &str) -> Vec<String> {
+    let lower = text.to_ascii_lowercase();
+    let mut out: Vec<String> = Vec::new();
+    let mut i = 0;
+    while let Some(off) = lower[i..].find("[[category:") {
+        let start = i + off + "[[category:".len();
+        let end = lower[start..].find("]]").map(|e| start + e).unwrap_or(lower.len());
+        i = end;
+        let name = text[start..end].split('|').next().unwrap_or("");
+        let name = normalize_title(name);
+        if !name.is_empty() && !out.contains(&name) {
+            out.push(name);
+        }
+    }
+    out
+}
+
+/// `== Heading ==` lines: (level, plain title), level 2 = top-level section.
+pub fn extract_sections(text: &str) -> Vec<(usize, String)> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let l = line.trim();
+        if !l.starts_with("==") || !l.ends_with("==") || l.len() < 5 {
+            continue;
+        }
+        let lead = l.chars().take_while(|&c| c == '=').count();
+        let trail = l.chars().rev().take_while(|&c| c == '=').count();
+        let level = lead.min(trail);
+        let inner = &l[level..l.len() - level];
+        let title = plain(inner.trim());
+        if !title.is_empty() {
+            out.push((level, title));
+        }
+    }
+    out
+}
+
 /// `[http://url text]` links outside refs and templates (mostly the
 /// "External links" section), in order: (url, text).
 pub fn extract_external(text: &str) -> Vec<(String, Option<String>)> {
@@ -471,6 +509,8 @@ pub struct LinkStats {
     pub with_infobox: u64,
     pub refs: u64,
     pub ext_links: u64,
+    pub categories: u64,
+    pub sections: u64,
     pub with_image: u64,
     pub complete: bool,
 }
@@ -508,6 +548,10 @@ const SCHEMA: &str = "
     CREATE TABLE page_meta (slug TEXT PRIMARY KEY, image TEXT, infobox INTEGER NOT NULL) WITHOUT ROWID;
     CREATE TABLE refs (src TEXT NOT NULL, ord INTEGER NOT NULL, name TEXT, title TEXT, url TEXT, author TEXT,
                        date TEXT, work TEXT, text TEXT NOT NULL, PRIMARY KEY (src, ord)) WITHOUT ROWID;
+    CREATE TABLE categories (src TEXT NOT NULL, ord INTEGER NOT NULL, name TEXT NOT NULL,
+                             PRIMARY KEY (src, ord)) WITHOUT ROWID;
+    CREATE TABLE sections (src TEXT NOT NULL, ord INTEGER NOT NULL, level INTEGER NOT NULL, title TEXT NOT NULL,
+                           PRIMARY KEY (src, ord)) WITHOUT ROWID;
     CREATE TABLE ext_links (src TEXT NOT NULL, ord INTEGER NOT NULL, url TEXT NOT NULL, text TEXT,
                             PRIMARY KEY (src, ord)) WITHOUT ROWID;
     CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT) WITHOUT ROWID;
@@ -551,6 +595,8 @@ pub fn build_links(
         let mut ins_meta = conn.prepare("INSERT OR REPLACE INTO page_meta VALUES (?1, ?2, ?3)")?;
         let mut ins_ref = conn.prepare("INSERT INTO refs VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)")?;
         let mut ins_ext = conn.prepare("INSERT INTO ext_links VALUES (?1, ?2, ?3, ?4)")?;
+        let mut ins_cat = conn.prepare("INSERT INTO categories VALUES (?1, ?2, ?3)")?;
+        let mut ins_sec = conn.prepare("INSERT INTO sections VALUES (?1, ?2, ?3, ?4)")?;
 
         loop {
             match xml.read_event_into(&mut buf) {
@@ -612,6 +658,14 @@ pub fn build_links(
                                 for (i, r) in extract_refs(&text).into_iter().enumerate() {
                                     st.refs += 1;
                                     ins_ref.execute(params![slug, i as i64, r.name, r.title, r.url, r.author, r.date, r.work, r.text])?;
+                                }
+                                for (i, c) in extract_categories(&text).into_iter().enumerate() {
+                                    st.categories += 1;
+                                    ins_cat.execute(params![slug, i as i64, c])?;
+                                }
+                                for (i, (lv, t)) in extract_sections(&text).into_iter().enumerate() {
+                                    st.sections += 1;
+                                    ins_sec.execute(params![slug, i as i64, lv as i64, t])?;
                                 }
                                 for (i, (u, t)) in extract_external(&text).into_iter().enumerate() {
                                     st.ext_links += 1;
