@@ -1,13 +1,13 @@
 //! lore reader: server-rendered, read-only web UI over the lore corpus.
 //!
-//! Single binary: CSS/JS/favicon are embedded with `include_str!`.
+//! Single binary: CSS, JS, favicon and the IBM Plex webfonts are embedded.
 
 use std::sync::Arc;
 
 use anyhow::Result;
 use axum::{
     extract::{Path, Query, State},
-    http::{header, StatusCode},
+    http::{header, HeaderMap, StatusCode},
     response::{Html, IntoResponse, Json, Redirect, Response},
     routing::get,
     Router,
@@ -19,6 +19,28 @@ use tower_http::trace::TraceLayer;
 const CSS: &str = include_str!("../assets/style.css");
 const JS: &str = include_str!("../assets/app.js");
 const FAVICON: &str = include_str!("../assets/favicon.svg");
+
+/// IBM Plex (SIL OFL 1.1), latin subset, self-hosted so the reader makes no outside requests.
+const FONTS: &[(&str, &[u8])] = &[
+    ("plex-sans-400.woff2", include_bytes!("../assets/fonts/plex-sans-400.woff2")),
+    ("plex-sans-600.woff2", include_bytes!("../assets/fonts/plex-sans-600.woff2")),
+    ("plex-mono-400.woff2", include_bytes!("../assets/fonts/plex-mono-400.woff2")),
+    ("plex-mono-500.woff2", include_bytes!("../assets/fonts/plex-mono-500.woff2")),
+    ("plex-serif-400.woff2", include_bytes!("../assets/fonts/plex-serif-400.woff2")),
+    ("plex-serif-400i.woff2", include_bytes!("../assets/fonts/plex-serif-400i.woff2")),
+    ("plex-serif-600.woff2", include_bytes!("../assets/fonts/plex-serif-600.woff2")),
+];
+const FONTS_LICENSE: &str = include_str!("../assets/fonts/OFL.txt");
+
+/// Changes whenever the stylesheet or script does, so a deploy never pairs new HTML
+/// with a cached old asset.
+static ASSET_VERSION: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in CSS.bytes().chain(JS.bytes()) {
+        h = (h ^ b as u64).wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("{:08x}", h as u32)
+});
 
 // ------------------------------------------------------------------
 // State
@@ -108,6 +130,7 @@ pub async fn serve(db_path: String, port: u16) -> Result<()> {
         .route("/static/style.css", get(|| async { asset(CSS, "text/css; charset=utf-8") }))
         .route("/static/app.js", get(|| async { asset(JS, "text/javascript; charset=utf-8") }))
         .route("/favicon.svg", get(|| async { asset(FAVICON, "image/svg+xml") }))
+        .route("/static/fonts/{name}", get(font_handler))
         .layer(TraceLayer::new_for_http())
         .with_state(state);
 
@@ -115,6 +138,23 @@ pub async fn serve(db_path: String, port: u16) -> Result<()> {
     tracing::info!("lore-web listening on http://0.0.0.0:{port}");
     axum::serve(listener, app).await?;
     Ok(())
+}
+
+async fn font_handler(Path(name): Path<String>) -> Response {
+    if name == "OFL.txt" {
+        return asset(FONTS_LICENSE, "text/plain; charset=utf-8");
+    }
+    match FONTS.iter().find(|(n, _)| *n == name) {
+        Some((_, bytes)) => (
+            [
+                (header::CONTENT_TYPE, "font/woff2"),
+                (header::CACHE_CONTROL, "public, max-age=31536000, immutable"),
+            ],
+            *bytes,
+        )
+            .into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
 }
 
 fn asset(body: &'static str, ctype: &'static str) -> Response {
@@ -172,20 +212,14 @@ fn fmt_count(n: u64) -> String {
     }
 }
 
-const ICON_RANDOM: &str = r#"<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16 3h5v5"/><path d="M4 20 21 3"/><path d="M21 16v5h-5"/><path d="m15 15 6 6"/><path d="M4 4l5 5"/></svg>"#;
-const ICON_SEARCH: &str = r#"<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>"#;
-
-fn page(title: &str, total: u64, q: &str, show_search: bool, main: &str) -> Html<String> {
+/// The page shell. The header is the same on every page: wordmark, search, random, theme.
+/// `home` puts the cursor in the search box.
+fn page(title: &str, total: u64, q: &str, home: bool, main: &str) -> Html<String> {
     let title = esc(title);
     let q = esc(q);
     let placeholder = format!("Search {} articles", fmt_count(total));
-    let search = if show_search {
-        format!(
-            r#"<form class="search" action="/search" role="search">{ICON_SEARCH}<input name="q" value="{q}" placeholder="{placeholder}" aria-label="Search" autocomplete="off" spellcheck="false"></form>"#
-        )
-    } else {
-        String::new()
-    };
+    let autofocus = if home { " autofocus" } else { "" };
+    let v = ASSET_VERSION.as_str();
     Html(format!(
         r##"<!DOCTYPE html>
 <html lang="en">
@@ -193,20 +227,25 @@ fn page(title: &str, total: u64, q: &str, show_search: bool, main: &str) -> Html
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="color-scheme" content="light dark">
-<meta name="theme-color" content="#fbfaf8" media="(prefers-color-scheme: light)">
-<meta name="theme-color" content="#121212" media="(prefers-color-scheme: dark)">
+<meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#0b0907" media="(prefers-color-scheme: dark)">
 <title>{title}</title>
+<script>try{{var t=localStorage.getItem("theme");if(t)document.documentElement.dataset.theme=t}}catch(e){{}}</script>
 <link rel="icon" href="/favicon.svg" type="image/svg+xml">
-<link rel="stylesheet" href="/static/style.css">
-<script src="/static/app.js" defer></script>
+<link rel="preload" href="/static/fonts/plex-sans-600.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="/static/style.css?v={v}">
+<script src="/static/app.js?v={v}" defer></script>
 </head>
 <body>
 <header class="top"><div class="top-in">
-<a class="wordmark" href="/">lore</a>
-{search}
-<a class="icon-btn" href="/random" title="Random article" aria-label="Random article">{ICON_RANDOM}</a>
+<a class="wm" href="/" aria-label="lore, home"><span class="gl" aria-hidden="true"><b></b><b></b><b></b></span><span>lore<i>.</i></span></a>
+<form class="search" action="/search" role="search"><span class="slash" aria-hidden="true">/</span><input id="q" name="q" value="{q}" placeholder="{placeholder}" aria-label="Search" autocomplete="off" spellcheck="false"{autofocus}><ol class="suggest" id="suggest" hidden></ol></form>
+<span class="spacer"></span>
+<a class="btn" href="/random"><span class="lbl">random&nbsp;</span>→</a>
+<button class="btn" id="theme" type="button" aria-label="Switch between light and dark">◐</button>
 </div></header>
 {main}
+<div class="keys" id="keys" hidden><span><b>/</b> search</span><span><b>1–4</b> reading level</span><span><b>j k</b> next, previous</span><span><b>r</b> random</span><span><b>?</b> close</span></div>
 </body>
 </html>"##
     ))
@@ -330,15 +369,25 @@ fn source_label(s: &str) -> String {
     }
 }
 
+/// Simplest first, the source text last.
+fn level_rank(l: Level) -> u8 {
+    match l {
+        Level::Intro => 0,
+        Level::Core => 1,
+        Level::Intermediate => 2,
+        Level::Expert => 3,
+        Level::Original => 4,
+    }
+}
+
 fn render_article(v: &ArticleView, total: u64) -> Html<String> {
     let a = &v.article;
-    let mut meta: Vec<String> = a.domains.iter().map(|d| esc(d)).collect();
-    meta.push(esc(&source_label(source_str(&a.source).as_str())));
-    let meta = meta.join(r#"<span class="dot">·</span>"#);
+    let source = source_str(&a.source);
 
     let switcher = if v.levels.len() > 1 {
-        let items: String = v
-            .levels
+        let mut levels = v.levels.clone();
+        levels.sort_by_key(|(l, _)| level_rank(*l));
+        let items: String = levels
             .iter()
             .map(|(lvl, slug)| {
                 let cur = if *lvl == v.current {
@@ -346,11 +395,8 @@ fn render_article(v: &ArticleView, total: u64) -> Html<String> {
                 } else {
                     ""
                 };
-                format!(
-                    r#"<a href="/article/{}"{cur}>{}</a>"#,
-                    esc(slug),
-                    lvl.label()
-                )
+                let name = lvl.label().to_lowercase();
+                format!(r#"<a href="/article/{}" data-level="{name}"{cur}>{name}</a>"#, esc(slug))
             })
             .collect();
         format!(r#"<nav class="levels" aria-label="Reading level">{items}</nav>"#)
@@ -358,14 +404,28 @@ fn render_article(v: &ArticleView, total: u64) -> Html<String> {
         String::new()
     };
 
-    let md = if source_str(&a.source).as_str() == "wikipedia" && v.current == Level::Original {
+    // where the words came from: the source and its license, and whether a model rewrote them
+    let mut prov = Vec::new();
+    if v.current != Level::Original {
+        prov.push(format!("rewritten from {}", esc(&source_label(&source).to_lowercase())));
+    } else {
+        prov.push(esc(&source_label(&source).to_lowercase()));
+    }
+    let license = lore_core::default_license(&source);
+    if !license.is_empty() {
+        prov.push(esc(license));
+    }
+    prov.extend(a.domains.iter().take(2).map(|d| esc(d)));
+    let prov = prov.join(" · ");
+
+    let md = if source.as_str() == "wikipedia" && v.current == Level::Original {
         promote_bare_headings(&a.body)
     } else {
         a.body.clone()
     };
     let (body_html, toc) = render_body(&md);
 
-    let toc_html = if toc.len() >= 2 {
+    let rail = if toc.len() >= 2 {
         let items: String = toc
             .iter()
             .map(|(lvl, id, text)| {
@@ -375,14 +435,12 @@ fn render_article(v: &ArticleView, total: u64) -> Html<String> {
                 )
             })
             .collect();
-        format!(
-            r#"<section class="rail-box toc"><h2>On this page</h2><ol>{items}</ol></section>"#
-        )
+        format!(r#"<nav class="rail" aria-label="On this page"><ol>{items}</ol></nav>"#)
     } else {
         String::new()
     };
 
-    let rel_html = if v.related.items.is_empty() {
+    let see_also = if v.related.items.is_empty() {
         String::new()
     } else {
         let items: String = v
@@ -392,85 +450,104 @@ fn render_article(v: &ArticleView, total: u64) -> Html<String> {
             .map(|(slug, title)| {
                 let t = if title.is_empty() { slug } else { title };
                 format!(
-                    r#"<li><a href="/article/{}">{}</a></li>"#,
+                    r#"<li><a class="ulink" href="/article/{}">{}</a></li>"#,
                     esc(slug),
                     esc(clean_title(t))
                 )
             })
             .collect();
-        let more = v.related.total.saturating_sub(v.related.items.len());
-        let more = if more > 0 {
-            format!(r#"<p class="more">+{more} linked</p>"#)
-        } else {
-            String::new()
-        };
-        format!(
-            r#"<section class="rail-box related"><h2>Related in lore</h2><ul>{items}</ul>{more}</section>"#
-        )
-    };
-
-    let rail = if toc_html.is_empty() && rel_html.is_empty() {
-        String::new()
-    } else {
-        format!(r#"<aside class="rail">{toc_html}{rel_html}</aside>"#)
+        format!(r#"<section class="see-also"><h2>See also</h2><ul>{items}</ul></section>"#)
     };
 
     let main = format!(
-        r#"<main class="article-wrap{norail}">
+        r#"<main class="page article-wrap{norail}">
 <article class="article">
-<p class="meta">{meta}</p>
-<h1 class="title">{title}</h1>
-{switcher}
+<h1 class="display">{title}</h1>
+<div class="byline">{switcher}<p class="meta">{prov}</p></div>
 <div class="prose">{body_html}</div>
+{see_also}
 </article>
 {rail}
 </main>"#,
         norail = if rail.is_empty() { " no-rail" } else { "" },
         title = esc(&v.display_title),
     );
-    page(&format!("{} — lore", v.display_title), total, "", true, &main)
+    page(&format!("{} — lore", v.display_title), total, "", false, &main)
 }
 
-fn render_results(q: &str, hits: &[Hit], total: u64, ms: u128, semantic: bool) -> Html<String> {
-    let body = if hits.is_empty() {
+/// `levels[i]` is how many reading levels hit `i` has (0 when it has only the original).
+fn render_results(
+    q: &str,
+    hits: &[Hit],
+    levels: &[usize],
+    total: u64,
+    ms: u128,
+    semantic: bool,
+) -> Html<String> {
+    let mode = if semantic { "keyword + semantic" } else { "keyword" };
+    let secs = format!("{:.1} s", ms as f64 / 1000.0);
+    let main = if hits.is_empty() {
         format!(
-            r#"<p class="empty">No results for “{}”.</p>"#,
-            esc(q)
+            r#"<main class="page results"><div class="col">
+<h1 class="display">Nothing for “{q}”</h1>
+<p class="lede">No title or text matched. Try fewer or different words, or open a <a class="ulink" href="/random">random article</a>.</p>
+</div></main>"#,
+            q = esc(q)
         )
     } else {
-        hits.iter()
-            .map(|h| {
-                let mut meta: Vec<String> = h.domains.iter().map(|d| esc(d)).collect();
-                meta.push(esc(&source_label(&h.source)));
+        let body: String = hits
+            .iter()
+            .zip(levels)
+            .map(|(h, n)| {
+                let mut meta = format!(r#"<span class="chip">{}</span>"#, esc(&source_label(&h.source).to_lowercase()));
+                if *n > 1 {
+                    meta.push_str(&format!("<span>{n} levels</span>"));
+                }
+                for d in h.domains.iter().take(2) {
+                    meta.push_str(&format!("<span>{}</span>", esc(d)));
+                }
                 format!(
-                    r#"<li class="hit"><a href="/article/{slug}"><span class="hit-meta">{meta}</span><span class="hit-title">{title}</span><span class="hit-snip">{snip}</span></a></li>"#,
+                    r#"<li class="hit"><a href="/article/{slug}"><span class="hit-title">{title}</span><span class="hit-snip">{snip}</span><span class="hit-meta">{meta}</span></a></li>"#,
                     slug = esc(&h.slug),
-                    meta = meta.join(" · "),
                     title = esc(clean_title(&h.title)),
                     snip = h.snippet,
                 )
             })
-            .collect::<String>()
-    };
-    let main = format!(
-        r#"<main class="results">
-<p class="results-meta">{n} results for <strong>{q}</strong> <span>· {mode} · {ms} ms</span></p>
+            .collect();
+        format!(
+            r#"<main class="page results"><div class="col">
+<p class="meta">{n} results · {mode} · {secs}</p>
 <ol class="hits">{body}</ol>
-</main>"#,
-        n = hits.len(),
-        q = esc(q),
-        mode = if semantic { "keyword + semantic" } else { "keyword" },
-    );
-    page(&format!("{q} — lore search"), total, q, true, &main)
+</div></main>"#,
+            n = hits.len(),
+        )
+    };
+    page(&format!("{q} — lore search"), total, q, false, &main)
 }
 
 fn not_found(total: u64, slug: &str) -> Response {
+    let words = slug.replace('-', " ");
     let main = format!(
-        r#"<main class="results"><p class="empty">No article at <code>{}</code>. Try <a href="/search?q={}">searching</a>.</p></main>"#,
-        esc(slug),
-        esc(&slug.replace('-', "+"))
+        r#"<main class="page"><div class="col">
+<h1 class="display">No article here</h1>
+<p class="meta" style="margin-top:14px">/article/{slug}</p>
+<p class="lede">Nothing is stored at this address. <a class="ulink" href="/search?q={query}">Search for “{words}”</a> or open a <a class="ulink" href="/random">random article</a>.</p>
+</div></main>"#,
+        slug = esc(slug),
+        query = esc(&words.replace(' ', "+")),
+        words = esc(&words),
     );
-    (StatusCode::NOT_FOUND, page("Not found — lore", total, "", true, &main)).into_response()
+    (StatusCode::NOT_FOUND, page("Not found — lore", total, "", false, &main)).into_response()
+}
+
+/// The reading level the reader last chose (the `lvl` cookie), if any.
+fn preferred_level(headers: &HeaderMap) -> Option<Level> {
+    let cookies = headers.get(header::COOKIE)?.to_str().ok()?;
+    cookies
+        .split(';')
+        .filter_map(|c| c.trim().strip_prefix("lvl="))
+        .next()
+        .and_then(Level::parse)
 }
 
 // ------------------------------------------------------------------
@@ -484,7 +561,7 @@ async fn index_handler(State(state): State<Arc<AppState>>) -> Response {
     })
     .await;
     match main {
-        Ok(main) => page("lore", total, "", false, &main).into_response(),
+        Ok(main) => page("lore", total, "", true, &main).into_response(),
         Err(e) => err500(e),
     }
 }
@@ -518,7 +595,13 @@ async fn search_page_handler(
     let qq = q.clone();
     let t = std::time::Instant::now();
     match blocking(&state, move |s| hybrid_search(s, &qq, 30)).await {
-        Ok((hits, sem)) => render_results(&q, &hits, total, t.elapsed().as_millis(), sem).into_response(),
+        Ok((hits, sem)) => {
+            let levels: Vec<usize> = hits
+                .iter()
+                .map(|h| state.levels.versions(state.levels.base(&h.slug)).len())
+                .collect();
+            render_results(&q, &hits, &levels, total, t.elapsed().as_millis(), sem).into_response()
+        }
         Err(e) => err500(e),
     }
 }
@@ -537,10 +620,24 @@ async fn search_json_handler(
 async fn article_handler(
     State(state): State<Arc<AppState>>,
     Path(slug): Path<String>,
+    headers: HeaderMap,
 ) -> Response {
     let total = state.total;
     let s2 = slug.clone();
-    let res = blocking(&state, move |s| s.get_article(&s2, None)).await;
+    // A plain address opens at the reader's remembered level when the article has it;
+    // an address that names a level (`…-intro`) always wins.
+    let pref = preferred_level(&headers).filter(|l| *l != Level::Original);
+    let res = blocking(&state, move |s| {
+        if let Some(level) = pref {
+            if s.levels.base(&s2) == s2 {
+                if let Some(v) = s.get_article(&s2, Some(level))? {
+                    return Ok(Some(v));
+                }
+            }
+        }
+        s.get_article(&s2, None)
+    })
+    .await;
     match res {
         Ok(Some(v)) => render_article(&v, total).into_response(),
         Ok(None) => not_found(total, &slug),
@@ -596,6 +693,25 @@ mod tests {
         let (_, toc) = render_body("intro\n\n## A\n\ntext\n\n## A\n");
         assert_eq!(toc[0].1, "a");
         assert_eq!(toc[1].1, "a-2");
+    }
+
+    #[test]
+    fn level_cookie() {
+        let mut h = HeaderMap::new();
+        h.insert(header::COOKIE, "a=b; lvl=intro; c=d".parse().unwrap());
+        assert_eq!(preferred_level(&h), Some(Level::Intro));
+        h.insert(header::COOKIE, "lvl=nonsense".parse().unwrap());
+        assert_eq!(preferred_level(&h), None);
+        assert_eq!(preferred_level(&HeaderMap::new()), None);
+    }
+
+    #[test]
+    fn header_is_shared() {
+        let Html(p) = page("t", 10, "q<", false, "<main></main>");
+        assert!(p.contains(r#"id="q" name="q" value="q&lt;""#));
+        assert!(p.contains("/static/style.css?v="));
+        assert!(!p.contains("autofocus"));
+        assert!(page("t", 10, "", true, "").0.contains("autofocus"));
     }
 
     #[test]
