@@ -185,7 +185,9 @@ fn is_namespaced(t: &str) -> bool {
 
 /// Lead image and infobox flag, from the raw wikitext. Cheap string scans.
 pub fn page_meta(text: &str) -> (Option<String>, bool) {
-    let lower_head: String = text[..text.floor_char_boundary(text.len().min(20_000))].to_lowercase();
+    let head = &text[..text.floor_char_boundary(text.len().min(20_000))];
+    // ASCII-only so byte offsets line up with `text`.
+    let lower_head = head.to_ascii_lowercase();
     let infobox = lower_head.contains("{{infobox");
     // `| image = Foo.jpg` inside the lead template.
     let mut image = None;

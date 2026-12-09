@@ -91,6 +91,9 @@ fn meta() {
     let (img, ib) = page_meta("{{Infobox element\n| image = Hydrogen_discharge.jpg\n}}\n[[File:Other.png]]");
     assert!(ib);
     assert_eq!(img.as_deref(), Some("Hydrogen discharge.jpg"));
+    // Non-ASCII before the match must not shift offsets (İ lowercases to 3 bytes).
+    let (img, _) = page_meta("四İİ [[File:Ç.png]] [[Image:x.jpg]]");
+    assert_eq!(img.as_deref(), Some("Ç.png"));
     let (img, ib) = page_meta("Text [[File:Carnot.svg|thumb|x]]");
     assert!(!ib);
     assert_eq!(img.as_deref(), Some("Carnot.svg"));
