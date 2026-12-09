@@ -262,6 +262,16 @@ pub struct Lore {
     /// max(rowid): instant, unlike COUNT(*) over 10M rows.
     pub total: u64,
     semantic: Option<Semantic>,
+    /// Wikilinks recovered from the dump (`lore links-build`), if present.
+    links_db: Option<Mutex<rusqlite::Connection>>,
+}
+
+/// Default `links.db` location: `LORE_LINKS_DB`, else next to `lore.db`.
+pub fn links_db_path(db_path: &str) -> PathBuf {
+    if let Ok(p) = std::env::var("LORE_LINKS_DB") {
+        return PathBuf::from(p);
+    }
+    Path::new(db_path).with_file_name("links.db")
 }
 
 impl Lore {
@@ -271,7 +281,7 @@ impl Lore {
         let pool = (0..POOL)
             .map(|_| LoreDb::open_readonly(path))
             .collect::<Result<Vec<_>>>()?;
-        let lore = Self::from_pool(pool, Semantic::from_env())?;
+        let lore = Self::from_pool(pool, Semantic::from_env())?.with_links(&links_db_path(path));
         tracing::info!(
             parents = lore.levels.children.len(),
             total = lore.total,
@@ -294,7 +304,72 @@ impl Lore {
             levels,
             total: total as u64,
             semantic,
+            links_db: None,
         })
+    }
+
+    /// Attach a `links.db` (opened read-only). A missing or unreadable file
+    /// leaves links off: [`Lore::links`] and [`Lore::backlinks`] return empty.
+    pub fn with_links(mut self, path: &Path) -> Self {
+        if !path.exists() {
+            return self;
+        }
+        let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        match rusqlite::Connection::open_with_flags(path, flags) {
+            Ok(c) => {
+                tracing::info!("links db: {}", path.display());
+                self.links_db = Some(Mutex::new(c));
+            }
+            Err(e) => tracing::warn!("links db {} unusable: {e}", path.display()),
+        }
+        self
+    }
+
+    pub fn links_enabled(&self) -> bool {
+        self.links_db.is_some()
+    }
+
+    /// Outgoing wikilinks of an article (any version resolves to the original):
+    /// `(anchor, destination slug)` in order of first appearance, deduplicated.
+    /// The anchor is text that occurs in the original body.
+    pub fn links(&self, slug: &str) -> Result<Vec<(String, String)>> {
+        let Some(c) = &self.links_db else { return Ok(vec![]) };
+        let base = self.levels.base(slug);
+        let c = c.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = c.prepare_cached("SELECT anchor, dst FROM links WHERE src = ?1 ORDER BY ord")?;
+        let rows = stmt.query_map(params![base], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Articles that link here: `(slug, title)`, at most `limit`, plus the total count.
+    pub fn backlinks(&self, slug: &str, limit: usize) -> Result<(Vec<(String, String)>, usize)> {
+        let Some(c) = &self.links_db else { return Ok((vec![], 0)) };
+        let base = self.levels.base(slug);
+        let (srcs, total) = {
+            let c = c.lock().unwrap_or_else(|e| e.into_inner());
+            let total: i64 = c
+                .prepare_cached("SELECT COUNT(DISTINCT src) FROM links WHERE dst = ?1")?
+                .query_row(params![base], |r| r.get(0))?;
+            let mut stmt = c.prepare_cached(
+                "SELECT DISTINCT src FROM links WHERE dst = ?1 ORDER BY src LIMIT ?2",
+            )?;
+            let srcs: Vec<String> = stmt
+                .query_map(params![base, limit as i64], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            (srcs, total as usize)
+        };
+        let items = self.with_db(|db| {
+            srcs.into_iter()
+                .map(|s| {
+                    let t: Option<String> = db
+                        .conn()
+                        .query_row("SELECT title FROM articles WHERE slug = ?1", params![s], |r| r.get(0))
+                        .optional()?;
+                    Ok((s, t.unwrap_or_default()))
+                })
+                .collect()
+        })?;
+        Ok((items, total))
     }
 
     pub fn semantic_enabled(&self) -> bool {

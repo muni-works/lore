@@ -136,6 +136,40 @@ fn fmt_related(slug: &str, r: &lore_query::Related) -> String {
     out
 }
 
+/// Wikilinks out of and into an article, appended to `related`.
+fn fmt_wikilinks(out_links: &[(String, String)], back: &[(String, String)], back_total: usize) -> String {
+    let mut out = String::new();
+    if !out_links.is_empty() {
+        let mut seen = std::collections::HashSet::new();
+        let dsts: Vec<&str> = out_links
+            .iter()
+            .map(|(_, d)| d.as_str())
+            .filter(|d| seen.insert(*d))
+            .collect();
+        let shown = dsts.len().min(LINKS_SHOWN);
+        out.push_str(&format!("\nLinks from this article ({}): {}", dsts.len(), dsts[..shown].join(", ")));
+        if dsts.len() > shown {
+            out.push_str(", …");
+        }
+        out.push('\n');
+    }
+    if !back.is_empty() {
+        out.push_str(&format!("\nLinked from ({back_total}):\n"));
+        for (s, t) in back {
+            let t = if t.is_empty() { s.as_str() } else { clean_title(t) };
+            out.push_str(&format!("- {t} · slug: {s}\n"));
+        }
+        let more = back_total.saturating_sub(back.len());
+        if more > 0 {
+            out.push_str(&format!("(+{more} more)\n"));
+        }
+    }
+    out
+}
+
+const LINKS_SHOWN: usize = 40;
+const BACKLINKS_SHOWN: usize = 10;
+
 // ------------------------------------------------------------------
 // Server
 // ------------------------------------------------------------------
@@ -257,13 +291,16 @@ impl LoreMcp {
         }
     }
 
-    /// Articles related to a slug: explicit links first, then semantic neighbours.
+    /// Articles related to a slug: explicit links first, then semantic neighbours,
+    /// plus the article's Wikipedia links (outgoing slugs and "linked from").
     #[tool]
     async fn related(&self, Parameters(a): Parameters<SlugArgs>) -> ToolResult {
         let slug = a.slug.trim().to_string();
         let s2 = slug.clone();
-        let r = self.run(move |l| l.related(&s2)).await?;
-        Ok(fmt_related(&slug, &r))
+        let (r, outl, (back, total)) = self
+            .run(move |l| Ok((l.related(&s2)?, l.links(&s2)?, l.backlinks(&s2, BACKLINKS_SHOWN)?)))
+            .await?;
+        Ok(format!("{}{}", fmt_related(&slug, &r), fmt_wikilinks(&outl, &back, total)))
     }
 
     /// A random article with some substance.
@@ -353,6 +390,17 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wikilinks_format() {
+        let outl = vec![("heat".into(), "heat".into()), ("Heat".into(), "heat".into()), ("t".into(), "temperature".into())];
+        let back = vec![("heat".into(), "Heat".into())];
+        let s = fmt_wikilinks(&outl, &back, 3);
+        assert!(s.contains("Links from this article (2): heat, temperature"));
+        assert!(s.contains("Linked from (3):\n- Heat · slug: heat"));
+        assert!(s.contains("(+2 more)"));
+        assert_eq!(fmt_wikilinks(&[], &[], 0), "");
+    }
 
     #[test]
     fn cap_is_char_safe() {

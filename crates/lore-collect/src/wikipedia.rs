@@ -110,7 +110,7 @@ fn is_stem_article(title: &str, text: &str) -> bool {
 }
 
 /// Strip common wikitext markup to produce clean plaintext.
-fn strip_wikitext(text: &str) -> String {
+pub(crate) fn strip_wikitext(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
 
