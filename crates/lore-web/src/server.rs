@@ -12,7 +12,7 @@ use axum::{
     routing::get,
     Router,
 };
-use lore_query::{clean_title, slugify, ArticleView, Level, Lore};
+use lore_query::{atlas::Atlas, clean_title, slugify, ArticleView, Level, Lore};
 use serde::{Deserialize, Serialize};
 use tower_http::trace::TraceLayer;
 
@@ -54,6 +54,10 @@ static ASSET_VERSION: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| 
 struct AppState {
     lore: Lore,
     home: crate::home::HomeIndex,
+    /// The map of the corpus, when one has been built (`LORE_ATLAS_DIR`).
+    atlas: Option<Atlas>,
+    /// Where today's article sits on the map, worked out once per article.
+    today_at: std::sync::Mutex<Option<(String, Option<[f32; 3]>)>>,
 }
 
 impl std::ops::Deref for AppState {
@@ -95,13 +99,13 @@ fn hybrid_search(s: &AppState, q: &str, limit: usize) -> Result<(Vec<Hit>, bool)
 
 /// Start the reader on the given port, backed by the DB at `db_path` (opened read-only).
 pub async fn serve(db_path: String, port: u16) -> Result<()> {
-    let (lore, home) = tokio::task::spawn_blocking(move || -> Result<_> {
+    let (lore, home, atlas) = tokio::task::spawn_blocking(move || -> Result<_> {
         let lore = Lore::open(&db_path)?;
         let home = lore.with_db(crate::home::HomeIndex::load)?;
-        Ok((lore, home))
+        Ok((lore, home, Atlas::from_env()))
     })
     .await??;
-    let state = Arc::new(AppState { lore, home });
+    let state = Arc::new(AppState { lore, home, atlas, today_at: Default::default() });
     tracing::info!(
         parents = state.levels.children.len(),
         total = state.total,
@@ -130,6 +134,10 @@ pub async fn serve(db_path: String, port: u16) -> Result<()> {
         .route("/api/article/{slug}", get(article_json_handler))
         .route("/api/search", get(search_json_handler))
         .route("/api/stats", get(stats_handler))
+        .route("/api/atlas", get(atlas_handler))
+        .route("/api/atlas/points", get(atlas_points_handler))
+        .route("/api/atlas/locate", get(atlas_locate_handler))
+        .route("/atlas/open", get(atlas_open_handler))
         .route("/healthz", get(|| async { "ok" }))
         .route("/static/style.css", get(|| async { asset(CSS, "text/css; charset=utf-8") }))
         .route("/static/app.js", get(|| async { asset(JS, "text/javascript; charset=utf-8") }))
@@ -561,11 +569,153 @@ fn preferred_level(headers: &HeaderMap) -> Option<Level> {
 async fn index_handler(State(state): State<Arc<AppState>>) -> Response {
     let total = state.total;
     let main = blocking(&state, move |s| {
-        s.with_db(|db| crate::home::render_main(db, &s.home, s.total))
+        let Some(atlas) = &s.atlas else {
+            return s.with_db(|db| crate::home::render_main(db, &s.home, s.total));
+        };
+        let today = match s.with_db(|db| crate::home::today(db, &s.home))? {
+            None => None,
+            Some(t) => {
+                let cached = s.today_at.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                let at = match cached {
+                    Some((slug, at)) if slug == t.slug => at,
+                    _ => {
+                        let at = place_today(s, atlas, &t);
+                        *s.today_at.lock().unwrap_or_else(|e| e.into_inner()) = Some((t.slug.clone(), at));
+                        at
+                    }
+                };
+                Some((t, at))
+            }
+        };
+        let view = crate::home::AtlasView { built_at: atlas.built_at, placed: atlas.len(), today };
+        Ok(crate::home::render_atlas_main(&view, s.total))
     })
     .await;
     match main {
         Ok(main) => page("lore", total, "", true, &main).into_response(),
+        Err(e) => err500(e),
+    }
+}
+
+// ---- atlas ----------------------------------------------------------------
+
+fn rowid_of(s: &AppState, slug: &str) -> Result<Option<u32>> {
+    s.with_db(|db| {
+        let r: Option<i64> = rusqlite::OptionalExtension::optional(db.conn().query_row(
+            "SELECT rowid FROM articles WHERE slug = ?1",
+            [slug],
+            |r| r.get(0),
+        ))?;
+        Ok(r.map(|r| r as u32))
+    })
+}
+
+/// The best search hit for `q` that is on the map, with its position.
+fn locate(s: &AppState, atlas: &Atlas, q: &str) -> Result<Option<([f32; 3], lore_query::Hit)>> {
+    for h in s.search(q, 10)?.hits {
+        if let Some(p) = rowid_of(s, &h.slug)?.and_then(|r| atlas.position(r)) {
+            return Ok(Some((p, h)));
+        }
+    }
+    Ok(None)
+}
+
+/// Today's article on the map: its own position when it is placed, otherwise
+/// that of the placed article closest to it in meaning.
+fn place_today(s: &AppState, atlas: &Atlas, t: &crate::home::Today) -> Option<[f32; 3]> {
+    if let Ok(Some(p)) = rowid_of(s, &t.slug).map(|r| r.and_then(|r| atlas.position(r))) {
+        return Some(p);
+    }
+    if !s.semantic_enabled() {
+        return None;
+    }
+    match locate(s, atlas, &format!("{}. {}", t.title, t.lead)) {
+        Ok(found) => found.map(|(p, _)| p),
+        Err(e) => {
+            tracing::warn!("could not place today's article: {e:#}");
+            None
+        }
+    }
+}
+
+/// Atlas files are fetched with the build time in the address, so they can be cached for good.
+fn atlas_file(content_type: &'static str, body: impl IntoResponse) -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, content_type),
+            (header::CACHE_CONTROL, "public, max-age=31536000, immutable"),
+        ],
+        body,
+    )
+        .into_response()
+}
+
+async fn atlas_handler(State(state): State<Arc<AppState>>) -> Response {
+    match &state.atlas {
+        Some(a) => atlas_file("application/json", a.json.clone()),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+async fn atlas_points_handler(State(state): State<Arc<AppState>>) -> Response {
+    match &state.atlas {
+        Some(a) => atlas_file("application/octet-stream", a.sample.clone()),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+#[derive(Serialize)]
+struct Located {
+    p: [f32; 3],
+    slug: String,
+    title: String,
+}
+
+/// Where a search lands on the map: the position of its best hit that is
+/// placed. `null` when none of the top hits is.
+async fn atlas_locate_handler(
+    State(state): State<Arc<AppState>>,
+    Query(params): Query<SearchQuery>,
+) -> Response {
+    let q = params.q.trim().to_string();
+    if state.atlas.is_none() || q.is_empty() {
+        return Json(None::<Located>).into_response();
+    }
+    let found = blocking(&state, move |s| {
+        let Some(atlas) = &s.atlas else { return Ok(None) };
+        Ok(locate(s, atlas, &q)?.map(|(p, h)| Located {
+            p,
+            title: clean_title(&h.title).to_string(),
+            slug: h.slug,
+        }))
+    })
+    .await;
+    match found {
+        Ok(l) => Json(l).into_response(),
+        Err(e) => err500(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct OpenQuery {
+    id: u32,
+}
+
+/// Open the article a point on the map stands for.
+async fn atlas_open_handler(State(state): State<Arc<AppState>>, Query(q): Query<OpenQuery>) -> Response {
+    let slug = blocking(&state, move |s| {
+        s.with_db(|db| {
+            Ok(rusqlite::OptionalExtension::optional(db.conn().query_row(
+                "SELECT slug FROM articles WHERE rowid = ?1",
+                [q.id],
+                |r| r.get::<_, String>(0),
+            ))?)
+        })
+    })
+    .await;
+    match slug {
+        Ok(Some(slug)) => Redirect::to(&format!("/article/{slug}")).into_response(),
+        Ok(None) => Redirect::to("/").into_response(),
         Err(e) => err500(e),
     }
 }

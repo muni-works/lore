@@ -97,6 +97,18 @@ h1, h2, h3, h4 { font-family: var(--sans); font-weight: 600; letter-spacing: -0.
 .demo-text { display: block; font: 17.5px/1.72 var(--serif); color: var(--mu); }
 .demo-head, .demo-text { transition: opacity .15s linear; }
 .demo.fading .demo-head, .demo.fading .demo-text { opacity: 0; }
+/* landing with an atlas: centred statement, then the corpus as a cloud of square points,
+   edge to edge. one amber marker; nothing else is coloured */
+.home-atlas { padding: 44px 0 56px; text-align: center; }
+.home-atlas .display { font-size: 52px; padding: 0 24px; }
+.atlas { position: relative; width: 100%; height: min(74vh, 820px); min-height: 400px; margin-top: 8px; overflow: hidden; cursor: grab; touch-action: pan-y; user-select: none; -webkit-user-select: none; }
+.atlas.turning { cursor: grabbing; }
+.atlas canvas { display: block; width: 100%; height: 100%; }
+.atlas-label, .atlas-flame, .atlas-tag { position: absolute; left: 0; top: 0; will-change: transform; }
+.atlas-label { font: 11.5px var(--mono); color: var(--mu); background: var(--bg); padding: 0 5px; white-space: nowrap; pointer-events: none; }
+.atlas-flame { width: 9px; height: 9px; background: var(--ac); pointer-events: none; }
+.atlas-tag { font: 12px var(--mono); background: var(--fg); color: var(--bg); padding: 1px 7px; white-space: nowrap; text-decoration: none; cursor: pointer; }
+.atlas-cap { margin: 14px 0 0; padding: 0 24px; }
 .daily { margin-top: 28px; }
 .daily-title { font-size: 28px; line-height: 1.15; margin: 8px 0 8px; overflow-wrap: anywhere; }
 .daily-lead { font: 17px/1.7 var(--serif); color: var(--mu); margin: 0 0 10px; }
@@ -165,6 +177,11 @@ h1, h2, h3, h4 { font-family: var(--sans); font-weight: 600; letter-spacing: -0.
   .rail { display: none; }
 }
 @media (max-width: 600px) {
+  .home-atlas { padding-top: 28px; }
+  .home-atlas .display { font-size: 38px; padding: 0 16px; }
+  .atlas { height: 62vh; }
+  .atlas-label { font-size: 10px; padding: 0 3px; }
+  .atlas-label.minor { display: none; }
   html { scroll-padding-top: 64px; }
   .top-in { padding: 9px 14px; gap: 10px; }
   .wm { font-size: 20px; }

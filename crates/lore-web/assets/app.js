@@ -184,6 +184,147 @@
     if (n < 0) scrollTo({ top: 0 }); else if (n < h.length) h[n].scrollIntoView();
   });
 
+  // ---- landing: the atlas --------------------------------------------------
+  // The corpus as a cloud of flat square points that turns slowly. Drag to turn it,
+  // click a point to open its article; the amber marker is today's article, and it
+  // moves to wherever a search would land.
+  const atlas = $("#atlas");
+  if (atlas) (async () => {
+    let meta, buf;
+    try {
+      const v = "?v=" + atlas.dataset.built;
+      [meta, buf] = await Promise.all([
+        fetch("/api/atlas" + v).then((r) => r.json()),
+        fetch("/api/atlas/points" + v).then((r) => r.arrayBuffer()),
+      ]);
+    } catch { return; }
+    const m = meta.points, ids = new Uint32Array(buf, 0, m), raw = new Uint16Array(buf, m * 4, m * 3);
+    const P = Float32Array.from(raw, (x) => x / 32767.5 - 1);
+    const SX = new Float32Array(m), SY = new Float32Array(m), SZ = new Float32Array(m);
+    const cv = $("#atlas-canvas"), g = cv.getContext("2d");
+    const still = matchMedia("(prefers-reduced-motion: reduce)").matches;
+    const el = (tag, cls) => { const e = document.createElement(tag); e.className = cls; atlas.append(e); return e; };
+    const labels = meta.labels.map(([name, x, y, z], i) => {
+      const e = el("span", "atlas-label" + (i >= 7 ? " minor" : "")); e.textContent = name;
+      return { e, p: [x, y, z] };
+    });
+    const flame = el("span", "atlas-flame"), tag = el("a", "atlas-tag");
+    const home = atlas.dataset.pos
+      ? { p: atlas.dataset.pos.split(",").map(Number), title: atlas.dataset.title, href: "/article/" + atlas.dataset.slug }
+      : null;
+    let target = null, cur = null;
+    const mark = (t) => {
+      target = t; flame.hidden = tag.hidden = !t;
+      if (!t) { cur = null; return; }
+      tag.textContent = t.title; tag.href = t.href;
+      if (!cur || still) cur = t.p.slice();
+    };
+    mark(home);
+
+    // points are written straight into a pixel buffer: far cheaper than a rect per point
+    let fg, muFar, muNear, img = null, px = null;
+    const rgba = (hex, a) => { const n = parseInt(hex.trim().slice(1), 16); return ((a * 255) << 24 | (n & 255) << 16 | (n >> 8 & 255) << 8 | n >> 16) >>> 0; };
+    const colours = () => {
+      const s = getComputedStyle(document.documentElement), m0 = s.getPropertyValue("--mu");
+      fg = rgba(s.getPropertyValue("--fg"), 1); muFar = rgba(m0, 0.32); muNear = rgba(m0, 0.8);
+    };
+    colours();
+    new MutationObserver(colours).observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
+    matchMedia("(prefers-color-scheme: dark)").addEventListener("change", colours);
+
+    let ry = 0.6, rx = -0.28, drag = null, seen = true, w = 0, h = 0, dpr = 1, scale = 1;
+    let cy, sy, cx, sx;
+    const project = (x, y, z) => {
+      const X = x * cy + z * sy, Z0 = -x * sy + z * cy, Y = y * cx - Z0 * sx, Z = y * sx + Z0 * cx, k = 1 / (1 + Z * 0.25);
+      return [w / 2 + X * scale * k, h / 2 - Y * scale * k, Z];
+    };
+    const put = (e, x, y, shift) => { e.style.transform = `translate(${Math.round(x)}px,${Math.round(y)}px) translate(${shift})`; };
+    const frame = () => {
+      requestAnimationFrame(frame);
+      if (!seen || document.hidden) return;
+      const nw = atlas.clientWidth, nh = atlas.clientHeight, nd = Math.min(2, devicePixelRatio || 1);
+      if (nw !== w || nh !== h || nd !== dpr || !img) {
+        w = nw; h = nh; dpr = nd; cv.width = Math.round(w * dpr); cv.height = Math.round(h * dpr);
+        img = g.createImageData(cv.width, cv.height); px = new Uint32Array(img.data.buffer);
+      }
+      scale = Math.min(w * 0.6, h * 0.62);
+      if (!still && !drag) ry += 0.0022;
+      cy = Math.cos(ry); sy = Math.sin(ry); cx = Math.cos(rx); sx = Math.sin(rx);
+      if (cur && target) for (let j = 0; j < 3; j++) cur[j] += (target.p[j] - cur[j]) * 0.12;
+
+      const W = cv.width, H = cv.height, d = Math.max(1, Math.round(1.5 * dpr)), hw = w / 2, hh = h / 2;
+      px.fill(0);
+      const dot = (i, colour) => {
+        const x0 = Math.round(SX[i] * dpr), y0 = Math.round(SY[i] * dpr);
+        if (x0 < 0 || y0 < 0 || x0 + d > W || y0 + d > H) return;
+        for (let b = 0; b < d; b++) { const row = (y0 + b) * W + x0; for (let a = 0; a < d; a++) px[row + a] = colour; }
+      };
+      for (let i = 0, o = 0; i < m; i++, o += 3) {
+        const x = P[o], y = P[o + 1], z = P[o + 2];
+        const X = x * cy + z * sy, Z0 = -x * sy + z * cy, Z = y * sx + Z0 * cx, k = scale / (1 + Z * 0.25);
+        SX[i] = hw + X * k; SY[i] = hh - (y * cx - Z0 * sx) * k; SZ[i] = Z;
+      }
+      // far points first and dimmer, then near ones, then the neighbourhood of the marker
+      for (let i = 0; i < m; i++) if (SZ[i] > 0) dot(i, muFar);
+      for (let i = 0; i < m; i++) if (SZ[i] <= 0) dot(i, muNear);
+      if (cur) for (let i = 0, o = 0; i < m; i++, o += 3) {
+        const a = P[o] - cur[0], b = P[o + 1] - cur[1], c = P[o + 2] - cur[2];
+        if (a * a + b * b + c * c < 0.018) dot(i, fg);
+      }
+      g.putImageData(img, 0, 0);
+      for (const l of labels) { const q = project(...l.p); put(l.e, q[0], q[1], "-50%,-50%"); l.e.style.opacity = q[2] > 0.25 ? 0.35 : 1; }
+      if (cur) {
+        const q = project(...cur);
+        put(flame, q[0], q[1], "-50%,-50%");
+        put(tag, q[0], q[1], q[0] > w * 0.6 ? "calc(-100% - 10px),-50%" : "10px,-50%");
+      }
+    };
+    new IntersectionObserver((es) => { seen = es[0].isIntersecting; }).observe(atlas);
+    requestAnimationFrame(frame);
+
+    // drag turns; a press that does not move is a click on the nearest point
+    atlas.addEventListener("pointerdown", (e) => {
+      if (e.target === tag) return;
+      drag = { x: e.clientX, y: e.clientY, ry, rx, moved: false };
+      atlas.setPointerCapture(e.pointerId);
+    });
+    atlas.addEventListener("pointermove", (e) => {
+      if (!drag) return;
+      const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
+      if (Math.abs(dx) + Math.abs(dy) > 5) { drag.moved = true; atlas.classList.add("turning"); }
+      if (drag.moved) { ry = drag.ry + dx * 0.007; rx = Math.max(-1.3, Math.min(1.3, drag.rx + dy * 0.007)); }
+    });
+    const release = (e) => {
+      const was = drag; drag = null; atlas.classList.remove("turning");
+      if (!was || was.moved || e.type !== "pointerup") return;
+      const r = atlas.getBoundingClientRect(), px = e.clientX - r.left, py = e.clientY - r.top;
+      let best = -1, bd = 14 * 14;
+      for (let i = 0; i < m; i++) {
+        const dd = (SX[i] - px) ** 2 + (SY[i] - py) ** 2 + (SZ[i] > 0 ? 40 : 0);   // prefer the near side
+        if (dd < bd) { bd = dd; best = i; }
+      }
+      if (best >= 0) location.href = "/atlas/open?id=" + ids[best];
+    };
+    atlas.addEventListener("pointerup", release);
+    atlas.addEventListener("pointercancel", release);
+
+    // the marker follows the search box: where would this query land?
+    let lt = 0, ctl = null;
+    input.addEventListener("input", () => {
+      clearTimeout(lt); if (ctl) ctl.abort();
+      const text = input.value.trim();
+      if (text.length < 3) { mark(home); return; }
+      lt = setTimeout(async () => {
+        ctl = new AbortController();
+        try {
+          const f = await (await fetch("/api/atlas/locate?q=" + encodeURIComponent(text), { signal: ctl.signal })).json();
+          if (input.value.trim() !== text) return;
+          mark(f ? { p: f.p, title: text, href: "/search?q=" + encodeURIComponent(text) } : null);
+        } catch {}
+      }, 600);
+    });
+  })();
+
   // ---- landing: one leveled article, shown at each level in turn ----------
   const demo = $("#demo");
   if (demo) {

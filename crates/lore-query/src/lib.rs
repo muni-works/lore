@@ -708,5 +708,7 @@ fn rand_u64() -> u64 {
     h.finish()
 }
 
+pub mod atlas;
+
 #[cfg(test)]
 mod tests;
