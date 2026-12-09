@@ -160,3 +160,26 @@ fn build_fixture() {
     assert_eq!(back, 3);
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn refs_parsed() {
+    let t = r#"A.<ref name="c1">{{cite journal |last=Clausius |first=R. |title=On the [[heat|Moving Force]] of Heat |journal=Phil. Mag. |year=1851 |doi=10.1080/x}}</ref> B.<ref name="c1"/> C.<ref>Plain note, see [https://ex.org/p here].</ref><references/>"#;
+    let r = extract_refs(t);
+    assert_eq!(r.len(), 2);
+    assert_eq!(r[0].name.as_deref(), Some("c1"));
+    assert_eq!(r[0].author.as_deref(), Some("Clausius, R."));
+    assert_eq!(r[0].title.as_deref(), Some("On the Moving Force of Heat"));
+    assert_eq!(r[0].url.as_deref(), Some("https://doi.org/10.1080/x"));
+    assert_eq!(r[0].text, "Clausius, R. 1851. On the Moving Force of Heat. Phil. Mag");
+    assert_eq!(r[1].text, "Plain note, see here.");
+    assert_eq!(r[1].url.as_deref(), Some("https://ex.org/p"));
+}
+
+#[test]
+fn external_links() {
+    let t = "x [https://a.org A site] <ref>[https://in.ref no]</ref> {{cite|[https://tpl no]}}\n== External links ==\n* [http://b.org]";
+    assert_eq!(
+        extract_external(t),
+        vec![("https://a.org".into(), Some("A site".into())), ("http://b.org".into(), None)]
+    );
+}

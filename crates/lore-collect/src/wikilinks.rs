@@ -244,6 +244,213 @@ fn clean_image(v: &str) -> Option<String> {
     is_img.then(|| v.replace('_', " "))
 }
 
+/// One citation from a `<ref>`. Cite-template fields are pulled out when present;
+/// `text` is always a readable one-line rendering.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Ref {
+    pub name: Option<String>,
+    pub title: Option<String>,
+    pub url: Option<String>,
+    pub author: Option<String>,
+    pub date: Option<String>,
+    pub work: Option<String>,
+    pub text: String,
+}
+
+/// Citations in document order. A named ref reused as `<ref name=x/>` counts once.
+pub fn extract_refs(text: &str) -> Vec<Ref> {
+    let lower = text.to_ascii_lowercase();
+    let mut out: Vec<Ref> = Vec::new();
+    let mut names: HashSet<String> = HashSet::new();
+    let mut i = 0;
+    while let Some(off) = lower[i..].find("<ref") {
+        let start = i + off;
+        let Some(gt) = lower[start..].find('>') else { break };
+        let open = &text[start + 4..start + gt];
+        i = start + gt + 1;
+        // `<references/>` and the like
+        if !(open.is_empty() || open.starts_with(char::is_whitespace)) {
+            continue;
+        }
+        if open.trim_end().ends_with('/') {
+            continue;
+        }
+        let Some(close) = lower[i..].find("</ref") else { break };
+        let body = &text[i..i + close];
+        i += close;
+        let name = ref_name(open);
+        if let Some(n) = &name {
+            if !names.insert(n.clone()) {
+                continue;
+            }
+        }
+        let mut r = parse_cite(body);
+        r.name = name;
+        if !r.text.is_empty() {
+            out.push(r);
+        }
+    }
+    out
+}
+
+fn ref_name(open: &str) -> Option<String> {
+    let l = open.to_ascii_lowercase();
+    let p = l.find("name")?;
+    let rest = open[p + 4..].trim_start().strip_prefix('=')?.trim_start();
+    let v = if let Some(q) = rest.strip_prefix('"') {
+        q.split('"').next()?
+    } else if let Some(q) = rest.strip_prefix('\'') {
+        q.split('\'').next()?
+    } else {
+        rest.split(|c: char| c.is_whitespace() || c == '/').next()?
+    };
+    (!v.is_empty()).then(|| v.to_string())
+}
+
+/// Top-level `|` split of a template body, ignoring pipes inside [[..]] / {{..}}.
+fn split_params(s: &str) -> Vec<&str> {
+    let (mut depth, mut last, mut out) = (0i32, 0usize, Vec::new());
+    let b = s.as_bytes();
+    let mut k = 0;
+    while k < b.len() {
+        match b[k] {
+            b'[' | b'{' => depth += 1,
+            b']' | b'}' => depth -= 1,
+            b'|' if depth == 0 => {
+                out.push(&s[last..k]);
+                last = k + 1;
+            }
+            _ => {}
+        }
+        k += 1;
+    }
+    out.push(&s[last..]);
+    out
+}
+
+fn plain(s: &str) -> String {
+    let (body, _) = strip_with_links(s);
+    body.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn parse_cite(body: &str) -> Ref {
+    let mut r = Ref::default();
+    let t = body.trim();
+    let lt = t.to_ascii_lowercase();
+    if let Some(p) = lt.find("{{cite").or_else(|| lt.find("{{citation")) {
+        // matching close braces
+        let inner_start = p + 2;
+        let mut depth = 0i32;
+        let mut end = t.len();
+        for (k, c) in t[p..].char_indices() {
+            match c {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = p + k - 1;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let inner = &t[inner_start..end.max(inner_start)];
+        let mut authors: Vec<String> = Vec::new();
+        let (mut last, mut first) = (None::<String>, None::<String>);
+        for param in split_params(inner).into_iter().skip(1) {
+            let Some((k, v)) = param.split_once('=') else { continue };
+            let k = k.trim().to_ascii_lowercase();
+            let v = plain(v.trim());
+            if v.is_empty() {
+                continue;
+            }
+            match k.as_str() {
+                "title" => r.title = Some(v),
+                "url" | "chapter-url" if r.url.is_none() => r.url = Some(v),
+                "author" | "author1" | "authors" => authors.push(v),
+                "last" | "last1" => last = Some(v),
+                "first" | "first1" => first = Some(v),
+                "date" | "year" if r.date.is_none() => r.date = Some(v),
+                "journal" | "work" | "website" | "newspaper" | "magazine" | "publisher" | "periodical"
+                    if r.work.is_none() => r.work = Some(v),
+                "doi" if r.url.is_none() => r.url = Some(format!("https://doi.org/{v}")),
+                _ => {}
+            }
+        }
+        if let Some(l) = last {
+            authors.insert(0, match first { Some(f) => format!("{l}, {f}"), None => l });
+        }
+        if !authors.is_empty() {
+            r.author = Some(authors.join("; "));
+        }
+        let parts: Vec<&str> = [&r.author, &r.date, &r.title, &r.work]
+            .into_iter()
+            .filter_map(|x| x.as_deref())
+            .map(|x| x.trim_end_matches('.'))
+            .collect();
+        r.text = parts.join(". ");
+    }
+    if r.text.is_empty() {
+        r.text = plain(t);
+        if r.url.is_none() {
+            r.url = first_url(t);
+        }
+    }
+    r
+}
+
+fn first_url(s: &str) -> Option<String> {
+    let p = s.find("http://").or_else(|| s.find("https://"))?;
+    let u: String = s[p..].chars().take_while(|c| !c.is_whitespace() && !"]|<>{}\"".contains(*c)).collect();
+    Some(u)
+}
+
+/// `[http://url text]` links outside refs and templates (mostly the
+/// "External links" section), in order: (url, text).
+pub fn extract_external(text: &str) -> Vec<(String, Option<String>)> {
+    let mut out = Vec::new();
+    let lower = text.to_ascii_lowercase();
+    let b = text.as_bytes();
+    let (mut depth, mut in_ref) = (0i32, false);
+    let mut k = 0;
+    while k < b.len() {
+        if b[k] == b'{' && b.get(k + 1) == Some(&b'{') {
+            depth += 1;
+            k += 2;
+            continue;
+        }
+        if b[k] == b'}' && b.get(k + 1) == Some(&b'}') {
+            depth = (depth - 1).max(0);
+            k += 2;
+            continue;
+        }
+        if b[k] == b'<' {
+            if lower[k..].starts_with("<ref") {
+                let gt = lower[k..].find('>').map(|g| k + g).unwrap_or(b.len());
+                in_ref = !text[k..gt].trim_end().ends_with('/');
+            } else if lower[k..].starts_with("</ref") {
+                in_ref = false;
+            }
+        }
+        if depth == 0 && !in_ref && b[k] == b'[' && b.get(k + 1) != Some(&b'[')
+            && (lower[k + 1..].starts_with("http://") || lower[k + 1..].starts_with("https://"))
+        {
+            if let Some(end) = text[k..].find(']') {
+                let inner = &text[k + 1..k + end];
+                let (u, t) = match inner.split_once(' ') {
+                    Some((u, t)) => (u, Some(plain(t)).filter(|t| !t.is_empty())),
+                    None => (inner, None),
+                };
+                out.push((u.to_string(), t));
+                k += end;
+            }
+        }
+        k += 1;
+    }
+    out
+}
+
 /// Counters reported at the end of a build.
 #[derive(Debug, Default, Clone)]
 pub struct LinkStats {
@@ -262,6 +469,8 @@ pub struct LinkStats {
     pub duplicates: u64,
     pub links_kept: u64,
     pub with_infobox: u64,
+    pub refs: u64,
+    pub ext_links: u64,
     pub with_image: u64,
     pub complete: bool,
 }
@@ -297,6 +506,10 @@ const SCHEMA: &str = "
     CREATE TABLE stage (src TEXT NOT NULL, ord INTEGER NOT NULL, anchor TEXT NOT NULL, dst TEXT NOT NULL);
     CREATE TABLE pending (src TEXT NOT NULL, ord INTEGER NOT NULL, anchor TEXT NOT NULL, target TEXT NOT NULL);
     CREATE TABLE page_meta (slug TEXT PRIMARY KEY, image TEXT, infobox INTEGER NOT NULL) WITHOUT ROWID;
+    CREATE TABLE refs (src TEXT NOT NULL, ord INTEGER NOT NULL, name TEXT, title TEXT, url TEXT, author TEXT,
+                       date TEXT, work TEXT, text TEXT NOT NULL, PRIMARY KEY (src, ord)) WITHOUT ROWID;
+    CREATE TABLE ext_links (src TEXT NOT NULL, ord INTEGER NOT NULL, url TEXT NOT NULL, text TEXT,
+                            PRIMARY KEY (src, ord)) WITHOUT ROWID;
     CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT) WITHOUT ROWID;
 ";
 
@@ -336,6 +549,8 @@ pub fn build_links(
         let mut ins_stage = conn.prepare("INSERT INTO stage VALUES (?1, ?2, ?3, ?4)")?;
         let mut ins_pend = conn.prepare("INSERT INTO pending VALUES (?1, ?2, ?3, ?4)")?;
         let mut ins_meta = conn.prepare("INSERT OR REPLACE INTO page_meta VALUES (?1, ?2, ?3)")?;
+        let mut ins_ref = conn.prepare("INSERT INTO refs VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)")?;
+        let mut ins_ext = conn.prepare("INSERT INTO ext_links VALUES (?1, ?2, ?3, ?4)")?;
 
         loop {
             match xml.read_event_into(&mut buf) {
@@ -394,6 +609,14 @@ pub fn build_links(
                                 seen_src.insert(title.clone());
                                 st.sources_matched += 1;
                                 process_page(&slug, &text, titles, &mut st, &mut ins_stage, &mut ins_pend, &mut ins_meta)?;
+                                for (i, r) in extract_refs(&text).into_iter().enumerate() {
+                                    st.refs += 1;
+                                    ins_ref.execute(params![slug, i as i64, r.name, r.title, r.url, r.author, r.date, r.work, r.text])?;
+                                }
+                                for (i, (u, t)) in extract_external(&text).into_iter().enumerate() {
+                                    st.ext_links += 1;
+                                    ins_ext.execute(params![slug, i as i64, u, t])?;
+                                }
                                 if st.sources_matched % 20_000 == 0 {
                                     conn.execute_batch("COMMIT; BEGIN")?;
                                 }
