@@ -99,7 +99,7 @@ a:hover { color: var(--accent); }
   letter-spacing: -0.03em;
 }
 .home-sub { margin: 12px 0 32px; color: var(--muted); font-size: 15px; }
-.search.big { width: 100%; max-width: 620px; height: 52px; padding: 0 20px; }
+.search.big { flex: none; width: 100%; max-width: 620px; height: 52px; padding: 0 20px; }
 .search.big input { font-size: 17px; }
 .home-links { margin-top: 20px; font-size: 14px; color: var(--muted); }
 .home-links a { border-bottom: 1px solid var(--line); }
