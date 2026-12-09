@@ -53,7 +53,7 @@ enum Command {
         #[arg(long, default_value = "2")]
         concurrency: usize,
         /// Characters of title + lead to embed.
-        #[arg(long, default_value = "1200")]
+        #[arg(long, default_value = "600")]
         chars: usize,
         /// Stop after this many new vectors.
         #[arg(long)]
