@@ -115,6 +115,7 @@ impl ArxivCollector {
             let title = extract_tag(record_xml, "title").unwrap_or_default();
             let abstract_text = extract_tag(record_xml, "abstract").unwrap_or_default();
             let categories = extract_tag(record_xml, "categories").unwrap_or_default();
+            let license = extract_tag(record_xml, "license").filter(|l| !l.trim().is_empty());
 
             if title.is_empty() || abstract_text.is_empty() {
                 continue;
@@ -128,6 +129,7 @@ impl ArxivCollector {
                     .split_whitespace()
                     .map(String::from)
                     .collect(),
+                license,
             });
         }
 
@@ -144,6 +146,8 @@ struct ArxivRecord {
     title: String,
     abstract_text: String,
     categories: Vec<String>,
+    /// License URL from the OAI `arXiv` metadata, when the submitter chose one.
+    license: Option<String>,
 }
 
 impl Collector for ArxivCollector {
@@ -227,7 +231,14 @@ impl Collector for ArxivCollector {
                         created_at: Utc::now(),
                     };
 
-                    match db.upsert_article(&article) {
+                    // Record the per-paper license when the metadata carries one;
+                    // otherwise the row falls back to the arxiv default (unknown).
+                    let license = record.license.as_deref().map(lore_core::arxiv_license_from_url);
+                    let res = db.upsert_article(&article).and_then(|()| match license {
+                        Some(l) => db.set_license(&article.slug, l),
+                        None => Ok(()),
+                    });
+                    match res {
                         Ok(()) => stats.inserted += 1,
                         Err(e) => {
                             debug!("error inserting {}: {e}", record.id);
