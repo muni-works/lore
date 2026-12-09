@@ -324,11 +324,13 @@ pub fn suggest(db: &lore_db::LoreDb, q: &str, limit: usize) -> Result<Vec<Sugges
     let mut out: Vec<Suggestion> = Vec::new();
     let mut seen = std::collections::HashSet::new();
     let row = |r: &rusqlite::Row| -> rusqlite::Result<Suggestion> {
+        let title: String = r.get(1)?;
+        let lead: String = r.get(3)?;
         Ok(Suggestion {
             slug: r.get(0)?,
-            title: r.get(1)?,
+            title: lore_core::title_from_body(&title, &lead).unwrap_or(title),
             source: r.get(2)?,
-            lead: r.get(3)?,
+            lead,
         })
     };
 

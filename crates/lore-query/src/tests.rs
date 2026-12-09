@@ -173,3 +173,20 @@ fn random_finds_something() {
     let lore = fixture();
     assert!(lore.random().unwrap().is_some());
 }
+
+#[test]
+fn id_titles_read_from_body() {
+    let db = LoreDb::open_memory().unwrap();
+    insert(&db, "w2033442379", "W2033442379", "LIGO and gravitational waves\n\nThe idea of gravitational waves.", "raw", None);
+    insert(&db, "1984", "1984", "1984 was a leap year.", "raw", None);
+    link(&db, "1984", "w2033442379");
+    let lore = Lore::from_pool(vec![db], None).unwrap();
+
+    let hits = lore.search("gravitational", 5).unwrap().hits;
+    assert_eq!(hits[0].title, "LIGO and gravitational waves");
+    let v = lore.get_article("w2033442379", None).unwrap().unwrap();
+    assert_eq!(v.display_title, "LIGO and gravitational waves");
+    assert_eq!(lore.article("1984").unwrap().unwrap().title, "1984");
+    let r = lore.related("1984").unwrap();
+    assert_eq!(r.items[0].1, "LIGO and gravitational waves");
+}

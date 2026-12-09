@@ -175,6 +175,10 @@ impl CorpusImporter {
             return Ok(Inserted::Skipped);
         }
 
+        // filename-keyed imports (OpenAlex, patents) give ID titles; the
+        // body's first line is the real one. The slug stays filename-based.
+        let title = lore_core::title_from_body(&title, &body).unwrap_or(title);
+
         let source = self.source_for_path(path);
         let tokens = (body.len() / 4) as u32; // rough approximation
 
