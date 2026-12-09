@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use anyhow::Result;
 use axum::{
@@ -73,6 +73,67 @@ struct AppState {
     next: AtomicUsize,
     levels: Levels,
     total: u64,
+    semantic: Option<Semantic>,
+}
+
+/// Optional semantic search: a flat vector store plus the embeddings server
+/// used for queries. Configured via `LORE_VEC_DIR` and `LORE_EMBED_URL`.
+struct Semantic {
+    dir: std::path::PathBuf,
+    index: RwLock<Option<Arc<lore_embed::vecstore::VecIndex>>>,
+    embedder: lore_embed::openai::OpenAiEmbedder,
+}
+
+impl Semantic {
+    fn from_env() -> Option<Self> {
+        let dir = std::env::var("LORE_VEC_DIR").ok()?;
+        let url = std::env::var("LORE_EMBED_URL").ok()?;
+        let dir = std::path::PathBuf::from(dir);
+        let index = Self::load(&dir);
+        let dims = index.as_ref().map(|i| i.meta.dims).unwrap_or(512);
+        let model = index
+            .as_ref()
+            .map(|i| i.meta.model.clone())
+            .unwrap_or_else(|| "Qwen/Qwen3-Embedding-0.6B".into());
+        Some(Self {
+            dir,
+            index: RwLock::new(index),
+            embedder: lore_embed::openai::OpenAiEmbedder::new(
+                &url,
+                &model,
+                dims,
+                std::time::Duration::from_secs(3),
+            ),
+        })
+    }
+
+    fn load(dir: &std::path::Path) -> Option<Arc<lore_embed::vecstore::VecIndex>> {
+        match lore_embed::vecstore::VecIndex::open(dir) {
+            Ok(i) if !i.is_empty() => {
+                tracing::info!(vectors = i.len(), dims = i.meta.dims, "vector store loaded");
+                Some(Arc::new(i))
+            }
+            Ok(_) => None,
+            Err(e) => {
+                tracing::warn!("no vector store at {}: {e:#}", dir.display());
+                None
+            }
+        }
+    }
+
+    fn current(&self) -> Option<Arc<lore_embed::vecstore::VecIndex>> {
+        self.index.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Re-map the store if the backfill has appended to it.
+    fn refresh(&self) {
+        let cur = self.current().map(|i| i.len()).unwrap_or(0);
+        if let Some(new) = Self::load(&self.dir) {
+            if new.len() > cur {
+                *self.index.write().unwrap_or_else(|e| e.into_inner()) = Some(new);
+            }
+        }
+    }
 }
 
 impl AppState {
@@ -128,12 +189,32 @@ pub async fn serve(db_path: String, port: u16) -> Result<()> {
         total,
         "loaded level index"
     );
+    let semantic = Semantic::from_env();
+    tracing::info!(enabled = semantic.is_some(), "semantic search");
     let state = Arc::new(AppState {
         pool,
         next: AtomicUsize::new(0),
         levels,
         total,
+        semantic,
     });
+    if state.semantic.is_some() {
+        let st = state.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(300));
+            tick.tick().await;
+            loop {
+                tick.tick().await;
+                let st = st.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    if let Some(s) = &st.semantic {
+                        s.refresh();
+                    }
+                })
+                .await;
+            }
+        });
+    }
 
     let app = Router::new()
         .route("/", get(index_handler))
@@ -292,6 +373,114 @@ fn search(db: &lore_db::LoreDb, q: &str, limit: usize) -> Result<Vec<Hit>> {
             .replace('\u{3}', "</mark>");
     }
     Ok(hits)
+}
+
+/// Load display rows for rowids (vector hits), preserving order.
+fn hits_by_rowid(db: &lore_db::LoreDb, ids: &[u32]) -> Result<Vec<Hit>> {
+    let mut stmt = db.conn().prepare_cached(
+        "SELECT slug, title, source, domains, substr(body, 1, 260) FROM articles WHERE rowid = ?1",
+    )?;
+    let mut out = Vec::with_capacity(ids.len());
+    for id in ids {
+        let row = stmt
+            .query_row(params![*id as i64], |r| {
+                Ok(Hit {
+                    slug: r.get(0)?,
+                    title: r.get(1)?,
+                    source: r.get(2)?,
+                    domains: parse_domains(&r.get::<_, String>(3)?),
+                    snippet_raw: r.get::<_, String>(4)? + "…",
+                    snippet: String::new(),
+                })
+            })
+            .optional()?;
+        out.extend(row);
+    }
+    for h in &mut out {
+        h.snippet = esc(&h.snippet_raw);
+    }
+    Ok(out)
+}
+
+/// FTS + semantic, fused with reciprocal rank fusion. The exact-slug hit (if
+/// any) stays pinned first. Falls back to FTS alone if semantic is off or the
+/// embeddings server is unreachable.
+fn hybrid_search(s: &AppState, q: &str, limit: usize) -> Result<(Vec<Hit>, bool)> {
+    let fts = s.with_db(|db| search(db, q, limit))?;
+    let Some(sem) = &s.semantic else {
+        return Ok((fts, false));
+    };
+    let Some(index) = sem.current() else {
+        return Ok((fts, false));
+    };
+    let qv = match sem.embedder.embed_query(q) {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::warn!("query embedding failed, FTS only: {e:#}");
+            return Ok((fts, false));
+        }
+    };
+    let ids: Vec<u32> = index.search(&qv, limit, 400).into_iter().map(|(id, _)| id).collect();
+    let vec_hits = s.with_db(|db| hits_by_rowid(db, &ids))?;
+
+    let pinned = fts
+        .first()
+        .filter(|h| h.slug == slugify(q))
+        .map(|h| h.slug.clone());
+    const K: f32 = 60.0;
+    let mut score: HashMap<String, f32> = HashMap::new();
+    let mut rows: HashMap<String, Hit> = HashMap::new();
+    for list in [fts, vec_hits] {
+        for (rank, h) in list.into_iter().enumerate() {
+            *score.entry(h.slug.clone()).or_default() += 1.0 / (K + rank as f32 + 1.0);
+            // prefer the FTS row (it has highlighted snippets)
+            rows.entry(h.slug.clone()).or_insert(h);
+        }
+    }
+    let mut order: Vec<(String, f32)> = score.into_iter().collect();
+    order.sort_by(|a, b| b.1.total_cmp(&a.1));
+    if let Some(p) = &pinned {
+        if let Some(i) = order.iter().position(|(s, _)| s == p) {
+            let e = order.remove(i);
+            order.insert(0, e);
+        }
+    }
+    let mut titles = std::collections::HashSet::new();
+    let out = order
+        .into_iter()
+        .filter_map(|(slug, _)| rows.remove(&slug))
+        .filter(|h| titles.insert(h.title.to_lowercase()))
+        .take(limit)
+        .collect();
+    Ok((out, true))
+}
+
+/// Semantic neighbours of an article, if it has a vector.
+fn neighbours(s: &AppState, slug: &str, k: usize) -> Result<Vec<(String, String)>> {
+    let Some(index) = s.semantic.as_ref().and_then(|x| x.current()) else {
+        return Ok(vec![]);
+    };
+    let rowid: Option<i64> = s.with_db(|db| {
+        Ok(db
+            .conn()
+            .query_row("SELECT rowid FROM articles WHERE slug = ?1", params![slug], |r| r.get(0))
+            .optional()?)
+    })?;
+    let Some(pos) = rowid.and_then(|r| index.position(r as u32)) else {
+        return Ok(vec![]);
+    };
+    let v = index.vector(pos);
+    let n = v.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-12);
+    let v: Vec<f32> = v.into_iter().map(|x| x / n).collect();
+    let ids: Vec<u32> = index
+        .search(&v, k + 1, 200)
+        .into_iter()
+        .map(|(id, _)| id)
+        .filter(|id| Some(*id as i64) != rowid)
+        .take(k)
+        .collect();
+    let hits = s.with_db(|db| hits_by_rowid(db, &ids))?;
+    Ok(hits.into_iter().map(|h| (h.slug, h.title)).collect())
 }
 
 struct Related {
@@ -681,7 +870,7 @@ fn render_home(total: u64) -> Html<String> {
     page("lore", total, "", false, &main)
 }
 
-fn render_results(q: &str, hits: &[Hit], total: u64, ms: u128) -> Html<String> {
+fn render_results(q: &str, hits: &[Hit], total: u64, ms: u128, semantic: bool) -> Html<String> {
     let body = if hits.is_empty() {
         format!(
             r#"<p class="empty">No results for “{}”.</p>"#,
@@ -704,11 +893,12 @@ fn render_results(q: &str, hits: &[Hit], total: u64, ms: u128) -> Html<String> {
     };
     let main = format!(
         r#"<main class="results">
-<p class="results-meta">{n} results for <strong>{q}</strong> <span>· {ms} ms</span></p>
+<p class="results-meta">{n} results for <strong>{q}</strong> <span>· {mode} · {ms} ms</span></p>
 <ol class="hits">{body}</ol>
 </main>"#,
         n = hits.len(),
         q = esc(q),
+        mode = if semantic { "keyword + semantic" } else { "keyword" },
     );
     page(&format!("{q} — lore search"), total, q, true, &main)
 }
@@ -747,8 +937,8 @@ async fn search_page_handler(
     let total = state.total;
     let qq = q.clone();
     let t = std::time::Instant::now();
-    match blocking(&state, move |s| s.with_db(|db| search(db, &qq, 30))).await {
-        Ok(hits) => render_results(&q, &hits, total, t.elapsed().as_millis()).into_response(),
+    match blocking(&state, move |s| hybrid_search(s, &qq, 30)).await {
+        Ok((hits, sem)) => render_results(&q, &hits, total, t.elapsed().as_millis(), sem).into_response(),
         Err(e) => err500(e),
     }
 }
@@ -758,8 +948,8 @@ async fn search_json_handler(
     Query(params): Query<SearchQuery>,
 ) -> Response {
     let q = params.q;
-    match blocking(&state, move |s| s.with_db(|db| search(db, &q, 30))).await {
-        Ok(hits) => Json(hits).into_response(),
+    match blocking(&state, move |s| hybrid_search(s, &q, 30)).await {
+        Ok((hits, _)) => Json(hits).into_response(),
         Err(e) => err500(e),
     }
 }
@@ -786,7 +976,20 @@ async fn article_handler(
             .map(|(l, _)| *l)
             .unwrap_or(Level::Original);
         let skip: Vec<&str> = levels.iter().map(|(_, s)| s.as_str()).collect();
-        let related = s.with_db(|db| related(db, &base, &skip))?;
+        let mut related = s.with_db(|db| related(db, &base, &skip))?;
+        if related.items.len() < 8 {
+            let have: std::collections::HashSet<String> =
+                related.items.iter().map(|(sl, _)| sl.clone()).collect();
+            for (sl, t) in neighbours(s, &base, 8).unwrap_or_default() {
+                if related.items.len() >= 8 {
+                    break;
+                }
+                if !have.contains(&sl) && !skip.contains(&sl.as_str()) {
+                    related.items.push((sl, t));
+                    related.total += 1;
+                }
+            }
+        }
         let display_title = if base != article.slug {
             s.with_db(|db| db.get_article(&base))?
                 .map(|p| p.title)

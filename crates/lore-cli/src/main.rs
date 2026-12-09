@@ -31,6 +31,34 @@ enum Command {
         #[arg(long)]
         corpus_dir: Option<String>,
     },
+    /// Build the flat semantic-search vector store from an OpenAI-compatible
+    /// embeddings server (tang). Resumable: continues after the last rowid.
+    VecBuild {
+        /// Embeddings server base URL.
+        #[arg(long, default_value = "http://localhost:8093")]
+        url: String,
+        /// Model name sent to the server.
+        #[arg(long, default_value = "Qwen/Qwen3-Embedding-0.6B")]
+        model: String,
+        /// Output dimensions (MRL truncation), multiple of 64.
+        #[arg(long, default_value = "512")]
+        dims: usize,
+        /// Store directory.
+        #[arg(long, default_value = "data/vec")]
+        out: String,
+        /// Articles per request.
+        #[arg(long, default_value = "64")]
+        batch: usize,
+        /// Requests in flight.
+        #[arg(long, default_value = "2")]
+        concurrency: usize,
+        /// Characters of title + lead to embed.
+        #[arg(long, default_value = "1200")]
+        chars: usize,
+        /// Stop after this many new vectors.
+        #[arg(long)]
+        limit: Option<u64>,
+    },
     /// Embed all articles without embeddings.
     Embed {
         /// Minimum quality score to embed (skip low-quality articles).
@@ -177,6 +205,11 @@ fn main() -> anyhow::Result<()> {
             let cmd_name = format!("collect-{source}");
             run_daemon(&cmd_name, cli.foreground, |handle| {
                 cmd_collect(&cli.db, &source, limit, corpus_dir, handle)
+            })
+        }
+        Command::VecBuild { url, model, dims, out, batch, concurrency, chars, limit } => {
+            run_daemon("vec-build", cli.foreground, |handle| {
+                cmd_vec_build(&cli.db, &url, &model, dims, &out, batch, concurrency, chars, limit, handle)
             })
         }
         Command::Embed { min_quality, backend } => {
@@ -382,6 +415,123 @@ fn cmd_collect(
 // ──────────────────────────────────────────────────────────────────────
 // Embed
 // ──────────────────────────────────────────────────────────────────────
+
+#[allow(clippy::too_many_arguments)]
+fn cmd_vec_build(
+    db_path: &str,
+    url: &str,
+    model: &str,
+    dims: usize,
+    out: &str,
+    batch: usize,
+    concurrency: usize,
+    chars: usize,
+    limit: Option<u64>,
+    handle: &mut job::JobHandle,
+) -> anyhow::Result<()> {
+    use lore_embed::vecstore::{Meta, VecWriter};
+    use lore_embed::Embedder;
+    use std::collections::BTreeMap;
+    use std::sync::mpsc;
+
+    anyhow::ensure!(dims % 64 == 0, "--dims must be a multiple of 64");
+    let mut writer = VecWriter::open(
+        std::path::Path::new(out),
+        &Meta { dims, model: model.to_string() },
+    )?;
+    let start_id = writer.last_id().unwrap_or(0);
+    let start_count = writer.count();
+    tracing::info!(start_id, start_count, "vec-build resuming");
+
+    let db = lore_db::LoreDb::open_readonly(db_path)?;
+    let max_id: i64 = db.conn().query_row("SELECT COALESCE(MAX(rowid),0) FROM articles", [], |r| r.get(0))?;
+
+    type Batch = (u64, Vec<u32>, Vec<String>);
+    let (tx_in, rx_in) = mpsc::sync_channel::<Batch>(concurrency * 2);
+    let rx_in = std::sync::Arc::new(std::sync::Mutex::new(rx_in));
+    let (tx_out, rx_out) = mpsc::channel::<anyhow::Result<(u64, Vec<u32>, Vec<Vec<f32>>)>>();
+
+    let t0 = std::time::Instant::now();
+    std::thread::scope(|scope| -> anyhow::Result<()> {
+        // producer: walk rowids ascending
+        scope.spawn(move || -> anyhow::Result<()> {
+            let mut stmt = db.conn().prepare(
+                "SELECT rowid, title, substr(body, 1, ?3) FROM articles
+                 WHERE rowid > ?1 ORDER BY rowid LIMIT ?2",
+            )?;
+            let (mut cursor, mut seq, mut sent) = (start_id as i64, 0u64, 0u64);
+            loop {
+                let rows: Vec<(i64, String, String)> = stmt
+                    .query_map(rusqlite_params(cursor, batch, chars), |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                    .collect::<Result<_, _>>()?;
+                let Some(last) = rows.last() else { break };
+                cursor = last.0;
+                let ids = rows.iter().map(|r| r.0 as u32).collect();
+                let texts = rows.into_iter().map(|(_, t, b)| format!("{t}\n\n{b}")).collect::<Vec<_>>();
+                sent += texts.len() as u64;
+                if tx_in.send((seq, ids, texts)).is_err() {
+                    break;
+                }
+                seq += 1;
+                if limit.is_some_and(|l| sent >= l) {
+                    break;
+                }
+            }
+            Ok(())
+        });
+        // embed workers
+        for _ in 0..concurrency.max(1) {
+            let rx_in = rx_in.clone();
+            let tx_out = tx_out.clone();
+            let emb = lore_embed::openai::OpenAiEmbedder::new(url, model, dims, std::time::Duration::from_secs(600));
+            scope.spawn(move || loop {
+                let Ok((seq, ids, texts)) = rx_in.lock().unwrap().recv() else { break };
+                let mut tries = 0;
+                let res = loop {
+                    match emb.embed_batch(&texts) {
+                        Ok(v) => break Ok((seq, ids, v)),
+                        Err(e) if tries < 5 => {
+                            tries += 1;
+                            tracing::warn!("embed batch {seq} failed ({e:#}), retry {tries}");
+                            std::thread::sleep(std::time::Duration::from_secs(2u64.pow(tries)));
+                        }
+                        Err(e) => break Err(e),
+                    }
+                };
+                if tx_out.send(res).is_err() {
+                    break;
+                }
+            });
+        }
+        drop(tx_out);
+        // ordered writer
+        let (mut next, mut pending) = (0u64, BTreeMap::new());
+        for res in rx_out {
+            let (seq, ids, vecs) = res?;
+            pending.insert(seq, (ids, vecs));
+            while let Some((ids, vecs)) = pending.remove(&next) {
+                writer.append(&ids, &vecs)?;
+                next += 1;
+                let done = writer.count() - start_count;
+                if next % 50 == 0 {
+                    let rate = done as f64 / t0.elapsed().as_secs_f64();
+                    let last = writer.last_id().unwrap_or(0);
+                    tracing::info!(done, rate = format!("{rate:.0}/s"), last, "vec-build progress");
+                    handle.update_progress(serde_json::json!({
+                        "vectors": writer.count(), "rate": rate, "last_rowid": last, "max_rowid": max_id,
+                    }));
+                }
+            }
+        }
+        Ok(())
+    })?;
+    handle.complete(serde_json::json!({ "vectors": writer.count() }));
+    Ok(())
+}
+
+fn rusqlite_params(cursor: i64, batch: usize, chars: usize) -> [i64; 3] {
+    [cursor, batch as i64, chars as i64]
+}
 
 fn cmd_embed(
     db_path: &str,
