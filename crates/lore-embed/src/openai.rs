@@ -14,6 +14,7 @@ pub struct OpenAiEmbedder {
     base_url: String,
     model: String,
     dims: usize,
+    key: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -44,6 +45,8 @@ impl OpenAiEmbedder {
             base_url: base_url.trim_end_matches('/').to_string(),
             model: model.to_string(),
             dims,
+            // bearer token for keyed servers (tang on a non-loopback address)
+            key: std::env::var("LORE_EMBED_KEY").ok().filter(|k| !k.trim().is_empty()),
         }
     }
 
@@ -69,9 +72,11 @@ impl Embedder for OpenAiEmbedder {
         if texts.is_empty() {
             return Ok(vec![]);
         }
-        let resp = self
-            .client
-            .post(format!("{}/v1/embeddings", self.base_url))
+        let mut req = self.client.post(format!("{}/v1/embeddings", self.base_url));
+        if let Some(k) = &self.key {
+            req = req.bearer_auth(k.trim());
+        }
+        let resp = req
             .json(&Req {
                 model: &self.model,
                 input: texts,
