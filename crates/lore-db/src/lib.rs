@@ -20,6 +20,18 @@ impl LoreDb {
         Ok(db)
     }
 
+    /// Open an existing database strictly read-only (immutable, no migration,
+    /// no WAL/shm files). Safe on a read-only bind mount.
+    pub fn open_readonly(path: &str) -> Result<Self> {
+        use rusqlite::OpenFlags;
+        let uri = format!("file:{path}?immutable=1");
+        let conn = Connection::open_with_flags(
+            uri,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        Ok(Self { conn })
+    }
+
     /// Open an in-memory database (for tests).
     pub fn open_memory() -> Result<Self> {
         let conn = Connection::open_in_memory()?;

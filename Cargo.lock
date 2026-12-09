@@ -1253,6 +1253,7 @@ dependencies = [
  "lore-core",
  "lore-db",
  "pulldown-cmark",
+ "rusqlite",
  "serde",
  "serde_json",
  "tokio",
