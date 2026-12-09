@@ -204,7 +204,9 @@ pub fn default_license(source: &str) -> &'static str {
         "materials-project" => CC_BY_4,
         "openalex" => CC0,
         "ocw" | "mit-ocw" => CC_BY_NC_SA_4,
-        "patent" | "nasa" | "nist" | "gutenberg" => PUBLIC_DOMAIN,
+        "patent" | "nasa" | "gutenberg" => PUBLIC_DOMAIN,
+        // NIST Standard Reference Data is copyrighted (15 USC 290e), not PD.
+        "nist" => UNKNOWN,
         // per-item licenses we don't capture yet; synthetic cross-source mixes.
         _ => UNKNOWN,
     }

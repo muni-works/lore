@@ -150,6 +150,55 @@ entities          81 STEM concepts + co-occurrence graph (390k edges)
 FTS5 index        full-text search across all articles
 ```
 
+## Export
+
+`lore export` streams the corpus out of SQLite one row at a time (the db is opened read-only and never migrated). Formats: `jsonl`, `txt`, `gtok`, `corpus`.
+
+```bash
+lore export --format jsonl -o out.jsonl \
+  --stages raw,leveled --sources wikipedia,openstax --min-quality 0.6 \
+  --licenses CC-BY-SA-4.0,CC-BY-4.0,CC0-1.0 --val-frac 0.01 --split-files --limit 1000
+```
+
+- `--min-quality` drops rows with no quality score.
+- `--licenses` is an allow list of the exact identifiers below. It is applied after the row is read, so a narrow list still scans the matching stages and sources.
+- The split comes from an FNV-1a hash of the family root (`parent_slug`, or the slug itself). An original and its rewrites always land in the same split, and the result is stable across runs and Rust versions. Every record has a `split` field. `--split-files` writes `out.train.jsonl` and `out.val.jsonl`.
+
+Article records:
+
+```json
+{"slug":"xochicoatlan","title":"Xochicoatlán","body":"…","stage":"raw","source":"wikipedia",
+ "license":"CC-BY-SA-4.0","quality":0.61,"parent_slug":null,"split":"train"}
+```
+
+`--pairs` emits one record per compressed or leveled rewrite. Children are found through the stage index and parents by primary key. `level` is `compressed`, `intro`, `intermediate` or `expert`. The source, quality and license filters apply to the original.
+
+```json
+{"level":"intro","license":"CC-BY-SA-4.0","source":"wikipedia","split":"train",
+ "original":{"slug":"…","title":"…","body":"…","quality":0.7},
+ "rewritten":{"slug":"…-intro","title":"…","body":"…","stage":"leveled","quality":0.91}}
+```
+
+### Licenses
+
+The license is derived from `source` in code (`lore_core::default_license`). The nullable `articles.license` column holds a per-row override; for now only the arXiv collector sets it, from the `<license>` URL in OAI metadata. Rewrites inherit their parent's override. Identifiers are SPDX where one exists.
+
+| source | license | notes |
+|---|---|---|
+| wikipedia | CC-BY-SA-4.0 | older revisions are CC-BY-SA-3.0 + GFDL |
+| stackexchange | CC-BY-SA-4.0 | posts before 2018 are 3.0, and before 2011 are 2.5 |
+| oeis | CC-BY-SA-4.0 | |
+| arxiv | LicenseRef-arxiv-unknown | per paper; override from OAI `<license>` when present (`LicenseRef-arxiv-nonexclusive` means no reuse grant) |
+| fineweb-edu | ODC-By-1.0 | the dataset license, not the page text's; Common Crawl ToU also applies |
+| s2orc | LicenseRef-semantic-scholar-api | S2 API license agreement |
+| openstax | CC-BY-4.0 | a few titles are CC-BY-NC-SA |
+| materials-project | CC-BY-4.0 | |
+| openalex | CC0-1.0 | |
+| ocw | CC-BY-NC-SA-4.0 | |
+| patent, nasa, gutenberg | LicenseRef-public-domain | US works; NASA imagery and patent drawings can have exceptions |
+| nist | LicenseRef-unknown | NIST SRD is copyrighted under 15 USC 290e |
+| github, thingiverse, asknature, dreamed, other | LicenseRef-unknown | per item, or a mix of parents |
+
 ## Gaia integration
 
 `lore export --format gtok` writes a GTOK file — gaia's mmap'd token cache format. Zero-copy, instant startup. Gaia's `MappedTokenDataset::from_cache()` reads it directly.
