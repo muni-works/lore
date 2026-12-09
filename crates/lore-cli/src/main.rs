@@ -287,8 +287,19 @@ enum JobsAction {
 }
 
 fn main() -> anyhow::Result<()> {
-    let _otel_guard = telemetry::init();
     let cli = Cli::parse();
+    // Daemonized commands start telemetry after the fork (in `run_daemon`): exporter threads
+    // started here wouldn't survive into the child.
+    let daemon = matches!(
+        cli.command,
+        Command::Collect { .. }
+            | Command::VecBuild { .. }
+            | Command::Embed { .. }
+            | Command::Link { .. }
+            | Command::Serve { .. }
+            | Command::Synth { .. }
+    );
+    let _otel_guard = if daemon && !cli.foreground { None } else { telemetry::init() };
 
     // Ensure data directory exists for default path.
     if cli.db.starts_with("data/") {
@@ -366,7 +377,8 @@ where
             Ok(())
         }
         Some(mut handle) => {
-            // Child (or foreground) — do the work.
+            // Child (or foreground) — do the work. A daemon's telemetry starts here.
+            let _otel_guard = if foreground { None } else { telemetry::init() };
             match work(&mut handle) {
                 Ok(()) => {
                     // If status is still Running, mark completed.
@@ -545,7 +557,6 @@ fn cmd_vec_build(
     handle: &mut job::JobHandle,
 ) -> anyhow::Result<()> {
     use lore_embed::vecstore::{Meta, VecWriter};
-    use lore_embed::Embedder;
     use std::collections::BTreeMap;
     use std::sync::mpsc;
 
@@ -561,10 +572,30 @@ fn cmd_vec_build(
     let db = lore_db::LoreDb::open_readonly(db_path)?;
     let max_id: i64 = db.conn().query_row("SELECT COALESCE(MAX(rowid),0) FROM articles", [], |r| r.get(0))?;
 
-    type Batch = (u64, Vec<u32>, Vec<String>);
+    // One trace per batch: `vec.batch` (read → embed → ordered write) with `vec.read`,
+    // `vec.embed` (one per attempt; tang's `embeddings` span is its child via traceparent)
+    // and `vec.write` children. The batch's span travels with it between threads.
+    let meter = opentelemetry::global::meter("lore");
+    let written = meter
+        .u64_counter("lore.vec.vectors_written")
+        .with_description("Vectors appended to the store")
+        .build();
+    let retries = meter
+        .u64_counter("lore.vec.retries")
+        .with_description("Embeddings requests retried")
+        .build();
+    let embed_secs = meter
+        .f64_histogram("lore.vec.embed.duration")
+        .with_unit("s")
+        .with_description("One embeddings request, client side")
+        .with_boundaries(vec![0.05, 0.1, 0.25, 0.5, 0.75, 1.0, 1.5, 2.0, 3.0, 5.0, 10.0, 30.0])
+        .build();
+    let (retries, embed_secs) = (&retries, &embed_secs);
+
+    type Batch = (u64, Vec<u32>, Vec<String>, tracing::Span);
     let (tx_in, rx_in) = mpsc::sync_channel::<Batch>(concurrency * 2);
     let rx_in = std::sync::Arc::new(std::sync::Mutex::new(rx_in));
-    let (tx_out, rx_out) = mpsc::channel::<anyhow::Result<(u64, Vec<u32>, Vec<Vec<f32>>)>>();
+    let (tx_out, rx_out) = mpsc::channel::<anyhow::Result<(u64, Vec<u32>, Vec<Vec<f32>>, tracing::Span)>>();
 
     let t0 = std::time::Instant::now();
     std::thread::scope(|scope| -> anyhow::Result<()> {
@@ -576,15 +607,21 @@ fn cmd_vec_build(
             )?;
             let (mut cursor, mut seq, mut sent) = (start_id as i64, 0u64, 0u64);
             loop {
-                let rows: Vec<(i64, String, String)> = stmt
-                    .query_map(rusqlite_params(cursor, batch, chars), |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
-                    .collect::<Result<_, _>>()?;
+                let span = tracing::info_span!(parent: None, "vec.batch", seq, rows = tracing::field::Empty);
+                let read = tracing::info_span!(parent: &span, "vec.read", after = cursor, rows = tracing::field::Empty);
+                let rows: Vec<(i64, String, String)> = read.in_scope(|| {
+                    stmt.query_map(rusqlite_params(cursor, batch, chars), |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                        .collect::<Result<_, _>>()
+                })?;
+                read.record("rows", rows.len());
+                span.record("rows", rows.len());
+                drop(read);
                 let Some(last) = rows.last() else { break };
                 cursor = last.0;
                 let ids = rows.iter().map(|r| r.0 as u32).collect();
                 let texts = rows.into_iter().map(|(_, t, b)| format!("{t}\n\n{b}")).collect::<Vec<_>>();
                 sent += texts.len() as u64;
-                if tx_in.send((seq, ids, texts)).is_err() {
+                if tx_in.send((seq, ids, texts, span)).is_err() {
                     break;
                 }
                 seq += 1;
@@ -600,13 +637,28 @@ fn cmd_vec_build(
             let tx_out = tx_out.clone();
             let emb = lore_embed::openai::OpenAiEmbedder::new(url, model, dims, std::time::Duration::from_secs(600));
             scope.spawn(move || loop {
-                let Ok((seq, ids, texts)) = rx_in.lock().unwrap().recv() else { break };
+                let Ok((seq, ids, texts, span)) = rx_in.lock().unwrap().recv() else { break };
                 let mut tries = 0;
                 let res = loop {
-                    match emb.embed_batch(&texts) {
-                        Ok(v) => break Ok((seq, ids, v)),
+                    let call = tracing::info_span!(
+                        parent: &span,
+                        "vec.embed",
+                        otel.kind = "client",
+                        seq,
+                        inputs = texts.len(),
+                        attempt = tries,
+                        chars = texts.iter().map(String::len).sum::<usize>(),
+                    );
+                    let t = std::time::Instant::now();
+                    let tp = telemetry::traceparent(&call);
+                    let r = call.in_scope(|| emb.embed_batch_traced(&texts, tp.as_deref()));
+                    embed_secs.record(t.elapsed().as_secs_f64(), &[]);
+                    drop(call);
+                    match r {
+                        Ok(v) => break Ok((seq, ids, v, span)),
                         Err(e) if tries < 5 => {
                             tries += 1;
+                            retries.add(1, &[]);
                             tracing::warn!("embed batch {seq} failed ({e:#}), retry {tries}");
                             std::thread::sleep(std::time::Duration::from_secs(2u64.pow(tries)));
                         }
@@ -622,10 +674,19 @@ fn cmd_vec_build(
         // ordered writer
         let (mut next, mut pending) = (0u64, BTreeMap::new());
         for res in rx_out {
-            let (seq, ids, vecs) = res?;
-            pending.insert(seq, (ids, vecs));
-            while let Some((ids, vecs)) = pending.remove(&next) {
-                writer.append(&ids, &vecs)?;
+            let (seq, ids, vecs, span) = res?;
+            pending.insert(seq, (ids, vecs, span, std::time::Instant::now()));
+            while let Some((ids, vecs, span, arrived)) = pending.remove(&next) {
+                // `waited_ms`: how long it sat behind earlier batches still in flight.
+                let w = tracing::info_span!(
+                    parent: &span,
+                    "vec.write",
+                    rows = ids.len(),
+                    waited_ms = arrived.elapsed().as_secs_f64() * 1e3,
+                );
+                w.in_scope(|| writer.append(&ids, &vecs))?;
+                written.add(ids.len() as u64, &[]);
+                drop((w, span));
                 next += 1;
                 let done = writer.count() - start_count;
                 if next % 50 == 0 {
