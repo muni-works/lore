@@ -9,6 +9,7 @@ members = [
     "crates/lore-filter",
     "crates/lore-web",
     "crates/lore-query",
+    "crates/lore-mcp",
     
     "crates/lore-cli",
 ]
