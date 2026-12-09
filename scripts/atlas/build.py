@@ -8,7 +8,9 @@ from article text, and writes three files the reader loads:
   atlas.json  region labels, counts, build time
   ids.u32     article rowid for each atlas row (ascending)
   xyz.u16     framed position per row, three u16; 0..65535 spans -1..1
-  sample.bin  the points the page draws: m rowids (u32), then m positions (3 x u16)
+  sample.bin  the points the page draws: m rowids (u32), m positions (3 x u16),
+              m region numbers (u8, index into labels) and m source numbers
+              (u8, index into source_names)
   titles.txt  "source<TAB>title" for the first t of those points, the ones a
               pointer can pick, so a preview needs no request
 
@@ -98,10 +100,12 @@ for row in samp[:T]:
     t = " ".join(t.split())
     lines.append(f"{sname}\t{t[:90] if len(t) <= 90 else t[:89].rsplit(' ', 1)[0]}")
 put("ids.u32", ids.tobytes()); put("xyz.u16", u16(U).tobytes())
-put("sample.bin", ids[samp].astype("<u4").tobytes() + u16(U[samp]).tobytes())
+centres = np.array([c for _, c in labels], dtype=np.float32)       # every drawn point belongs to its nearest named region
+reg = np.argmin(((U[samp][:, None, :] - centres[None]) ** 2).sum(-1), axis=1).astype(np.uint8)
+put("sample.bin", ids[samp].astype("<u4").tobytes() + u16(U[samp]).tobytes() + reg.tobytes() + src[samp].astype(np.uint8).tobytes())
 put("titles.txt", "\n".join(lines).encode())
 put("atlas.json", json.dumps({
     "n": N, "last_rowid": int(ids[-1]), "model": meta.get("model"), "built_at": int(time.time()), "points": len(samp), "titled": T,
     "labels": [[n, *[round(float(x), 4) for x in c]] for n, c in labels],
-    "sources": {n: int((src == i).sum()) for i, n in enumerate(names)}}).encode())
+    "source_names": names, "sources": {n: int((src == i).sum()) for i, n in enumerate(names)}}).encode())
 log("wrote", a.out)
