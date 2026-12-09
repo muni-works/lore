@@ -455,6 +455,16 @@ impl Lore {
         Ok(hits.into_iter().map(|h| (h.slug, h.title)).collect())
     }
 
+    /// Rowids of the articles nearest `text` in meaning, best first. Vectors only,
+    /// no keyword pass. Empty when there is no vector store; `Err` when the
+    /// embeddings server cannot be reached.
+    pub fn nearest_by_meaning(&self, text: &str, k: usize) -> Result<Vec<u32>> {
+        let Some(sem) = &self.semantic else { return Ok(vec![]) };
+        let Some(index) = sem.current() else { return Ok(vec![]) };
+        let qv = sem.embedder.embed_query(text)?;
+        Ok(index.search(&qv, k, 400).into_iter().map(|(id, _)| id).collect())
+    }
+
     /// A random article slug, preferring ones with some substance.
     pub fn random(&self) -> Result<Option<String>> {
         let max = self.total;

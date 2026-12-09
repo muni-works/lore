@@ -200,6 +200,14 @@
     } catch { atlas.hidden = true; return; }
     const m = meta.points, ids = new Uint32Array(buf, 0, m), raw = new Uint16Array(buf, m * 4, m * 3);
     const P = Float32Array.from(raw, (x) => x / 32767.5 - 1);
+    // the first `titled` points carry a title, fetched after the first paint, so previews need no request
+    const T = meta.titled || 0, titles = [];
+    if (T) fetch("/api/atlas/titles?v=" + atlas.dataset.built).then((r) => r.text()).then((t) => {
+      for (const line of t.split("\n")) { const k = line.indexOf("\t"); titles.push([line.slice(0, k), line.slice(k + 1)]); }
+    }).catch(() => {});
+    // the cloud fills the view at every angle: each frame measures its projected extent and the
+    // scale and centre ease toward fitting it, so the whole map is always in sight
+    let fitS = 0, fitX = 0, fitY = 0;
     const SX = new Float32Array(m), SY = new Float32Array(m), SZ = new Float32Array(m);
     const cv = $("#atlas-canvas"), g = cv.getContext("2d");
     const still = matchMedia("(prefers-reduced-motion: reduce)").matches;
@@ -223,11 +231,20 @@
     mark(home);
 
     // points are written straight into a pixel buffer: far cheaper than a rect per point
-    let fg, muFar, muNear, img = null, px = null;
+    let fg, lut, img = null, px = null, acc = null;
     const rgba = (hex, a) => { const n = parseInt(hex.trim().slice(1), 16); return ((a * 255) << 24 | (n & 255) << 16 | (n >> 8 & 255) << 8 | n >> 16) >>> 0; };
+    // points pile up: a pixel's colour comes from how much lands on it, so dense regions read as
+    // brighter ground instead of one flat blob. lut maps accumulated weight to a colour, muted to text.
     const colours = () => {
-      const s = getComputedStyle(document.documentElement), m0 = s.getPropertyValue("--mu");
-      fg = rgba(s.getPropertyValue("--fg"), 1); muFar = rgba(m0, 0.32); muNear = rgba(m0, 0.8);
+      const s = getComputedStyle(document.documentElement), hex = (v) => parseInt(v.trim().slice(1), 16);
+      const a = hex(s.getPropertyValue("--mu")), b = hex(s.getPropertyValue("--fg"));
+      fg = rgba(s.getPropertyValue("--fg"), 1);
+      lut = new Uint32Array(256);
+      for (let k = 1; k < 256; k++) {
+        const wgt = k / 32, al = 1 - Math.exp(-wgt * 1.4), t = Math.min(1, Math.max(0, (wgt - 1.2) / 4));
+        const ch = (sh) => Math.round(((a >> sh) & 255) * (1 - t) + ((b >> sh) & 255) * t);
+        lut[k] = ((al * 255) << 24 | ch(0) << 16 | ch(8) << 8 | ch(16)) >>> 0;
+      }
     };
     colours();
     new MutationObserver(colours).observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
@@ -237,7 +254,7 @@
     let cy, sy, cx, sx;
     const project = (x, y, z) => {
       const X = x * cy + z * sy, Z0 = -x * sy + z * cy, Y = y * cx - Z0 * sx, Z = y * sx + Z0 * cx, k = 1 / (1 + Z * 0.25);
-      return [w / 2 + X * scale * k, h / 2 - Y * scale * k, Z];
+      return [w / 2 + (X * k - fitX) * fitS, h / 2 - (Y * k - fitY) * fitS, Z];
     };
     const put = (e, x, y, shift) => { e.style.transform = `translate(${Math.round(x)}px,${Math.round(y)}px) translate(${shift})`; };
     let last = 0;
@@ -247,31 +264,45 @@
       // the slow turn needs no more than 30 frames a second; dragging gets every frame
       if (!drag && now - last < 32) return;
       const dt = Math.min(100, now - last); last = now;
-      const nw = atlas.clientWidth, nh = atlas.clientHeight, nd = Math.min(2, devicePixelRatio || 1);
+      const nw = atlas.clientWidth, nh = atlas.clientHeight, nd = 1;   // one canvas pixel per CSS pixel: square points either way, and a quarter of the work on retina
       if (nw !== w || nh !== h || nd !== dpr || !img) {
         w = nw; h = nh; dpr = nd; cv.width = Math.round(w * dpr); cv.height = Math.round(h * dpr);
-        img = g.createImageData(cv.width, cv.height); px = new Uint32Array(img.data.buffer);
+        img = g.createImageData(cv.width, cv.height); px = new Uint32Array(img.data.buffer); acc = new Uint8Array(cv.width * cv.height);
       }
-      scale = Math.min(w * 0.6, h * 0.62);
+
       if (!still && !drag && aim < 0) ry += dt * 0.00013;    // hold still while a point is being read
       cy = Math.cos(ry); sy = Math.sin(ry); cx = Math.cos(rx); sx = Math.sin(rx);
       if (cur && target) for (let j = 0; j < 3; j++) cur[j] += (target.p[j] - cur[j]) * 0.12;
 
-      const W = cv.width, H = cv.height, d = Math.max(1, Math.round(1.5 * dpr)), hw = w / 2, hh = h / 2;
-      px.fill(0);
+      const W = cv.width, H = cv.height, d = Math.max(1, Math.round(dpr)), hw = w / 2, hh = h / 2;
+      acc.fill(0);
       const dot = (i, colour) => {
         const x0 = Math.round(SX[i] * dpr), y0 = Math.round(SY[i] * dpr);
         if (x0 < 0 || y0 < 0 || x0 + d > W || y0 + d > H) return;
         for (let b = 0; b < d; b++) { const row = (y0 + b) * W + x0; for (let a = 0; a < d; a++) px[row + a] = colour; }
       };
+      let x0 = 1e9, x1 = -1e9, y0 = 1e9, y1 = -1e9;
       for (let i = 0, o = 0; i < m; i++, o += 3) {
         const x = P[o], y = P[o + 1], z = P[o + 2];
-        const X = x * cy + z * sy, Z0 = -x * sy + z * cy, Z = y * sx + Z0 * cx, k = scale / (1 + Z * 0.25);
-        SX[i] = hw + X * k; SY[i] = hh - (y * cx - Z0 * sx) * k; SZ[i] = Z;
+        const X = x * cy + z * sy, Z0 = -x * sy + z * cy, Z = y * sx + Z0 * cx, k = 1 / (1 + Z * 0.25);
+        const ux = X * k, uy = (y * cx - Z0 * sx) * k;
+        SX[i] = ux; SY[i] = uy; SZ[i] = Z;
+        if (ux < x0) x0 = ux; if (ux > x1) x1 = ux; if (uy < y0) y0 = uy; if (uy > y1) y1 = uy;
       }
-      // far points first and dimmer, then near ones, then the neighbourhood of the marker
-      for (let i = 0; i < m; i++) if (SZ[i] > 0) dot(i, muFar);
-      for (let i = 0; i < m; i++) if (SZ[i] <= 0) dot(i, muNear);
+      const tS = Math.min((w - 48) / (x1 - x0), (h - 32) / (y1 - y0)), tX = (x0 + x1) / 2, tY = (y0 + y1) / 2;
+      const ease = fitS && !still ? 0.06 : 1;
+      fitS += (tS - fitS) * ease; fitX += (tX - fitX) * ease; fitY += (tY - fitY) * ease;
+      for (let i = 0; i < m; i++) { SX[i] = hw + (SX[i] - fitX) * fitS; SY[i] = hh - (SY[i] - fitY) * fitS; }
+      // far points weigh less than near ones; the neighbourhood of the marker is drawn over the top
+      for (let i = 0; i < m; i++) {
+        const x0 = Math.round(SX[i] * dpr), y0 = Math.round(SY[i] * dpr);
+        if (x0 < 0 || y0 < 0 || x0 + d > W || y0 + d > H) continue;
+        const add = SZ[i] > 0 ? 7 : 16;
+        for (let b = 0; b < d; b++) { const row = (y0 + b) * W + x0; for (let c = 0; c < d; c++) { const v = acc[row + c] + add; acc[row + c] = v > 255 ? 255 : v; } }
+      }
+      px.fill(0);
+      const r0 = Math.max(0, Math.floor(hh - (y1 - fitY) * fitS) - 2), r1 = Math.min(H, Math.ceil(hh - (y0 - fitY) * fitS) + 3);
+      for (let k = r0 * W, e = r1 * W; k < e; k++) { const a = acc[k]; if (a) px[k] = lut[a]; }
       if (cur) for (let i = 0, o = 0; i < m; i++, o += 3) {
         const a = P[o] - cur[0], b = P[o + 1] - cur[1], c = P[o + 2] - cur[2];
         if (a * a + b * b + c * c < 0.018) dot(i, fg);
@@ -292,23 +323,24 @@
     requestAnimationFrame(frame);
 
     // ---- pointing at points: a preview of the article before the click ----
-    let aim = -1, peekT = 0, peekCtl = null;
+    let aim = -1, peekCtl = null;
     const peeks = new Map();
     const nearest = (e) => {
       const r = atlas.getBoundingClientRect(), x = e.clientX - r.left, y = e.clientY - r.top;
       let best = -1, bd = 14 * 14;
-      for (let i = 0; i < m; i++) {
+      for (let i = 0; i < T; i++) {                // only titled points can be picked
         const dd = (SX[i] - x) ** 2 + (SY[i] - y) ** 2 + (SZ[i] > 0 ? 40 : 0);   // prefer the near side
         if (dd < bd) { bd = dd; best = i; }
       }
       return best;
     };
-    const unaim = () => { aim = -1; clearTimeout(peekT); if (peekCtl) peekCtl.abort(); peek.hidden = true; atlas.classList.remove("aim"); };
-    const fill = (i, p, tap) => {
-      if (aim !== i) return;
-      const node = (t, text) => { const e = document.createElement(t); e.textContent = text; return e; };
-      peek.replaceChildren(node("b", p.title), node("i", p.source), node("span", p.lead));
-      peek.href = "/article/" + p.slug; peek.classList.toggle("tap", tap); peek.hidden = false;
+    const unaim = () => { aim = -1; if (peekCtl) peekCtl.abort(); peek.hidden = true; atlas.classList.remove("aim"); };
+    const node = (t, text) => { const e = document.createElement(t); e.textContent = text; return e; };
+    const show = (i, tap) => {
+      const [src, title] = titles[i], p = peeks.get(ids[i]);
+      peek.replaceChildren(node("b", p ? p.title : title), node("i", src));
+      if (p && p.lead) peek.append(node("span", p.lead));
+      peek.href = "/atlas/open?id=" + ids[i]; peek.classList.toggle("tap", tap); peek.hidden = false;
       // beside the point, flipped to stay inside the map
       const pw = peek.offsetWidth, ph = peek.offsetHeight;
       const x = SX[i] + 16 + pw > w ? SX[i] - 16 - pw : SX[i] + 16, y = Math.min(h - ph - 8, Math.max(8, SY[i] - 14));
@@ -317,18 +349,16 @@
     const point = (i, tap) => {
       if (i === aim) return;
       unaim();
-      if (i < 0) return;
+      if (i < 0 || !titles[i]) return;
       aim = i; atlas.classList.add("aim");
+      show(i, tap);                                 // title and source at once, from the loaded titles
       const id = ids[i];
-      if (peeks.has(id)) { fill(i, peeks.get(id), tap); return; }
-      peekT = setTimeout(async () => {
-        peekCtl = new AbortController();
-        try {
-          const r = await fetch("/api/atlas/peek?id=" + id, { signal: peekCtl.signal });
-          if (!r.ok) return;
-          const p = await r.json(); peeks.set(id, p); fill(i, p, tap);
-        } catch {}
-      }, 70);
+      if (peeks.has(id)) return;
+      peekCtl = new AbortController();              // the opening line follows
+      fetch("/api/atlas/peek?id=" + id, { signal: peekCtl.signal })
+        .then((r) => (r.ok ? r.json() : null))
+        .then((p) => { if (!p) return; peeks.set(id, p); if (aim === i) show(i, tap); })
+        .catch(() => {});
     };
 
     // drag turns; a press that does not move is a click on the nearest point.

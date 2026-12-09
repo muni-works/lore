@@ -9,6 +9,8 @@ from article text, and writes three files the reader loads:
   ids.u32     article rowid for each atlas row (ascending)
   xyz.u16     framed position per row, three u16; 0..65535 spans -1..1
   sample.bin  the points the page draws: m rowids (u32), then m positions (3 x u16)
+  titles.txt  "source<TAB>title" for the first t of those points, the ones a
+              pointer can pick, so a preview needs no request
 
 Atlas row i is vector-store row i for the first n rows; the store only grows,
 so a rebuild later covers more. The fit is unseeded: a rebuild rearranges the
@@ -22,7 +24,8 @@ import numpy as np
 ap = argparse.ArgumentParser()
 ap.add_argument("--vec", required=True); ap.add_argument("--db", required=True); ap.add_argument("--out", required=True)
 ap.add_argument("--per-source", type=int, default=80000, help="most sample rows taken from one source")
-ap.add_argument("--points", type=int, default=40000, help="how many points the page draws"); ap.add_argument("--regions", type=int, default=28)
+ap.add_argument("--points", type=int, default=200000, help="how many points the page draws")
+ap.add_argument("--titled", type=int, default=60000, help="how many of them carry a title for instant previews"); ap.add_argument("--regions", type=int, default=28)
 a = ap.parse_args()
 t0 = time.time(); log = lambda *x: print(f"[{time.time()-t0:5.0f}s]", *x, flush=True)
 
@@ -85,11 +88,20 @@ def put(name, data):                                               # write besid
     tmp = os.path.join(a.out, name + ".tmp")
     with open(tmp, "wb") as f: f.write(data)
     os.replace(tmp, os.path.join(a.out, name))
-samp = np.sort(rng.choice(N, min(N, a.points), replace=False))
+samp = rng.choice(N, min(N, a.points), replace=False)          # random order: the first --titled are an even sample too
+T = min(len(samp), a.titled); lines = []
+IDLIKE = re.compile(r"^[A-Za-z]?\d+$")
+for row in samp[:T]:
+    t, b, sname = db.execute("select title, substr(body,1,300), source from articles where rowid=?", (int(ids[row]),)).fetchone()
+    if IDLIKE.match(t.strip()):                                    # openalex "W123…": use the body's first line, as the reader does
+        t = next((l.strip(" #") for l in b.splitlines() if l.strip(" #")), t)
+    t = " ".join(t.split())
+    lines.append(f"{sname}\t{t[:90] if len(t) <= 90 else t[:89].rsplit(' ', 1)[0]}")
 put("ids.u32", ids.tobytes()); put("xyz.u16", u16(U).tobytes())
 put("sample.bin", ids[samp].astype("<u4").tobytes() + u16(U[samp]).tobytes())
+put("titles.txt", "\n".join(lines).encode())
 put("atlas.json", json.dumps({
-    "n": N, "last_rowid": int(ids[-1]), "model": meta.get("model"), "built_at": int(time.time()), "points": len(samp),
+    "n": N, "last_rowid": int(ids[-1]), "model": meta.get("model"), "built_at": int(time.time()), "points": len(samp), "titled": T,
     "labels": [[n, *[round(float(x), 4) for x in c]] for n, c in labels],
     "sources": {n: int((src == i).sum()) for i, n in enumerate(names)}}).encode())
 log("wrote", a.out)

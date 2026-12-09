@@ -14,7 +14,7 @@ use axum::{
 };
 use lore_query::{atlas::Atlas, clean_title, slugify, ArticleView, Level, Lore};
 use serde::{Deserialize, Serialize};
-use tower_http::trace::TraceLayer;
+use tower_http::{compression::CompressionLayer, trace::TraceLayer};
 
 const CSS: &str = include_str!("../assets/style.css");
 const JS: &str = include_str!("../assets/app.js");
@@ -58,6 +58,8 @@ struct AppState {
     atlas: Option<Atlas>,
     /// Where today's article sits on the map, worked out once per article.
     today_at: std::sync::Mutex<Option<(String, Option<[f32; 3]>)>>,
+    /// Set while a placement runs, so page views do not start more of them.
+    placing: std::sync::atomic::AtomicBool,
 }
 
 impl std::ops::Deref for AppState {
@@ -105,7 +107,7 @@ pub async fn serve(db_path: String, port: u16) -> Result<()> {
         Ok((lore, home, Atlas::from_env()))
     })
     .await??;
-    let state = Arc::new(AppState { lore, home, atlas, today_at: Default::default() });
+    let state = Arc::new(AppState { lore, home, atlas, today_at: Default::default(), placing: Default::default() });
     tracing::info!(
         parents = state.levels.children.len(),
         total = state.total,
@@ -137,6 +139,7 @@ pub async fn serve(db_path: String, port: u16) -> Result<()> {
         .route("/api/stats", get(stats_handler))
         .route("/api/atlas", get(atlas_handler))
         .route("/api/atlas/points", get(atlas_points_handler))
+        .route("/api/atlas/titles", get(atlas_titles_handler))
         .route("/api/atlas/locate", get(atlas_locate_handler))
         .route("/api/atlas/peek", get(atlas_peek_handler))
         .route("/atlas/open", get(atlas_open_handler))
@@ -145,6 +148,7 @@ pub async fn serve(db_path: String, port: u16) -> Result<()> {
         .route("/static/app.js", get(|| async { asset(JS, "text/javascript; charset=utf-8") }))
         .route("/favicon.svg", get(|| async { asset(FAVICON, "image/svg+xml") }))
         .route("/static/fonts/{name}", get(font_handler))
+        .layer(CompressionLayer::new())
         .layer(TraceLayer::new_for_http())
         .with_state(state);
 
@@ -605,16 +609,17 @@ fn rowid_of(s: &AppState, slug: &str) -> Result<Option<u32>> {
     })
 }
 
-/// The best search hit for `q` that is on the map, with its position, and
-/// whether the search used meaning as well as keywords.
-fn locate(s: &AppState, atlas: &Atlas, q: &str) -> Result<(Option<([f32; 3], lore_query::Hit)>, bool)> {
-    let r = s.search(q, 10)?;
-    for h in r.hits {
-        if let Some(p) = rowid_of(s, &h.slug)?.and_then(|r| atlas.position(r)) {
-            return Ok((Some((p, h)), r.semantic));
+/// Where text lands on the map: the position of the placed article nearest
+/// it in meaning, with that article's rowid. Meaning only, no keyword search:
+/// a keyword pass over 10M bodies can take seconds and hold a connection.
+/// `Err` when the embedding server cannot be reached.
+fn locate(s: &AppState, atlas: &Atlas, q: &str) -> Result<Option<([f32; 3], u32)>> {
+    for id in s.nearest_by_meaning(q, 20)? {
+        if let Some(p) = atlas.position(id) {
+            return Ok(Some((p, id)));
         }
     }
-    Ok((None, r.semantic))
+    Ok(None)
 }
 
 /// Today's article on the map: its own position when it is placed, otherwise
@@ -624,19 +629,28 @@ fn place_today(s: &AppState, atlas: &Atlas, t: &crate::home::Today) -> Result<Op
     if let Some(p) = rowid_of(s, &t.slug)?.and_then(|r| atlas.position(r)) {
         return Ok(Some(p));
     }
-    let (found, semantic) = locate(s, atlas, &format!("{}. {}", t.title, t.lead))?;
-    anyhow::ensure!(semantic, "semantic search unavailable");
-    Ok(found.map(|(p, _)| p))
+    // title and the start of the lead: enough meaning to place it, short enough that the
+    // keyword half of the search stays cheap
+    let gist: String = t.lead.chars().take(90).collect();
+    Ok(locate(s, atlas, &format!("{}. {gist}", t.title))?.map(|(p, _)| p))
 }
 
 /// Work out where today's article sits, off the request path, unless that is
 /// already known. A failure is not remembered, so a later page view tries again.
 fn place_today_soon(state: &Arc<AppState>) {
-    if state.atlas.is_none() {
+    use std::sync::atomic::Ordering::SeqCst;
+    if state.atlas.is_none() || state.placing.swap(true, SeqCst) {
         return;
     }
     let st = state.clone();
     tokio::task::spawn_blocking(move || {
+        struct Done<'a>(&'a std::sync::atomic::AtomicBool);
+        impl Drop for Done<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let _done = Done(&st.placing);
         let (Some(atlas), Ok(Some(t))) = (&st.atlas, st.with_db(|db| crate::home::today(db, &st.home))) else {
             return;
         };
@@ -670,6 +684,13 @@ async fn atlas_handler(State(state): State<Arc<AppState>>) -> Response {
     }
 }
 
+async fn atlas_titles_handler(State(state): State<Arc<AppState>>) -> Response {
+    match &state.atlas {
+        Some(a) => atlas_file("text/plain; charset=utf-8", a.titles.clone()),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
 async fn atlas_points_handler(State(state): State<Arc<AppState>>) -> Response {
     match &state.atlas {
         Some(a) => atlas_file("application/octet-stream", a.sample.clone()),
@@ -696,11 +717,9 @@ async fn atlas_locate_handler(
     }
     let found = blocking(&state, move |s| {
         let Some(atlas) = &s.atlas else { return Ok(None) };
-        Ok(locate(s, atlas, &q)?.0.map(|(p, h)| Located {
-            p,
-            title: clean_title(&h.title).to_string(),
-            slug: h.slug,
-        }))
+        let Ok(Some((p, id))) = locate(s, atlas, &q) else { return Ok(None) };
+        let hit = s.with_db(|db| lore_query::hits_by_rowid(db, &[id]))?.into_iter().next();
+        Ok(hit.map(|h| Located { p, title: clean_title(&h.title).to_string(), slug: h.slug }))
     })
     .await;
     match found {
