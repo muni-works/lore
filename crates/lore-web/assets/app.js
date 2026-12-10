@@ -797,6 +797,8 @@
     const draw = () => {
       if (!root.classList.contains("ringed")) return;
       w = root.clientWidth; h = root.clientHeight;
+      // hidden or collapsed panel: nothing to draw, and the radii would go negative
+      if (Math.min(w, h) < 60) return;
       const dpr = devicePixelRatio || 1;
       cv.width = w * dpr; cv.height = h * dpr; cv.style.width = w + "px"; cv.style.height = h + "px";
       g.setTransform(dpr, 0, 0, dpr, 0, 0); g.clearRect(0, 0, w, h);
