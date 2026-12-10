@@ -22,6 +22,7 @@ use rusqlite::{params, OptionalExtension};
 use serde::Serialize;
 
 pub mod rank;
+pub mod spell;
 pub use rank::Ranker;
 
 /// Connections in the default pool.
@@ -273,6 +274,8 @@ pub struct Lore {
     images_db: Option<Mutex<rusqlite::Connection>>,
     /// Popularity prior (`lore links-rank`), if present.
     rank_db: Option<Mutex<rusqlite::Connection>>,
+    /// Spelling corrections (`lore spell-build`), if present.
+    speller: Option<spell::Speller>,
     /// Recent deep (fused) result lists, so later pages of a search are cheap.
     search_cache: Mutex<SearchCache>,
 }
@@ -284,6 +287,8 @@ pub const HEAD: usize = 30;
 /// Hamming candidates the vector pass rescores for a deep search.
 const DEEP_RESCORE: usize = 1000;
 const CACHE_CAP: usize = 64;
+/// A query naming an article with at least this many in-links is never respelled.
+pub const SPELL_KEEP_INDEG: u32 = 50;
 /// How deep into each list to check article bodies for disambiguation pages.
 const NAV_CHECK: usize = 10;
 const CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(600);
@@ -386,6 +391,14 @@ pub struct ArticleImage {
     pub kind: String,
 }
 
+/// Default `spell.db` location: `LORE_SPELL_DB`, else next to `lore.db`.
+pub fn spell_db_path(db_path: &str) -> PathBuf {
+    if let Ok(p) = std::env::var("LORE_SPELL_DB") {
+        return PathBuf::from(p);
+    }
+    Path::new(db_path).with_file_name("spell.db")
+}
+
 pub fn rank_db_path(db_path: &str) -> PathBuf {
     if let Ok(p) = std::env::var("LORE_RANK_DB") {
         return PathBuf::from(p);
@@ -402,7 +415,8 @@ impl Lore {
             .collect::<Result<Vec<_>>>()?;
         let lore = Self::from_pool(pool, Semantic::from_env())?.with_links(&links_db_path(path)).with_rank(&rank_db_path(path))
             .with_aliases(&aliases_db_path(path))
-            .with_images(&images_db_path(path));
+            .with_images(&images_db_path(path))
+            .with_spell(&spell_db_path(path));
         tracing::info!(
             parents = lore.levels.children.len(),
             total = lore.total,
@@ -430,6 +444,7 @@ impl Lore {
             images_db: None,
             search_cache: Mutex::default(),
             rank_db: None,
+            speller: None,
         })
     }
 
@@ -464,6 +479,53 @@ impl Lore {
             Err(e) => tracing::warn!("rank db {} unusable: {e}", path.display()),
         }
         self
+    }
+
+    /// Attach a `spell.db` (read-only). Missing → no spelling corrections.
+    pub fn with_spell(mut self, path: &Path) -> Self {
+        if !path.exists() {
+            return self;
+        }
+        match spell::Speller::open(path) {
+            Ok(s) => {
+                tracing::info!(words = s.len(), "spell db: {}", path.display());
+                self.speller = Some(s);
+            }
+            Err(e) => tracing::warn!("spell db {} unusable: {e}", path.display()),
+        }
+        self
+    }
+
+    /// A corrected query for `q` when its words look misspelled ("chemestry" ->
+    /// "chemistry"), unless `q` is itself the title of a well-linked article
+    /// (in-degree >= [`SPELL_KEEP_INDEG`]). None without spell.db.
+    pub fn did_you_mean(&self, q: &str) -> Option<String> {
+        let sp = self.speller.as_ref()?;
+        let t = std::time::Instant::now();
+        let r = self.respell(sp, q);
+        tracing::debug!(us = t.elapsed().as_micros() as u64, corrected = r.is_some(), "did_you_mean");
+        r
+    }
+
+    fn respell(&self, sp: &spell::Speller, q: &str) -> Option<String> {
+        // documents containing `term`, counting no further than `cap`
+        let df = |term: &str, cap: i64| -> i64 {
+            self.with_db(|db| {
+                Ok(db
+                    .conn()
+                    .prepare_cached(
+                        "SELECT count(*) FROM (SELECT rowid FROM articles_fts WHERE articles_fts MATCH ?1 LIMIT ?2)",
+                    )?
+                    .query_row(params![format!("\"{term}\""), cap], |r| r.get::<_, i64>(0))?)
+            })
+            .unwrap_or(i64::MAX)
+        };
+        let fixed = sp.correct(q, &df)?;
+        let own = slugify(q);
+        if self.indeg([own.as_str()]).values().any(|&n| n >= SPELL_KEEP_INDEG) {
+            return None;
+        }
+        Some(fixed)
     }
 
     /// In-link counts for `slugs` (absent → not in the map). One primary-key

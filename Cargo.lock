@@ -1340,6 +1340,7 @@ dependencies = [
  "lore-db",
  "lore-embed",
  "lore-filter",
+ "lore-query",
  "lore-synth",
  "lore-web",
  "nix",
