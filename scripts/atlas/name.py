@@ -58,9 +58,9 @@ by_level = collections.defaultdict(list)
 for c in regions + places: by_level[c[1]].append(c)
 levels = sorted(by_level)                                         # 0, 1, 2
 
-info = {}
+info = {}; owner = {}
 for lv in levels:                                                 # members: sample points whose nearest centre at this level is this cluster
-    cs = by_level[lv]; tree = cKDTree(np.stack([c[2] for c in cs])); _, own = tree.query(P)
+    cs = by_level[lv]; tree = cKDTree(np.stack([c[2] for c in cs])); _, own = tree.query(P); owner[lv] = own
     for j, (k, _, ctr) in enumerate(cs):
         mem = np.flatnonzero(own == j)
         near = pick[mem[np.argsort(((P[mem] - ctr) ** 2).sum(1))[:a.near]]] if len(mem) else []
@@ -69,11 +69,12 @@ for lv in levels:                                                 # members: sam
         srcs = collections.Counter(title(r)[0] for r in rng.choice(pick[mem], min(len(mem), 300), replace=False)) if len(mem) else {}
         info[k] = dict(level=lv, ctr=ctr, size=len(mem), mem=pick[mem], titles=[title(r)[1] for r in list(near) + list(spread)],
                        mix=[f"{s} {round(100 * n / max(1, sum(srcs.values())))}%" for s, n in srcs.most_common(4)], children=[])
-# hierarchy: each cluster's parent is the nearest centre one level up
+# hierarchy: each cluster's parent is the cluster one level up that holds most of its members
 for lv in levels[1:]:
-    up = by_level[levels[levels.index(lv) - 1]]; tree = cKDTree(np.stack([c[2] for c in up]))
-    for k, _, ctr in by_level[lv]:
-        info[k]["parent"] = up[int(tree.query(ctr)[1])][0]; info[info[k]["parent"]]["children"].append(k)
+    ul = levels[levels.index(lv) - 1]; up = by_level[ul]; tree = cKDTree(np.stack([c[2] for c in up]))
+    for j, (k, _, ctr) in enumerate(by_level[lv]):
+        m = owner[ul][owner[lv] == j]
+        info[k]["parent"] = up[int(np.bincount(m).argmax()) if len(m) else int(tree.query(ctr)[1])][0]; info[info[k]["parent"]]["children"].append(k)
 # a region's centre says little about its breadth: show it titles drawn across its children, in proportion to their size
 for k, _, _ in by_level[levels[0]]:
     kids = info[k]["children"]; tot = sum(info[x]["size"] for x in kids) or 1; ts = []
