@@ -676,7 +676,7 @@
       return [w / 2 + X * k * S, h / 2 - Y * k * S, Z];
     };
     const put = (e, x, y, shift) => { e.style.transform = `translate(${Math.round(x)}px,${Math.round(y)}px) translate(${shift})`; };
-    let last = 0, drag = null, seen = true, near = null, ema = 0;
+    let last = 0, drag = null, seen = true, near = null, ema = 0, turnK = 1;
     const frame = (now) => {
       requestAnimationFrame(frame);
       if (!benching && (!seen || document.hidden)) return;
@@ -722,7 +722,8 @@
       } else if (moving) { const e = 1 - Math.exp(-dt / 75); z *= Math.pow(tz / z, e); for (let j = 0; j < 3; j++) tgt[j] += (tt[j] - tgt[j]) * e; }
       else { z = tz; tgt.splice(0, 3, ...tt); }
       atlas.classList.toggle("zoomed", zoomed); resetBtn.hidden = !zoomed;
-      if (turning) ry += dt * 0.00013;
+      // the turn stops while a preview is open and eases back in after
+      if (turning) { turnK = Math.min(1, turnK + dt / 1200); ry += dt * 0.00013 * turnK * turnK; } else turnK = 0;
       cy = Math.cos(ry); sy = Math.sin(ry); cx = Math.cos(rx); sx = Math.sin(rx);
       if (gliding) for (let j = 0; j < 3; j++) cur[j] += (target.p[j] - cur[j]) * 0.12;
 
@@ -933,7 +934,8 @@
       }
       return best;
     };
-    const unaim = () => { dirty = true; aim = -1; near = null; if (peekCtl) peekCtl.abort(); peek.hidden = true; atlas.classList.remove("aim"); };
+    const idle = window.requestIdleCallback ? (f) => requestIdleCallback(f, { timeout: 120 }) : (f) => setTimeout(f, 16);
+    const unaim = () => { clearTimeout(hoverQ); dirty = true; aim = -1; near = null; if (peekCtl) peekCtl.abort(); peek.hidden = true; atlas.classList.remove("aim"); };
     const node = (t, text) => { const e = document.createElement(t); e.textContent = text; return e; };
     const show = (i, tap) => {
       const [src, title] = titles[i] || ["", "…"], p = peeks.get(ids[i]);
@@ -954,10 +956,16 @@
       show(i, tap);                                 // title and source at once, from the loaded titles
       const id = ids[i];
       if (peeks.has(id)) return;
-      peekCtl = new AbortController();              // the opening line and the connections follow
-      fetch("/api/atlas/peek?id=" + id, { signal: peekCtl.signal })
+      // the opening line and the connections follow: one request at a time (a newer aim aborts
+      // the older), cached, and laid out when the browser is idle rather than inside a frame
+      if (peekCtl) peekCtl.abort();
+      const ctl = peekCtl = new AbortController();
+      fetch("/api/atlas/peek?id=" + id, { signal: ctl.signal })
         .then((r) => (r.ok ? r.json() : null))
-        .then((p) => { if (!p) return; peeks.set(id, p); if (aim === i) show(i, tap); })
+        .then((p) => {
+          if (!p) return; peeks.set(id, p);
+          if (aim === i) idle(() => { if (aim === i) show(i, tap); });
+        })
         .catch(() => {});
     };
 
@@ -967,7 +975,7 @@
     // with a mouse the preview follows the pointer, a click opens the article and a double
     // click zooms in; by touch, a tap shows the preview and tapping the preview opens it
     const touches = new Map();
-    let pinch = null, clickT = 0, lastClick = null, hoverE = null, hoverQ = false;
+    let pinch = null, clickT = 0, lastClick = null, hoverE = null, hoverQ = 0;
     const chrome = (t) => t === tag || t === htag || t === closeBtn || peek.contains(t) || zoomBox.contains(t) || labels.some((l) => l.e === t);
     atlas.addEventListener("contextmenu", (e) => { if (!chrome(e.target)) e.preventDefault(); });
     let engaged = false, hintT = 0;
@@ -1005,9 +1013,12 @@
         const t = hits[htags.indexOf(e.target.closest?.(".hit-tag"))] || (lit ? hitAt(e) : null);
         if (lit) { lightHit(t); atlas.classList.toggle("aim", !!t); }
         if (t) { if (aim >= 0) unaim(); return; }
-        // pointer moves come faster than frames: find the point under it once a frame at most
+        // a preview only for a pointer that has come to rest on a point (~150 ms): never for the map
+        // turning under a still pointer, never for every point a moving pointer crosses
+        if (aim >= 0 && hoverE && Math.hypot(e.clientX - hoverE.clientX, e.clientY - hoverE.clientY) > 6) unaim();
         hoverE = { clientX: e.clientX, clientY: e.clientY };
-        if (!hoverQ) { hoverQ = true; requestAnimationFrame(() => { hoverQ = false; if (hoverE && !drag) point(nearest(hoverE), false); }); }
+        clearTimeout(hoverQ);
+        hoverQ = setTimeout(() => { if (hoverE && !drag && !pinch) point(nearest(hoverE), false); }, 150);
         return;
       }
       const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
