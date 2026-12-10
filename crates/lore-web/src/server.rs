@@ -604,7 +604,7 @@ struct Extras {
     /// `(slug, title, why)`, best first.
     related: Vec<(String, String, Why)>,
     /// Top articles linking here by their own in-degree: `(slug, title)`.
-    linked_from: Vec<(String, String)>,
+    linked_from: Vec<(String, String, u32)>,
     /// How many articles link here.
     linked_total: usize,
     categories: Vec<String>,
@@ -647,7 +647,7 @@ fn article_extras(s: &AppState, v: &ArticleView) -> Result<Extras> {
     x.linked_total = indeg.get(base).map(|n| *n as usize).unwrap_or(sample.len());
     let mut backs: Vec<&String> = sample.iter().filter(|sl| known.contains_key(*sl) && !versions.contains(sl.as_str())).collect();
     backs.sort_by_key(|sl| std::cmp::Reverse(indeg.get(*sl).copied().unwrap_or(0)));
-    x.linked_from = backs.iter().take(10).map(|sl| ((*sl).clone(), known[*sl].1.clone())).collect();
+    x.linked_from = backs.iter().take(8).map(|sl| ((*sl).clone(), known[*sl].1.clone(), indeg.get(*sl).copied().unwrap_or(0))).collect();
 
     if v.current == Level::Original {
         // the article's own name links nowhere else, even where a later sentence used it so
@@ -763,15 +763,22 @@ fn render_panels(x: &Extras) -> String {
         out.push_str(&format!(r#"<section class="panel related"><h2 class="panel-h">Related</h2><ul>{rows}</ul></section>"#));
     }
     if !x.linked_from.is_empty() {
-        let chips: String = x
+        let rows: String = x
             .linked_from
             .iter()
-            .map(|(sl, t)| format!(r#"<a class="chip" href="/article/{}">{}</a>"#, esc(sl), esc(clean_title(t))))
+            .map(|(sl, t, n)| {
+                let t = esc(clean_title(t));
+                format!(
+                    r#"<li><a href="/article/{}" class="wl-rel" title="{t}">{t}</a><span class="why" title="articles linking there">{}</span></li>"#,
+                    esc(sl),
+                    fmt_count(*n as u64)
+                )
+            })
             .collect();
         let more = x.linked_total.saturating_sub(x.linked_from.len());
-        let more = if more > 0 { format!(r#"<span class="chip more">+{} more</span>"#, fmt_count(more as u64)) } else { String::new() };
+        let more = if more > 0 { format!(r#"<p class="panel-more">+{} more</p>"#, fmt_count(more as u64)) } else { String::new() };
         out.push_str(&format!(
-            r#"<section class="panel"><h2 class="panel-h">Linked from · {}</h2><div class="chips">{chips}{more}</div></section>"#,
+            r#"<section class="panel related"><h2 class="panel-h">Linked from · {}</h2><ul>{rows}</ul>{more}</section>"#,
             fmt_count(x.linked_total as u64)
         ));
     }
@@ -780,9 +787,9 @@ fn render_panels(x: &Extras) -> String {
             .categories
             .iter()
             .take(16)
-            .map(|c| format!(r#"<a class="chip" href="/search?q={}">{}</a>"#, url_encode(c), esc(c)))
+            .map(|c| format!(r#"<a class="chip" href="/search?q={}" title="{c}">{c}</a>"#, url_encode(c), c = esc(c)))
             .collect();
-        out.push_str(&format!(r#"<section class="panel"><h2 class="panel-h">Categories</h2><div class="chips">{chips}</div></section>"#));
+        out.push_str(&format!(r#"<section class="panel cats"><h2 class="panel-h">Categories</h2><div class="chips">{chips}</div></section>"#));
     }
     out
 }
@@ -877,11 +884,9 @@ fn render_article(v: &ArticleView, total: u64, map: &str, x: &Extras) -> Html<St
         String::new()
     };
     let panels = render_panels(x);
-    let side = if rail.is_empty() && panels.is_empty() {
-        String::new()
-    } else {
-        format!(r#"<aside class="side">{rail}{panels}</aside>"#)
-    };
+    // the rail holds only the contents, sticky; the rest sits under the text, in the page's own scroll
+    let side = if rail.is_empty() { String::new() } else { format!(r#"<aside class="side">{rail}</aside>"#) };
+    let panels = if panels.is_empty() { panels } else { format!(r#"<div class="around">{panels}</div>"#) };
     let figure = x.image.as_deref().map(lead_image).unwrap_or_default();
     let sources = render_sources(&x.refs);
 
@@ -912,6 +917,7 @@ fn render_article(v: &ArticleView, total: u64, map: &str, x: &Extras) -> Html<St
 <div class="byline">{switcher}<p class="meta">{prov}</p></div>
 {figure}<div class="prose">{body_html}</div>
 {sources}
+{panels}
 {see_also}
 {map}
 </article>

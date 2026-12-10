@@ -74,7 +74,7 @@
   const watchToc = () => {
     if (io) io.disconnect();
     const links = $$(".rail a");
-    if (!links.length || !("IntersectionObserver" in window)) return;
+    if (links.length) return;   // tracked on scroll now (tocProgress)
     const byId = new Map(links.map((a) => [a.getAttribute("href").slice(1), a]));
     const vis = new Set();
     io = new IntersectionObserver((es) => {
@@ -82,9 +82,51 @@
       const first = [...byId.keys()].find((id) => vis.has(id));
       if (!first) return;
       links.forEach((a) => a.classList.toggle("active", a === byId.get(first)));
+      tocFocus(byId.get(first));
     }, { rootMargin: "-76px 0px -60% 0px" });
     byId.forEach((_, id) => { const h = document.getElementById(id); if (h) io.observe(h); });
   };
+  // compact contents: sub-sections only under the active section, active item kept centred
+  const tocFocus = (a) => {
+    const nav = $(".rail"); if (!nav || !a) return;
+    const li = a.parentElement, items = $$("li", nav);
+    let i = items.indexOf(li);
+    while (i > 0 && !items[i].classList.contains("l2")) i--;
+    let j = i + 1;
+    items.forEach((x) => x.classList.toggle("show", false));
+    while (j < items.length && !items[j].classList.contains("l2")) items[j++].classList.toggle("show", true);
+    const ol = $("ol", nav);
+    if (ol.scrollHeight > ol.clientHeight + 2) ol.scrollTo({ top: li.offsetTop - ol.offsetTop - ol.clientHeight / 2 + li.offsetHeight / 2, behavior: "smooth" });
+  };
+  const tocSetup = () => {
+    const nav = $(".rail"); if (!nav || nav.classList.contains("js")) return;
+    nav.classList.add("js");
+    const ol = $("ol", nav);
+    const box = document.createElement("div"); box.className = "toc-box";
+    const line = document.createElement("span"); line.className = "toc-line"; line.append(document.createElement("i"));
+    ol.replaceWith(box); box.append(line, ol);
+    nav.classList.toggle("long", ol.scrollHeight > ol.clientHeight + 2);
+  };
+  const tocProgress = () => {
+    const bar = $(".toc-line i"), art = $(".article .prose"); if (!bar || !art) return;
+    const r = art.getBoundingClientRect();
+    const p = Math.min(1, Math.max(0, (innerHeight * 0.3 - r.top) / r.height));
+    bar.style.height = (p * 100).toFixed(1) + "%";
+    // the section being read: the last heading above the top fifth of the screen
+    const links = $$(".rail a");
+    let cur = links[0];
+    for (const l of links) {
+      const h = document.getElementById(l.getAttribute("href").slice(1));
+      if (h && h.getBoundingClientRect().top < innerHeight * 0.2) cur = l;
+    }
+    if (cur && !cur.classList.contains("active")) {
+      links.forEach((l) => l.classList.toggle("active", l === cur));
+      tocFocus(cur);
+    }
+  };
+  let tocRaf = 0;
+  addEventListener("scroll", () => { if (!tocRaf) tocRaf = requestAnimationFrame(() => { tocRaf = 0; tocProgress(); }); }, { passive: true });
+  tocSetup(); tocProgress();
   watchToc();
 
   // ---- reading levels: switch in place, remember the choice ---------------
@@ -114,7 +156,7 @@
       const h = heads();
       if (at >= 0 && h.length) h[Math.min(at, h.length - 1)].scrollIntoView();
       else if (!show) scrollTo(0, 0);
-      watchToc();
+      tocSetup(); tocProgress(); watchToc();
       const map = $("#atlas", next); if (map) bootAtlas(map);
       $(".levels a.on")?.focus({ preventScroll: true });
     } catch {
