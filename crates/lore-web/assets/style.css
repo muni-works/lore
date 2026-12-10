@@ -195,6 +195,26 @@ h1, h2, h3, h4 { font-family: var(--sans); font-weight: 600; letter-spacing: -0.
 .hit a:hover .hit-title { text-decoration: underline; text-decoration-color: var(--bd); text-underline-offset: 3px; }
 .hit-snip { display: block; color: var(--mu); margin: 3px 0 8px; }
 .hit-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; font: 12px var(--mono); color: var(--mu); }
+/* results beside the map: the list on the left, the hits lit on the map at the right */
+.results.with-map { max-width: none; padding: 0; display: grid; grid-template-columns: 42% minmax(0, 1fr); align-items: start; }
+.with-map > .col { padding: 40px 28px 96px 24px; }
+.satlas { position: sticky; top: var(--top-h, 61px); height: calc(100svh - var(--top-h, 61px)); min-height: 0; border-left: 1px solid var(--bm); }
+.satlas[hidden] { display: none; }
+.hit { position: relative; }
+.hit.lit::before { content: ""; position: absolute; left: -14px; top: 4px; bottom: 4px; width: 2px; background: var(--ac); }
+.hit.lit .hit-title { color: var(--ac); }
+.satlas .atlas-tag { pointer-events: auto; }
+.satlas-close { display: none; }
+@media (max-width: 899px) {
+  .results.with-map { display: flex; flex-direction: column; }
+  .with-map > .col { padding: 20px 16px 96px; }
+  .satlas { order: -1; position: relative; top: auto; height: 112px; border: 0; border-bottom: 1px solid var(--bm); touch-action: auto; cursor: zoom-in; }
+  .satlas:not(.open) .atlas-label, .satlas:not(.open) .atlas-zoom, .satlas:not(.open) .atlas-tag, .satlas:not(.open) .atlas-peek { display: none; }
+  .satlas:not(.open)::after { content: "tap to explore the map"; position: absolute; right: 10px; bottom: 8px; font: 11px var(--mono); color: var(--mu); background: var(--bg); padding: 1px 6px; pointer-events: none; }
+  .satlas.open { position: fixed; z-index: 20; left: 0; right: 0; top: var(--top-h, 61px); bottom: 0; height: auto; background: var(--bg); touch-action: none; cursor: grab; }
+  .satlas.open .satlas-close { display: block; position: absolute; z-index: 3; top: 12px; right: 12px; font: 12px var(--mono); color: var(--fg); background: var(--bg); border: 1px solid var(--bd); padding: 4px 10px; cursor: pointer; }
+  body.map-open { overflow: hidden; }
+}
 .lede { font: 18px/1.7 var(--serif); color: var(--mu); margin: 14px 0 0; }
 
 /* key help */

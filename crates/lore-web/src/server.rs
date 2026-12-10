@@ -494,10 +494,13 @@ fn render_article(v: &ArticleView, total: u64) -> Html<String> {
 }
 
 /// `levels[i]` is how many reading levels hit `i` has (0 when it has only the original).
+#[allow(clippy::too_many_arguments)]
 fn render_results(
     q: &str,
     hits: &[Hit],
     levels: &[usize],
+    pos: &[Option<[f32; 3]>],
+    built: Option<u64>,
     total: u64,
     ms: u128,
     semantic: bool,
@@ -516,7 +519,8 @@ fn render_results(
         let body: String = hits
             .iter()
             .zip(levels)
-            .map(|(h, n)| {
+            .zip(pos)
+            .map(|((h, n), p)| {
                 let mut meta = format!(r#"<span class="chip">{}</span>"#, esc(&source_label(&h.source).to_lowercase()));
                 if *n > 1 {
                     meta.push_str(&format!("<span>{n} levels</span>"));
@@ -524,19 +528,32 @@ fn render_results(
                 for d in h.domains.iter().take(2) {
                     meta.push_str(&format!("<span>{}</span>", esc(d)));
                 }
+                let at = p.map_or(String::new(), |[x, y, z]| format!(r#" data-pos="{x:.4},{y:.4},{z:.4}""#));
                 format!(
-                    r#"<li class="hit"><a href="/article/{slug}"><span class="hit-title">{title}</span><span class="hit-snip">{snip}</span><span class="hit-meta">{meta}</span></a></li>"#,
+                    r#"<li class="hit"{at}><a href="/article/{slug}"><span class="hit-title">{title}</span><span class="hit-snip">{snip}</span><span class="hit-meta">{meta}</span></a></li>"#,
                     slug = esc(&h.slug),
                     title = esc(clean_title(&h.title)),
                     snip = h.snippet,
                 )
             })
             .collect();
+        // the hits on the map, beside the list; the script lays the two out side by side
+        let placed = pos.iter().filter(|p| p.is_some()).count();
+        let map = match built {
+            Some(built) if placed > 0 => format!(
+                r#"
+<noscript><style>.atlas {{ display: none; }}</style></noscript>
+<section class="atlas satlas" id="atlas" data-built="{built}" data-mode="search" hidden>
+<canvas id="atlas-canvas" role="img" aria-label="Map of the corpus with {placed} of these results marked"></canvas>
+</section>"#
+            ),
+            _ => String::new(),
+        };
         format!(
             r#"<main class="page results"><div class="col">
 <p class="meta">{n} results · {mode} · {secs}</p>
 <ol class="hits">{body}</ol>
-</div></main>"#,
+</div>{map}</main>"#,
             n = hits.len(),
         )
     };
@@ -828,13 +845,28 @@ async fn search_page_handler(
     let total = state.total;
     let qq = q.clone();
     let t = std::time::Instant::now();
-    match blocking(&state, move |s| hybrid_search(s, &qq, 30)).await {
-        Ok((hits, sem)) => {
+    let res = blocking(&state, move |s| {
+        let (hits, sem) = hybrid_search(s, &qq, 30)?;
+        let ms = t.elapsed().as_millis();
+        // where each hit sits on the map, when it has been placed
+        let pos = match &s.atlas {
+            Some(atlas) => hits
+                .iter()
+                .map(|h| Ok(rowid_of(s, &h.slug)?.and_then(|r| atlas.position(r))))
+                .collect::<Result<Vec<_>>>()?,
+            None => vec![None; hits.len()],
+        };
+        Ok((hits, sem, pos, ms))
+    })
+    .await;
+    match res {
+        Ok((hits, sem, pos, ms)) => {
             let levels: Vec<usize> = hits
                 .iter()
                 .map(|h| state.levels.versions(state.levels.base(&h.slug)).len())
                 .collect();
-            render_results(&q, &hits, &levels, total, t.elapsed().as_millis(), sem).into_response()
+            let built = state.atlas.as_ref().map(|a| a.built_at);
+            render_results(&q, &hits, &levels, &pos, built, total, ms, sem).into_response()
         }
         Err(e) => err500(e),
     }

@@ -190,8 +190,16 @@
   // right-drag or shift-drag pans, double-click zooms in, Esc or reset goes home.
   // Pointing at a point previews its article and draws lines to its nearest articles in
   // meaning; the amber marker is today's article and follows the search box.
+  // On the search page the same map sits beside the results: the hits are lit on a dimmed
+  // cloud, the camera fits them, and pointing at a row or a hit lights the other.
   const atlas = $("#atlas");
   if (atlas) (async () => {
+    const search = atlas.dataset.mode === "search";
+    const hits = search ? $$(".hit[data-pos]").map((row) => {
+      const a = $("a", row);
+      return { p: row.dataset.pos.split(",").map(Number), row, href: a.href, title: $(".hit-title", row)?.textContent || "" };
+    }) : [];
+    if (search && !hits.length) return;
     let meta, buf;
     try {
       const v = "?v=" + atlas.dataset.built;
@@ -217,6 +225,7 @@
     // the few things drawn by hand: the point under the pointer, its connections, the marker
     const gl = cv.getContext("webgl", { antialias: false, premultipliedAlpha: true, alpha: true });
     if (!gl) { atlas.hidden = true; return; }
+    if (search) { atlas.hidden = false; atlas.parentElement.classList.add("with-map"); }
     const top = document.createElement("canvas"); top.className = "atlas-top"; cv.after(top);
     const g = top.getContext("2d");
     const still = matchMedia("(prefers-reduced-motion: reduce)").matches;
@@ -236,6 +245,13 @@
       const e = el("span", "atlas-label place"); e.textContent = name;
       labels.push({ e, p: [x, y, z], level, rank: NREG + i });
     });
+    // with hits on the map, the places nearest them are named first
+    if (search) {
+      const gap = (p) => Math.min(...hits.map((h) => Math.hypot(h.p[0] - p[0], h.p[1] - p[1], h.p[2] - p[2])));
+      const places = labels.splice(NREG).map((l) => [gap(l.p) < 0.12, l]);
+      places.sort((a, b) => b[0] - a[0] || a[1].rank - b[1].rank);
+      labels.push(...places.map(([, l]) => l));
+    }
     let sized = false;   // label sizes, measured once they are on the page
     const flame = el("span", "atlas-flame"), tag = el("a", "atlas-tag"), peek = el("a", "atlas-peek");
     peek.hidden = true;
@@ -262,11 +278,11 @@
     });
     // each region its own muted tone; points are translucent, so where they pile up the ground
     // reads denser. a focused region keeps its colour and the rest fade to a dim neutral
-    let line = "#fff", pal = new Float32Array(24), mu = [0.5, 0.5, 0.5];
+    let line = "#fff", acc = "#e9b44c", pal = new Float32Array(24), mu = [0.5, 0.5, 0.5];
     const colours = () => {
       const s = getComputedStyle(document.documentElement);
       const rgb = (v) => { const n = parseInt(v.trim().slice(1), 16); return [(n >> 16) / 255, (n >> 8 & 255) / 255, (n & 255) / 255]; };
-      line = s.getPropertyValue("--fg").trim();
+      line = s.getPropertyValue("--fg").trim(); acc = s.getPropertyValue("--ac").trim();
       mu = rgb(s.getPropertyValue("--mu"));
       for (let c = 0; c < PAL; c++) pal.set(rgb(s.getPropertyValue(`--atlas-${c + 1}`)), c * 3);
     };
@@ -299,6 +315,17 @@
       unaim();
     };
     const reset = () => { tz = 1; tt.fill(0); if (still) { z = 1; tgt.fill(0); } };
+    // send the camera to the hits: centred on their median, sized to the nearer 80% of them so a
+    // stray hit far off does not pull the view wide
+    const fit = () => {
+      const med = [0, 1, 2].map((j) => { const v = hits.map((h) => h.p[j]).sort((a, b) => a - b); return v[v.length >> 1]; });
+      const ds = hits.map((h) => Math.hypot(h.p[0] - med[0], h.p[1] - med[1], h.p[2] - med[2])).sort((a, b) => a - b);
+      const r = Math.max(0.08 * reach, ds[Math.min(ds.length - 1, Math.floor(ds.length * 0.8))]);
+      tz = Math.max(1, Math.min(24, (0.7 * reach) / r));
+      for (let j = 0; j < 3; j++) tt[j] = Math.max(-1.2, Math.min(1.2, med[j]));
+      if (still) { z = tz; tgt.splice(0, 3, ...tt); }
+      dirty = true;
+    };
 
     // ---- the GPU side: positions and regions go up once; each frame only the camera changes ----
     const shader = (type, src) => { const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s); return s; };
@@ -306,7 +333,7 @@
     gl.attachShader(prog, shader(gl.VERTEX_SHADER, `
       attribute vec3 p; attribute float r;
       uniform vec4 rot; uniform vec3 tgt; uniform vec2 view; uniform float S, size, focus;
-      uniform vec2 wgt; uniform vec3 pal[8]; uniform vec3 mu;
+      uniform vec2 wgt; uniform vec3 pal[8]; uniform vec3 mu; uniform float dim;
       varying vec4 col;
       void main() {
         vec3 q = p - tgt;
@@ -321,11 +348,12 @@
         for (int i = 0; i < 8; i++) if (i == ri) c = pal[i];
         float a = Z > 0.0 ? wgt.x : wgt.y;
         if (!lit) { c = mu; a *= 0.3; }
+        c = mix(c, mu, 1.0 - dim); a *= dim;
         col = vec4(c * a, a);
       }`));
     gl.attachShader(prog, shader(gl.FRAGMENT_SHADER, `precision mediump float; varying vec4 col; void main() { gl_FragColor = col; }`));
     gl.linkProgram(prog); gl.useProgram(prog);
-    const U = {}; for (const n of ["rot", "tgt", "view", "S", "size", "focus", "wgt", "pal", "mu"]) U[n] = gl.getUniformLocation(prog, n);
+    const U = {}; for (const n of ["rot", "tgt", "view", "S", "size", "focus", "wgt", "pal", "mu", "dim"]) U[n] = gl.getUniformLocation(prog, n);
     const attr = (name, data, n) => {
       const b = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, b); gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
       const l = gl.getAttribLocation(prog, name); gl.enableVertexAttribArray(l); gl.vertexAttribPointer(l, n, gl.FLOAT, false, 0, 0);
@@ -364,7 +392,7 @@
       const moving = Math.abs(tz - z) > 0.002 * tz || tt.some((v, j) => Math.abs(v - tgt[j]) > 0.0005 / tz);
       const zoomed = tz > 1.001;
       // hold still while a point is being read, a region is focused, or the map is zoomed
-      const turning = !still && !drag && aim < 0 && focus < 0 && !zoomed;
+      const turning = !search && !still && !drag && aim < 0 && focus < 0 && !zoomed;
       const gliding = cur && target && Math.abs(cur[0] - target.p[0]) + Math.abs(cur[1] - target.p[1]) + Math.abs(cur[2] - target.p[2]) > 1e-4;
       const nw = atlas.clientWidth, nh = atlas.clientHeight;
       // a still map is not drawn again until something changes
@@ -393,7 +421,7 @@
       gl.uniform4f(U.rot, cy, sy, cx, sx); gl.uniform3f(U.tgt, tgt[0], tgt[1], tgt[2]);
       gl.uniform2f(U.view, w, h); gl.uniform1f(U.S, base * z); gl.uniform1f(U.size, d);
       gl.uniform1f(U.focus, focus); gl.uniform2f(U.wgt, Math.min(0.9, 0.2 * boost), Math.min(0.95, 0.42 * boost));
-      gl.uniform3fv(U.pal, pal); gl.uniform3fv(U.mu, mu);
+      gl.uniform3fv(U.pal, pal); gl.uniform3fv(U.mu, mu); gl.uniform1f(U.dim, search ? 0.32 : 1);
       gl.drawArrays(gl.POINTS, 0, m);
 
       // by hand, on top: the marker's neighbourhood, the point under the pointer and its connections;
@@ -424,6 +452,18 @@
         for (const q of ends) sq(q[0], q[1], d + 2);
         sq(a[0], a[1], d + 4);
       }
+      // the hits, lit; the one being pointed at (here or in the list) ringed and named
+      if (search) {
+        g.fillStyle = acc; g.strokeStyle = acc;
+        hits.forEach((t, k) => { const q = project(...t.p); t.x = q[0]; t.y = q[1]; t.z = q[2]; if (k !== ring) sq(q[0], q[1], d + 3); });
+        if (ring >= 0) {
+          const t = hits[ring], s = d + 5, o = (s >> 1) + 5;
+          sq(t.x, t.y, s);
+          g.lineWidth = 1.5; g.strokeRect(Math.round(t.x) - o + 0.5, Math.round(t.y) - o + 0.5, 2 * o, 2 * o); g.lineWidth = 1;
+          put(htag, t.x, t.y, t.x > w * 0.6 ? "calc(-100% - 14px),-50%" : "14px,-50%");
+        }
+        g.fillStyle = line; g.strokeStyle = line;
+      }
       if (!sized) { for (const l of labels) { l.w = l.e.offsetWidth + 6; l.h = l.e.offsetHeight + 4; } sized = true; }
       // smaller places join as the map is zoomed: the next level at 2.2x, the finest at 6x
       const deepest = z >= 6 ? 2 : z >= 2.2 ? 1 : 0, down = [];
@@ -445,6 +485,37 @@
         put(tag, q[0], q[1], q[0] > w * 0.6 ? "calc(-100% - 10px),-50%" : "10px,-50%");
       }
     };
+    // ---- the hits and their rows ----
+    let ring = -1;
+    const htag = el("a", "atlas-tag"); htag.hidden = true;
+    const lightHit = (k) => {
+      hits.forEach((t, j) => t.row.classList.toggle("lit", j === k));
+      if (k === ring) return;
+      ring = k; dirty = true;
+      htag.hidden = k < 0;
+      if (k >= 0) { htag.textContent = hits[k].title; htag.href = hits[k].href; }
+    };
+    hits.forEach((t, k) => {
+      t.row.addEventListener("mouseenter", () => lightHit(k));
+      t.row.addEventListener("mouseleave", () => { if (ring === k) lightHit(-1); });
+      t.row.addEventListener("focusin", () => lightHit(k));
+    });
+    const hitAt = (e) => {
+      const [x, y] = local(e);
+      let best = -1, bd = 12 * 12;
+      hits.forEach((t, k) => { if (t.x === undefined) return; const dd = (t.x - x) ** 2 + (t.y - y) ** 2; if (dd < bd) { bd = dd; best = k; } });
+      return best;
+    };
+    // narrow screens: the map is a strip over the list; a tap opens it full height
+    const narrow = matchMedia("(max-width: 899px)");
+    const shut = () => narrow.matches && !atlas.classList.contains("open");
+    let closeBtn = null;
+    if (search) {
+      closeBtn = el("button", "satlas-close"); closeBtn.type = "button"; closeBtn.textContent = "close ×";
+      closeBtn.setAttribute("aria-label", "Close the map");
+      closeBtn.addEventListener("click", (e) => { e.stopPropagation(); atlas.classList.remove("open"); document.body.classList.remove("map-open"); unaim(); lightHit(-1); fit(); });
+      fit();
+    }
     new IntersectionObserver((es) => { seen = es[0].isIntersecting; }).observe(atlas);
     requestAnimationFrame(frame);
 
@@ -498,10 +569,11 @@
     // click zooms in; by touch, a tap shows the preview and tapping the preview opens it
     const touches = new Map();
     let pinch = null, clickT = 0, lastClick = null;
-    const chrome = (t) => t === tag || peek.contains(t) || zoomBox.contains(t) || labels.some((l) => l.e === t);
+    const chrome = (t) => t === tag || t === htag || t === closeBtn || peek.contains(t) || zoomBox.contains(t) || labels.some((l) => l.e === t);
     atlas.addEventListener("contextmenu", (e) => { if (!chrome(e.target)) e.preventDefault(); });
     atlas.addEventListener("pointerdown", (e) => {
       if (chrome(e.target)) return;
+      if (search && shut()) { atlas.classList.add("open"); document.body.classList.add("map-open"); return; }
       touches.set(e.pointerId, local(e));
       atlas.setPointerCapture(e.pointerId);
       if (touches.size === 2) {
@@ -522,7 +594,13 @@
         pinch = { d, mx, my }; z = tz; tgt.splice(0, 3, ...tt);   // fingers move the map directly, no easing
         return;
       }
-      if (!drag) { if (e.pointerType === "mouse" && !chrome(e.target)) point(nearest(e), false); return; }
+      if (!drag) {
+        if (e.pointerType !== "mouse" || chrome(e.target) || (search && shut())) return;
+        const k = search ? hitAt(e) : -1;
+        if (search) { lightHit(k); atlas.classList.toggle("aim", k >= 0); }
+        if (k < 0) point(nearest(e), false); else if (aim >= 0) unaim();
+        return;
+      }
       const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
       if (Math.abs(dx) + Math.abs(dy) > 5 && !drag.moved) { drag.moved = true; atlas.classList.add(drag.pan ? "panning" : "turning"); unaim(); }
       if (!drag.moved) return;
@@ -538,6 +616,9 @@
       const was = drag; drag = null; atlas.classList.remove("turning", "panning");
       if (!was || was.moved || was.pan || e.type !== "pointerup") return;
       const [x, y] = local(e);
+      const hk = search ? hitAt(e) : -1;
+      if (hk >= 0 && e.pointerType === "mouse") { location.href = hits[hk].href; return; }
+      if (hk >= 0) { unaim(); lightHit(hk); return; }   // by touch: name it first; the name opens it
       if (e.pointerType !== "mouse") { point(nearest(e), true); return; }
       // a second click soon after, near the first, is a double click: zoom in there
       if (lastClick && e.timeStamp - lastClick.t < 280 && Math.hypot(x - lastClick.x, y - lastClick.y) < 8) {
@@ -550,9 +631,14 @@
     };
     atlas.addEventListener("pointerup", release);
     atlas.addEventListener("pointercancel", release);
-    atlas.addEventListener("pointerleave", (e) => { if (e.pointerType === "mouse") unaim(); });
+    atlas.addEventListener("pointerleave", (e) => {
+      if (e.pointerType !== "mouse") return;
+      unaim();
+      if (search) lightHit(-1);
+    });
     // scroll zooms toward the pointer; a trackpad pinch arrives as ctrl+wheel (Safari: gesture events)
     atlas.addEventListener("wheel", (e) => {
+      if (search && shut()) return;   // the strip lets the page scroll
       e.preventDefault();
       const dy = e.deltaY * (e.deltaMode === 1 ? 33 : e.deltaMode === 2 ? 400 : 1);
       const [x, y] = local(e); zoomAt(x, y, Math.exp(-dy * (e.ctrlKey ? 0.01 : 0.0018)));
@@ -563,14 +649,17 @@
       e.preventDefault(); const [x, y] = local(e); zoomAt(x, y, e.scale / gs); gs = e.scale;
     });
     document.addEventListener("keydown", (e) => {
-      if (e.key !== "Escape" || tz <= 1.001) return;
+      if (e.key !== "Escape") return;
       if (/input|textarea/i.test(document.activeElement?.tagName || "")) return;
+      if (search && atlas.classList.contains("open")) { closeBtn.click(); return; }
+      if (search) { fit(); return; }
+      if (tz <= 1.001) return;
       reset();
     });
 
     // the marker follows the search box: where would this query land?
     let lt = 0, ctl = null;
-    input.addEventListener("input", () => {
+    if (!search) input.addEventListener("input", () => {
       clearTimeout(lt); if (ctl) ctl.abort();
       const text = input.value.trim();
       if (text.length < 3) { mark(home); return; }
