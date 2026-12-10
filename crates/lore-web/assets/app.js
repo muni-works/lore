@@ -284,6 +284,9 @@
       dirty = true;
     };
     mark(home);
+    // today's article: its connections arrive after the first paint
+    if (home && atlas.dataset.slug) fetch("/api/atlas/near?slug=" + encodeURIComponent(atlas.dataset.slug))
+      .then((r) => (r.ok ? r.json() : null)).then((n) => { if (n && n.length) { home.near = n; dirty = true; } }).catch(() => {});
 
     // ---- colour: every region its own muted tone; hovering a region's name lights it alone ----
     let focus = -1;
@@ -391,7 +394,6 @@
       }
     };
     // the points near the marker, found again only when the marker is sent somewhere new
-    let around = [], aroundOf = null;
     const zoomBox = el("div", "atlas-zoom");
     const btn = (parent, text, label, fn) => { const b = el("button", "", parent); b.type = "button"; b.textContent = text; b.setAttribute("aria-label", label); b.addEventListener("click", fn); return b; };
     btn(zoomBox, "+", "Zoom in", () => zoomAt(w / 2, h / 2, 2));
@@ -448,16 +450,17 @@
       g.clearRect(0, 0, w, h);
       g.fillStyle = line; g.strokeStyle = line; g.lineWidth = 1;
       const sq = (x, y, s) => g.fillRect(Math.round(x) - (s >> 1), Math.round(y) - (s >> 1), s, s);
-      if (cur && target) {
-        if (aroundOf !== target) {
-          aroundOf = target; around = [];
-          for (let i = 0, o = 0; i < m; i++, o += 3) {
-            const a = P[o] - target.p[0], b = P[o + 1] - target.p[1], c = P[o + 2] - target.p[2];
-            if (a * a + b * b + c * c < 0.018) around.push(i);
-          }
-        }
-        const dx = cur[0] - target.p[0], dy = cur[1] - target.p[1], dz = cur[2] - target.p[2];
-        for (const i of around) { const o = i * 3, q = project(P[o] + dx, P[o + 1] + dy, P[o + 2] + dz); sq(q[0], q[1], d); }
+      // the marker's nearest articles in meaning, connected to it like a pointed-at point's
+      if (cur && target && target.near) {
+        const a = project(...cur);
+        const ends = target.near.map((p) => project(...p));
+        ends.forEach((q, j) => {
+          g.globalAlpha = 0.4 - j * 0.02;
+          g.beginPath(); g.moveTo(a[0] + 0.5, a[1] + 0.5); g.lineTo(q[0] + 0.5, q[1] + 0.5); g.stroke();
+        });
+        g.globalAlpha = 0.8;
+        for (const q of ends) sq(q[0], q[1], d + 2);
+        g.globalAlpha = 1;
       }
       if (aim >= 0) {
         const o = aim * 3, a = project(P[o], P[o + 1], P[o + 2]);
@@ -734,16 +737,20 @@
 
     // the marker follows the search box: where would this query land?
     let lt = 0, ctl = null;
+    const located = new Map();   // query -> where it landed, so retyping costs nothing
     if (mode === "landing" && input) input.addEventListener("input", () => {
       clearTimeout(lt); if (ctl) ctl.abort();
       const text = input.value.trim();
       if (text.length < 3) { mark(home); return; }
+      const go = (f) => mark(f ? { p: f.p, near: f.near, title: text, href: "/search?q=" + encodeURIComponent(text) } : null);
+      if (located.has(text)) { go(located.get(text)); return; }
       lt = setTimeout(async () => {
         ctl = new AbortController();
         try {
           const f = await (await fetch("/api/atlas/locate?q=" + encodeURIComponent(text), { signal: ctl.signal })).json();
+          located.set(text, f);
           if (input.value.trim() !== text) return;
-          mark(f ? { p: f.p, title: text, href: "/search?q=" + encodeURIComponent(text) } : null);
+          go(f);
         } catch {}
       }, 600);
     });

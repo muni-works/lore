@@ -146,6 +146,7 @@ pub async fn serve(db_path: String, port: u16) -> Result<()> {
         .route("/api/atlas/titles", get(atlas_titles_handler))
         .route("/api/atlas/locate", get(atlas_locate_handler))
         .route("/api/atlas/peek", get(atlas_peek_handler))
+        .route("/api/atlas/near", get(atlas_near_handler))
         .route("/atlas/open", get(atlas_open_handler))
         .route("/healthz", get(|| async { "ok" }))
         .route("/static/style.css", get(|| async { asset(CSS, "text/css; charset=utf-8") }))
@@ -848,6 +849,8 @@ struct Located {
     p: [f32; 3],
     slug: String,
     title: String,
+    /// where the next nearest placed articles in meaning sit, nearest first
+    near: Vec<[f32; 3]>,
 }
 
 /// Where a search lands on the map: the position of its best hit that is
@@ -862,13 +865,54 @@ async fn atlas_locate_handler(
     }
     let found = blocking(&state, move |s| {
         let Some(atlas) = &s.atlas else { return Ok(None) };
-        let Ok(Some((p, id))) = locate(s, atlas, &q) else { return Ok(None) };
+        let Ok(ids) = s.nearest_by_meaning(&q, 40) else { return Ok(None) };
+        let mut placed = ids.into_iter().filter_map(|id| atlas.position(id).map(|p| (id, p)));
+        let Some((id, p)) = placed.next() else { return Ok(None) };
+        let near = placed.map(|(_, p)| p).take(12).collect();
         let hit = s.with_db(|db| lore_query::hits_by_rowid(db, &[id]))?.into_iter().next();
-        Ok(hit.map(|h| Located { p, title: clean_title(&h.title).to_string(), slug: h.slug }))
+        Ok(hit.map(|h| Located { p, title: clean_title(&h.title).to_string(), slug: h.slug, near }))
     })
     .await;
     match found {
         Ok(l) => Json(l).into_response(),
+        Err(e) => err500(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct SlugQuery {
+    slug: String,
+}
+
+/// Where an article's nearest articles in meaning sit on the map, nearest first: the
+/// connections drawn from the marker. By its own vector when it has one, otherwise by
+/// a search for its title.
+async fn atlas_near_handler(State(state): State<Arc<AppState>>, Query(q): Query<SlugQuery>) -> Response {
+    let near = blocking(&state, move |s| {
+        let Some(atlas) = &s.atlas else { return Ok(vec![]) };
+        let base = s.levels.base(&q.slug).to_string();
+        let mut ids = match rowid_of(s, &base)? {
+            Some(r) => s.neighbours_of(r, 40),
+            None => vec![],
+        };
+        if ids.is_empty() {
+            let title = s.with_db(|db| {
+                Ok(rusqlite::OptionalExtension::optional(db.conn().query_row(
+                    "SELECT title FROM articles WHERE slug = ?1",
+                    [&base],
+                    |r| r.get::<_, String>(0),
+                ))?)
+            })?;
+            if let Some(t) = title {
+                ids = s.nearest_by_meaning(clean_title(&t), 41).unwrap_or_default();
+                ids.retain(|&id| Some(id) != rowid_of(s, &base).ok().flatten());
+            }
+        }
+        Ok(ids.into_iter().filter_map(|id| atlas.position(id)).take(12).collect::<Vec<_>>())
+    })
+    .await;
+    match near {
+        Ok(n) => ([(header::CACHE_CONTROL, "public, max-age=3600")], Json(n)).into_response(),
         Err(e) => err500(e),
     }
 }
