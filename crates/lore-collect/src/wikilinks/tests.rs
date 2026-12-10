@@ -133,7 +133,7 @@ fn build_fixture() {
     assert_eq!(st.resolved_via_redirect, 1);
     assert_eq!(st.dropped_not_in_lore, 1); // Ludwig Boltzmann
     assert_eq!(st.dropped_self, 1);
-    assert_eq!(st.dropped_namespace, 1); // fr:
+    assert_eq!(st.dropped_namespace, 0); // fr: interwikis are dropped by the stripper now
     assert_eq!(st.dropped_section_only, 1);
 
     let c = Connection::open(&out).unwrap();
