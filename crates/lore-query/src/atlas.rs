@@ -53,6 +53,21 @@ pub struct Atlas {
     xyz: Vec<u16>,
 }
 
+/// The first `m` records cut into blocks of `c`, each block columnar like the whole, so a
+/// reader can use every block as soon as it has landed.
+pub fn blocks(buf: &[u8], n: usize, m: usize, c: usize) -> Vec<u8> {
+    let (m, c) = (m.min(n), c.max(1));
+    let mut out = Vec::with_capacity(m * 12);
+    for a in (0..m).step_by(c) {
+        let b = (a + c).min(m);
+        out.extend_from_slice(&buf[a * 4..b * 4]);
+        out.extend_from_slice(&buf[n * 4 + a * 6..n * 4 + b * 6]);
+        out.extend_from_slice(&buf[n * 10 + a..n * 10 + b]);
+        out.extend_from_slice(&buf[n * 11 + a..n * 11 + b]);
+    }
+    out
+}
+
 /// Columnar records (n rowids, n x 3 positions, n regions, n sources) cut to their first `m`.
 pub fn prefix(buf: &[u8], n: usize, m: usize) -> Vec<u8> {
     let m = m.min(n);
@@ -178,6 +193,8 @@ mod tests {
         b.extend([7, 8, 9, 10]);
         assert_eq!(prefix(&b, 2, 1), [1, 0, 0, 0, 1, 0, 2, 0, 3, 0, 7, 9]);
         assert_eq!(prefix(&b, 2, 5), b);
+        assert_eq!(blocks(&b, 2, 2, 2), b);
+        assert_eq!(blocks(&b, 2, 2, 1), [1, 0, 0, 0, 1, 0, 2, 0, 3, 0, 7, 9, 2, 0, 0, 0, 4, 0, 5, 0, 6, 0, 8, 10]);
     }
 
     #[test]

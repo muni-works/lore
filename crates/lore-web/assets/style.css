@@ -334,6 +334,8 @@ a.chip:hover { color: var(--fg); border-color: var(--bd); }
 .satlas-close { display: none; }
 .atlas-hint { position: absolute; z-index: 3; left: 50%; top: 50%; transform: translate(-50%, -50%); font: 12px var(--mono); color: var(--fg); background: color-mix(in srgb, var(--bg) 88%, transparent); border: 1px solid var(--bd); padding: 4px 10px; pointer-events: none; }
 .atlas-hint[hidden] { display: none; }
+.atlas-load { position: absolute; z-index: 3; left: 50%; bottom: 14px; transform: translateX(-50%); font: 11px var(--mono); color: var(--mu); pointer-events: none; }
+.atlas-load[hidden] { display: none; }
 /* the ring view: the article's neighbours by true similarity, in place of the map */
 .atlas-ring { position: absolute; left: 0; top: 0; display: none; }
 .atlas.ringed .atlas-ring { display: block; }

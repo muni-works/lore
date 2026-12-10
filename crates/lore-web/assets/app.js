@@ -333,27 +333,54 @@
   const createAtlas = async (atlas, o = {}) => {
     const mode = o.mode || "landing", lit = mode !== "landing";
     let hits = [], nbrs = [], lnks = [], center = null;
-    let meta, buf;
+    let meta, m, reader = null, got = 0, pend = new Uint8Array(0), oldBuf = null;
     // atlas v2 has an overview (any prefix a fair sample; small screens take less) and detail
-    // tiles loaded as the map is zoomed; an older atlas has just the one sample
+    // tiles loaded as the map is zoomed; an older atlas has just the one sample. The overview
+    // streams in blocks of C points, and the map draws each block as it lands
     const small = matchMedia("(max-width: 899px), (pointer: coarse)").matches;
-    const v = "?v=" + atlas.dataset.built;
+    const v = "?v=" + atlas.dataset.built, C = 65536;
     try {
       meta = await fetch("/api/atlas" + v).then((r) => r.json());
-      const url = meta.overview ? `/api/atlas/overview${v}&n=${small ? Math.min(meta.overview, 350000) : meta.overview}` : "/api/atlas/points" + v;
-      buf = await fetch(url).then((r) => r.arrayBuffer());
+      if (meta.overview) {
+        m = small ? Math.min(meta.overview, 350000) : meta.overview;
+        const res = await fetch(`/api/atlas/overview${v}&n=${m}&c=${C}`);
+        if (!res.ok || !res.body) throw 0;
+        reader = res.body.getReader();
+      } else { oldBuf = new Uint8Array(await fetch("/api/atlas/points" + v).then((r) => r.arrayBuffer())); m = oldBuf.length / 12; }
     } catch { atlas.hidden = true; return null; }
-    const m = buf.byteLength / 12;
     // room after the overview for detail tiles: SLOTS slots of LEAF points each
     const LEAF = meta.tiles ? meta.leaf || 40000 : 0, SLOTS = meta.tiles ? (small ? 12 : 48) : 0, cap = m + LEAF * SLOTS;
-    const ids = new Uint32Array(cap); ids.set(new Uint32Array(buf, 0, m));
-    const REG = new Uint8Array(cap); REG.set(new Uint8Array(buf, m * 10, m));
-    const P = new Float32Array(cap * 3); { const raw = new Uint16Array(buf, m * 4, m * 3); for (let i = 0; i < m * 3; i++) P[i] = raw[i] / 32767.5 - 1; }
-    buf = null;
+    const ids = new Uint32Array(cap), REG = new Uint8Array(cap), P = new Float32Array(cap * 3);
+    // one block: k rowids (u32), k positions (3 x u16), k regions, k sources
+    const take = (b, o, k) => {
+      const at = got; if (!atlas._first) atlas._first = performance.now();
+      new Uint8Array(ids.buffer, at * 4, k * 4).set(b.subarray(o, o + k * 4));
+      const raw = new Uint16Array(b.slice(o + k * 4, o + k * 10).buffer);
+      for (let i = 0; i < k * 3; i++) P[at * 3 + i] = raw[i] / 32767.5 - 1;
+      REG.set(b.subarray(o + k * 10, o + k * 11), at);
+      got += k; return [at, k];
+    };
+    // read until at least one more whole block has landed; returns the blocks taken
+    const pump = async () => {
+      const done = [];
+      while (got < m && !done.length) {
+        const { value, done: end } = await reader.read();
+        if (value) { const nb = new Uint8Array(pend.length + value.length); nb.set(pend); nb.set(value, pend.length); pend = nb; }
+        let o = 0;
+        for (;;) { const k = Math.min(C, m - got); if (!k || pend.length - o < k * 12) break; done.push(take(pend, o, k)); o += k * 12; }
+        pend = pend.slice(o);
+        if (end) { m = got; break; }
+      }
+      return done;
+    };
+    try { if (reader) await pump(); else take(oldBuf, 0, m); } catch { atlas.hidden = true; return null; }
+    oldBuf = null;
     // which slot holds which tile: {t, n, used}; and the index ranges of drawn points
     const slots = Array.from({ length: SLOTS }, () => ({ t: -1, n: 0, used: 0 }));
     let tiles = [], DETAIL = 2.2;
-    const ranges = () => { const r = [[0, m]]; if (z >= DETAIL) for (let s = 0; s < SLOTS; s++) if (slots[s].n) r.push([m + s * LEAF, m + s * LEAF + slots[s].n]); return r; };
+    // the overview draws its first `budget` points (a fair sample at any size), fewer when frames run slow
+    let budget = m;
+    const ranges = () => { const r = [[0, Math.min(got, budget)]]; if (z >= DETAIL) for (let s = 0; s < SLOTS; s++) if (slots[s].n) r.push([m + s * LEAF, m + s * LEAF + slots[s].n]); return r; };
     // the first `titled` points carry a title, fetched after the first paint, so previews need no request
     const T = meta.titled || 0, titles = [];
     if (T) fetch("/api/atlas/titles?v=" + atlas.dataset.built).then((r) => r.text()).then((t) => {
@@ -361,7 +388,7 @@
     }).catch(() => {});
     // the frame is sized once to the cloud's reach, so it never breathes as it turns
     let reach = 0;
-    { const st = Math.max(1, Math.floor(m / 200000)), k = Math.floor(m / st), r = new Float32Array(k);
+    { const st = Math.max(1, Math.floor(got / 200000)), k = Math.floor(got / st), r = new Float32Array(k);
       for (let i = 0; i < k; i++) { const o = i * st * 3; r[i] = Math.hypot(P[o], P[o + 1], P[o + 2]); } r.sort(); reach = r[Math.floor(k * 0.985)] || 1; }
     const SX = new Float32Array(cap), SY = new Float32Array(cap), SZ = new Float32Array(cap);
     const cv = $("canvas", atlas);
@@ -524,9 +551,35 @@
       return b;
     };
     const bP = attr("p", P, 3), bR = attr("r", Float32Array.from(REG), 1);
+    // the rest of the overview, block by block, with a quiet progress note until it is all in
+    const loadNote = el("span", "atlas-load");
+    const showProg = () => { loadNote.hidden = got >= m; loadNote.textContent = `loading map ${Math.round((100 * got) / m)}%`; };
+    showProg();
+    if (reader) (async () => {
+      try {
+        while (got < m) {
+          const blocks = await pump();
+          for (const [a, k] of blocks) {
+            gl.bindBuffer(gl.ARRAY_BUFFER, bP); gl.bufferSubData(gl.ARRAY_BUFFER, a * 12, P.subarray(a * 3, (a + k) * 3));
+            gl.bindBuffer(gl.ARRAY_BUFFER, bR); gl.bufferSubData(gl.ARRAY_BUFFER, a * 4, Float32Array.from(REG.subarray(a, a + k)));
+          }
+          if (!blocks.length) break;
+          budget = Math.max(budget, got); projected = -1; dirty = true; showProg();
+        }
+      } catch {}
+      loadNote.hidden = true;
+    })();
     // ---- detail tiles: when zoomed in, the tiles near the view are fetched into free slots ----
     if (meta.tiles) fetch("/api/atlas/tiles" + v).then((r) => r.json()).then((t) => { tiles = t; dirty = true; }).catch(() => {});
-    let inflight = 0, wantKey = "";
+    let inflight = 0, wantKey = "", nearSlots = [];
+    // what a pointer can pick: a 250k sample of the overview (plenty at a glance), and once zoomed,
+    // the dozen loaded tiles nearest the view, where the detail is
+    const PICK = 250000;
+    const pickRanges = () => {
+      const r = [[0, Math.min(got, budget, PICK)]];
+      if (z >= DETAIL) for (const s of nearSlots) if (slots[s].n) r.push([m + s * LEAF, m + s * LEAF + slots[s].n]);
+      return r;
+    };
     const loadTile = (t, s) => {
       const sl = slots[s]; sl.t = t; sl.n = 0; inflight++;
       fetch(`/api/atlas/tile${v}&t=${t}`).then((r) => r.arrayBuffer()).then((b) => {
@@ -538,7 +591,7 @@
         P.set(q, a * 3); const rg = new Uint8Array(b, n0 * 10, n); REG.set(rg, a);
         gl.bindBuffer(gl.ARRAY_BUFFER, bP); gl.bufferSubData(gl.ARRAY_BUFFER, a * 12, q);
         gl.bindBuffer(gl.ARRAY_BUFFER, bR); gl.bufferSubData(gl.ARRAY_BUFFER, a * 4, Float32Array.from(rg));
-        sl.n = n; projected = -1; dirty = true;
+        sl.n = n; projected = -1; dirty = true; wantKey = "";
       }).catch(() => { if (sl.t === t) sl.t = -1; }).finally(() => { inflight--; dirty = true; });
     };
     const wantTiles = () => {
@@ -556,6 +609,8 @@
       const want = new Set(near.slice(0, SLOTS).map((x) => x[1]));
       wantKey = key;
       const now = frames;
+      const order = near.slice(0, 12).map((x) => x[1]);
+      nearSlots = order.map((t) => slots.findIndex((sl) => sl.t === t)).filter((s) => s >= 0);
       for (const sl of slots) if (want.has(sl.t)) { sl.used = now; want.delete(sl.t); }
       for (const t of want) {
         if (inflight >= 4) { wantKey = ""; break; }
@@ -571,7 +626,7 @@
     const projectAll = () => {
       if (projected === frames) return; projected = frames;
       const hw = w / 2, hh = h / 2, S = base * z, t0 = tgt[0], t1 = tgt[1], t2 = tgt[2];
-      for (const [i0, i1] of ranges()) for (let i = i0, o = i0 * 3; i < i1; i++, o += 3) {
+      for (const [i0, i1] of pickRanges()) for (let i = i0, o = i0 * 3; i < i1; i++, o += 3) {
         const x = P[o] - t0, y = P[o + 1] - t1, zz = P[o + 2] - t2;
         const X = x * cy + zz * sy, Z0 = -x * sy + zz * cy, Z = y * sx + Z0 * cx, k = 1 / (1 + Z * 0.25);
         SX[i] = hw + X * k * S; SY[i] = hh - (y * cx - Z0 * sx) * k * S; SZ[i] = Z;
@@ -590,10 +645,10 @@
       return [w / 2 + X * k * S, h / 2 - Y * k * S, Z];
     };
     const put = (e, x, y, shift) => { e.style.transform = `translate(${Math.round(x)}px,${Math.round(y)}px) translate(${shift})`; };
-    let last = 0, drag = null, seen = true, near = null;
+    let last = 0, drag = null, seen = true, near = null, ema = 0;
     const frame = (now) => {
       requestAnimationFrame(frame);
-      if (!seen || document.hidden) return;
+      if (!benching && (!seen || document.hidden)) return;
       const moving = Math.abs(tz - z) > 0.002 * tz || tt.some((v, j) => Math.abs(v - tgt[j]) > 0.0005 / tz);
       const zoomed = tz > 1.001;
       // hold still while a point is being read, a region is focused, or the map is zoomed
@@ -606,6 +661,14 @@
       if (!drag && !pinch && !moving && !dirty && now - last < 32) return;
       dirty = false; frames++;
       const dt = Math.min(100, now - last); last = now;
+      // frames that come back to back say how the GPU keeps up: draw a smaller sample when they run
+      // slow, grow back when there is room, and draw everything once the map comes to rest
+      const busy = drag || pinch || moving;   // the idle turn runs at 30fps on purpose: not a signal
+      if (busy && dt < 100 && !benching) {
+        ema = ema ? ema * 0.85 + dt * 0.15 : dt;
+        if (ema > 24 && budget > 200000) budget = Math.max(200000, Math.floor(budget * 0.85));
+        else if (ema < 15 && budget < got) budget = Math.min(got, Math.ceil(budget * 1.1));
+      } else if (!busy && budget < got) { budget = got; dirty = true; }
       if (nw !== w || nh !== h) {
         w = nw; h = nh; cv.width = top.width = w; cv.height = top.height = h;   // one canvas pixel per CSS pixel
         gl.viewport(0, 0, w, h);
@@ -625,7 +688,7 @@
       gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT);
       gl.uniform4f(U.rot, cy, sy, cx, sx); gl.uniform3f(U.tgt, tgt[0], tgt[1], tgt[2]);
       gl.uniform2f(U.view, w, h); gl.uniform1f(U.S, base * z); gl.uniform1f(U.size, d);
-      gl.uniform1f(U.focus, focus); const dens = Math.min(1, Math.sqrt(200000 / m)); gl.uniform2f(U.wgt, Math.min(0.9, 0.2 * boost * dens), Math.min(0.95, 0.42 * boost * dens));
+      gl.uniform1f(U.focus, focus); const drawnN = ranges().reduce((s, [a, b]) => s + b - a, 0), dens = Math.min(1, Math.sqrt(200000 / Math.max(1, drawnN))); gl.uniform2f(U.wgt, Math.min(0.9, 0.2 * boost * dens), Math.min(0.95, 0.42 * boost * dens));
       gl.uniform3fv(U.pal, pal); gl.uniform3fv(U.mu, mu); gl.uniform1f(U.dim, lit ? 0.32 : 1);
       for (const [i0, i1] of ranges()) gl.drawArrays(gl.POINTS, i0, i1 - i0);
       wantTiles();
@@ -779,7 +842,7 @@
       const [x, y] = local(e);
       const r = 14 + 2 * Math.min(6, Math.log2(z) * 1.2);
       let best = -1, bd = r * r;
-      for (const [i0, i1] of ranges()) for (let i = i0; i < i1; i++) {   // any drawn point can be picked; titles for most arrive with the preview
+      for (const [i0, i1] of pickRanges()) for (let i = i0; i < i1; i++) {   // the drawn points near enough to matter; titles for most arrive with the preview
         const dd = (SX[i] - x) ** 2 + (SY[i] - y) ** 2 + (SZ[i] > 0 ? 40 : 0);   // prefer the near side
         if (dd < bd) { bd = dd; best = i; }
       }
@@ -819,7 +882,7 @@
     // with a mouse the preview follows the pointer, a click opens the article and a double
     // click zooms in; by touch, a tap shows the preview and tapping the preview opens it
     const touches = new Map();
-    let pinch = null, clickT = 0, lastClick = null;
+    let pinch = null, clickT = 0, lastClick = null, hoverE = null, hoverQ = false;
     const chrome = (t) => t === tag || t === htag || t === closeBtn || peek.contains(t) || zoomBox.contains(t) || labels.some((l) => l.e === t);
     atlas.addEventListener("contextmenu", (e) => { if (!chrome(e.target)) e.preventDefault(); });
     let engaged = false, hintT = 0;
@@ -855,7 +918,10 @@
         if (e.pointerType !== "mouse" || chrome(e.target) || shut()) return;
         const t = hits[htags.indexOf(e.target.closest?.(".hit-tag"))] || (lit ? hitAt(e) : null);
         if (lit) { lightHit(t); atlas.classList.toggle("aim", !!t); }
-        if (!t) point(nearest(e), false); else if (aim >= 0) unaim();
+        if (t) { if (aim >= 0) unaim(); return; }
+        // pointer moves come faster than frames: find the point under it once a frame at most
+        hoverE = { clientX: e.clientX, clientY: e.clientY };
+        if (!hoverQ) { hoverQ = true; requestAnimationFrame(() => { hoverQ = false; if (hoverE && !drag) point(nearest(hoverE), false); }); }
         return;
       }
       const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
@@ -943,6 +1009,18 @@
     });
 
     const items = (list) => (list || []).filter((t) => t && t.p);
+    // debugging: atlas._bench(n) draws n turning frames and times them, with the GPU finished
+    var benching = false;
+    atlas._bench = (n = 30, zoom = 1) => {
+      benching = true;
+      tz = z = zoom; const ms = [], t0 = performance.now();
+      for (let i = 0; i < n; i++) { ry += 0.02; dirty = true; const a = performance.now(); frame(t0 + i * 40 + 1e6); gl.finish(); ms.push(performance.now() - a); }
+      ms.sort((x, y) => x - y);
+      const r = atlas.getBoundingClientRect(), hv = [];
+      for (let i = 0; i < 10; i++) { ry += 0.02; frames++; const a = performance.now(); nearest({ clientX: r.left + r.width * (0.3 + i * 0.04), clientY: r.top + r.height * 0.5 }); hv.push(performance.now() - a); }
+      hv.sort((x, y) => x - y); benching = false;
+      return { w, h, drawn: ranges().reduce((s, [a, b]) => s + b - a, 0), frameMedianMs: +ms[n >> 1].toFixed(1), frameP90Ms: +ms[Math.floor(n * 0.9)].toFixed(1), hoverMedianMs: +hv[5].toFixed(1) };
+    };
     return {
       setHits(list) { hits = items(list); tagHits(); relabel(); },
       setNeighbours(list) { nbrs = items(list); relabel(); },

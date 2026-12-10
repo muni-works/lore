@@ -1527,6 +1527,8 @@ async fn atlas_points_handler(State(state): State<Arc<AppState>>) -> Response {
 #[derive(Deserialize)]
 struct OverviewQuery {
     n: Option<usize>,
+    /// cut into columnar blocks of this many points, for a reader that draws as it goes
+    c: Option<usize>,
 }
 
 /// The overview (atlas v2), or its first `n` points: any prefix is a fair sample.
@@ -1535,6 +1537,9 @@ async fn atlas_overview_handler(State(state): State<Arc<AppState>>, Query(q): Qu
         return StatusCode::NOT_FOUND.into_response();
     };
     let n = ov.len() / 12;
+    if let Some(c) = q.c {
+        return atlas_file("application/octet-stream", lore_query::atlas::blocks(ov, n, q.n.unwrap_or(n), c));
+    }
     match q.n {
         Some(m) if m < n => atlas_file("application/octet-stream", lore_query::atlas::prefix(ov, n, m)),
         _ => atlas_file("application/octet-stream", ov.clone()),
