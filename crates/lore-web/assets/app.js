@@ -216,6 +216,7 @@
     const still = matchMedia("(prefers-reduced-motion: reduce)").matches;
     const el = (tag, cls, parent = atlas) => { const e = document.createElement(tag); e.className = cls; parent.append(e); return e; };
     const PAL = 8;
+    let dirty = true;   // something changed that the next frame must show
     const labels = meta.labels.map(([name, x, y, z], i) => {
       const e = el("span", "atlas-label" + (i >= 7 ? " minor" : "")); e.textContent = name;
       e.style.setProperty("--sw", `var(--atlas-${(i % PAL) + 1})`);
@@ -232,14 +233,15 @@
       if (!t) { cur = null; return; }
       tag.textContent = t.title; tag.href = t.href;
       if (!cur || still) cur = t.p.slice();
+      dirty = true;
     };
     mark(home);
 
     // ---- colour: every region its own muted tone; hovering a region's name lights it alone ----
     let focus = -1;
     labels.forEach((l, i) => {
-      l.e.addEventListener("pointerenter", () => { focus = i; });
-      l.e.addEventListener("pointerleave", () => { if (focus === i) focus = -1; });
+      l.e.addEventListener("pointerenter", () => { focus = i; dirty = true; });
+      l.e.addEventListener("pointerleave", () => { if (focus === i) focus = -1; dirty = true; });
       l.e.addEventListener("click", (e) => { e.stopPropagation(); const [x, y] = local(e); zoomAt(x, y, 2.5); });
     });
     // points are written straight into a pixel buffer, and pile up: a pixel's colour comes from
@@ -263,8 +265,9 @@
       for (let c = 0; c < PAL; c++) { const p = hex(s.getPropertyValue(`--atlas-${c + 1}`)); ramp(tint, c * 256, p, f, 1); }
     };
     colours();
-    new MutationObserver(colours).observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
-    matchMedia("(prefers-color-scheme: dark)").addEventListener("change", colours);
+    const recolour = () => { colours(); dirty = true; };
+    new MutationObserver(recolour).observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
+    matchMedia("(prefers-color-scheme: dark)").addEventListener("change", recolour);
 
     // ---- the camera: it orbits a target point; zoom and the target ease toward where they're sent ----
     let ry = 0.6, rx = -0.28, cy = 1, sy = 0, cx = 1, sx = 0, w = 0, h = 0, base = 1;
@@ -303,55 +306,72 @@
     };
     const put = (e, x, y, shift) => { e.style.transform = `translate(${Math.round(x)}px,${Math.round(y)}px) translate(${shift})`; };
     let last = 0, drag = null, seen = true, near = null;
+    // only the pixels points landed on are touched: cleared from the last frame, coloured in this
+    // one, and only the box around them is sent to the screen
+    let touched = null, nt = 0, rect = [0, 0, 0, 0];
     const frame = (now) => {
       requestAnimationFrame(frame);
       if (!seen || document.hidden) return;
       const moving = Math.abs(tz - z) > 0.002 * tz || tt.some((v, j) => Math.abs(v - tgt[j]) > 0.0005 / tz);
-      // the slow turn needs no more than 30 frames a second; dragging and zooming get every frame
-      if (!drag && !moving && now - last < 32) return;
-      const dt = Math.min(100, now - last); last = now;
+      const zoomed = tz > 1.001;
+      // hold still while a point is being read, a region is focused, or the map is zoomed
+      const turning = !still && !drag && aim < 0 && focus < 0 && !zoomed;
+      const gliding = cur && target && Math.abs(cur[0] - target.p[0]) + Math.abs(cur[1] - target.p[1]) + Math.abs(cur[2] - target.p[2]) > 1e-4;
       const nw = atlas.clientWidth, nh = atlas.clientHeight;
+      // a still map is not drawn again until something changes
+      if (!drag && !pinch && !moving && !turning && !gliding && !dirty && nw === w && nh === h) return;
+      // the slow turn needs no more than 30 frames a second; dragging and zooming get every frame
+      if (!drag && !moving && !dirty && now - last < 32) return;
+      dirty = false;
+      const dt = Math.min(100, now - last); last = now;
       if (nw !== w || nh !== h || !img) {
         w = nw; h = nh; cv.width = w; cv.height = h;   // one canvas pixel per CSS pixel: square points either way
-        img = g.createImageData(w, h); px = new Uint32Array(img.data.buffer); acc = new Uint8Array(w * h); cls = new Uint8Array(w * h);
+        img = g.createImageData(w, h); px = new Uint32Array(img.data.buffer); acc = new Uint8Array(w * h); cls = new Uint8Array(w * h).fill(255);
+        touched = new Int32Array(w * h + 65536); nt = 0; rect = [0, 0, w, h];
         // fill the height; the near side swells with perspective, so leave it room
         base = Math.min(w * 0.5, h * 0.58) / reach;
       }
       if (moving) { const e = 0.25; z += (tz - z) * e; for (let j = 0; j < 3; j++) tgt[j] += (tt[j] - tgt[j]) * e; }
       else { z = tz; tgt.splice(0, 3, ...tt); }
-      const zoomed = tz > 1.001;
       atlas.classList.toggle("zoomed", zoomed); resetBtn.hidden = !zoomed;
-
-      // hold still while a point is being read, a region is focused, or the map is zoomed
-      if (!still && !drag && aim < 0 && focus < 0 && !zoomed) ry += dt * 0.00013;
+      if (turning) ry += dt * 0.00013;
       cy = Math.cos(ry); sy = Math.sin(ry); cx = Math.cos(rx); sx = Math.sin(rx);
-      if (cur && target) for (let j = 0; j < 3; j++) cur[j] += (target.p[j] - cur[j]) * 0.12;
+      if (gliding) for (let j = 0; j < 3; j++) cur[j] += (target.p[j] - cur[j]) * 0.12;
 
-      const W = w, H = h, hw = w / 2, hh = h / 2, S = base * z, d = z >= 3 ? 2 : 1;
+      // points grow as the map is zoomed, so they stay big enough to point at
+      const W = w, H = h, hw = w / 2, hh = h / 2, S = base * z, d = Math.min(6, 1 + Math.floor(Math.log2(z) * 1.2));
       // zoomed in, points spread apart: each weighs more, so the ground keeps its colour
       const near1 = Math.round(7 * Math.min(3, Math.sqrt(z))), near2 = Math.round(16 * Math.min(3, Math.sqrt(z)));
       const t0 = tgt[0], t1 = tgt[1], t2 = tgt[2];
-      acc.fill(0); cls.fill(255);
+      for (let k = 0; k < nt; k++) { const p = touched[k]; acc[p] = 0; cls[p] = 255; px[p] = 0; }
+      let [rx0, ry0, rx1, ry1] = rect;   // last frame's box must be cleared on screen too
+      let x0 = W, y0 = H, x1 = 0, y1 = 0;
+      nt = 0;
       for (let i = 0, o = 0; i < m; i++, o += 3) {
         const x = P[o] - t0, y = P[o + 1] - t1, zz = P[o + 2] - t2;
         const X = x * cy + zz * sy, Z0 = -x * sy + zz * cy, Z = y * sx + Z0 * cx, k = 1 / (1 + Z * 0.25);
         const ux = hw + X * k * S, uy = hh - (y * cx - Z0 * sx) * k * S;
         SX[i] = ux; SY[i] = uy; SZ[i] = Z;
-        if (Z < -3) continue;   // behind the eye once zoomed deep
         // far points weigh less than near ones; the last point to land on a pixel gives its colour
-        const a0 = Math.round(ux), b0 = Math.round(uy);
+        const a0 = Math.round(ux) - (d >> 1), b0 = Math.round(uy) - (d >> 1);
         if (a0 < 0 || b0 < 0 || a0 + d > W || b0 + d > H) continue;
+        if (a0 < x0) x0 = a0; if (a0 + d > x1) x1 = a0 + d; if (b0 < y0) y0 = b0; if (b0 + d > y1) y1 = b0 + d;
         const add = Z > 0 ? near1 : near2, c = focus < 0 ? REG[i] % PAL : REG[i] === focus ? focus % PAL : 255;
         for (let b = 0; b < d; b++) {
           const row = (b0 + b) * W + a0;
-          for (let q = 0; q < d; q++) { const v = acc[row + q] + add; acc[row + q] = v > 255 ? 255 : v; cls[row + q] = c; }
+          for (let q = 0; q < d; q++) {
+            const p = row + q, v = acc[p];
+            if (v === 0) touched[nt++] = p;
+            acc[p] = v + add > 255 ? 255 : v + add; cls[p] = c;
+          }
         }
       }
-      for (let k = 0, e = W * H; k < e; k++) { const a = acc[k], c = cls[k]; px[k] = c === 255 ? dim[a] : tint[c * 256 + a]; }
+      for (let k = 0; k < nt; k++) { const p = touched[k], c = cls[p]; px[p] = c === 255 ? dim[acc[p]] : tint[c * 256 + acc[p]]; }
       const dot = (x, y, colour, s) => {
-        const a0 = Math.round(x) - (s >> 1) + (d >> 1), b0 = Math.round(y) - (s >> 1) + (d >> 1);
+        const a0 = Math.round(x) - (s >> 1), b0 = Math.round(y) - (s >> 1);
         if (a0 < 0 || b0 < 0 || a0 + s > W || b0 + s > H) return;
-        for (let b = 0; b < s; b++) px.fill(colour, (b0 + b) * W + a0, (b0 + b) * W + a0 + s);
+        if (a0 < x0) x0 = a0; if (a0 + s > x1) x1 = a0 + s; if (b0 < y0) y0 = b0; if (b0 + s > y1) y1 = b0 + s;
+        for (let b = 0; b < s; b++) for (let q = 0, row = (b0 + b) * W + a0; q < s; q++) { px[row + q] = colour; if (nt < touched.length) touched[nt++] = row + q; }
       };
       if (cur) for (let i = 0, o = 0; i < m; i++, o += 3) {
         const a = P[o] - cur[0], b = P[o + 1] - cur[1], c = P[o + 2] - cur[2];
@@ -359,8 +379,16 @@
       }
       // the point under the pointer, larger, with its nearest articles; not amber: the marker is the only flame
       const ends = aim >= 0 && near ? near.map((p) => project(...p)) : [];
-      if (aim >= 0) { dot(SX[aim], SY[aim], fg, d * 3); for (const q of ends) dot(q[0], q[1], fg, d * 2 + 1); }
-      g.putImageData(img, 0, 0);
+      if (aim >= 0) {
+        dot(SX[aim], SY[aim], fg, d + 4); for (const q of ends) dot(q[0], q[1], fg, d + 2);
+        for (const q of [[SX[aim], SY[aim]], ...ends]) {   // the lines' box too, so they are wiped next frame
+          x0 = Math.max(0, Math.min(x0, Math.floor(q[0]) - 1)); x1 = Math.min(W, Math.max(x1, Math.ceil(q[0]) + 2));
+          y0 = Math.max(0, Math.min(y0, Math.floor(q[1]) - 1)); y1 = Math.min(H, Math.max(y1, Math.ceil(q[1]) + 2));
+        }
+      }
+      rect = x1 > x0 ? [x0, y0, x1, y1] : [0, 0, 0, 0];
+      rx0 = Math.min(rx0, rect[0]); ry0 = Math.min(ry0, rect[1]); rx1 = Math.max(rx1, rect[2]); ry1 = Math.max(ry1, rect[3]);
+      if (rx1 > rx0 && ry1 > ry0) g.putImageData(img, 0, 0, rx0, ry0, rx1 - rx0, ry1 - ry0);
       if (ends.length) {
         g.strokeStyle = line; g.lineWidth = 1;
         ends.forEach((q, j) => {
@@ -390,21 +418,21 @@
     const local = (e) => { const r = atlas.getBoundingClientRect(); return [e.clientX - r.left, e.clientY - r.top]; };
     const nearest = (e) => {
       const [x, y] = local(e);
-      let best = -1, bd = 14 * 14;
-      for (let i = 0; i < T; i++) {                // only titled points can be picked
-        if (SZ[i] < -3) continue;
+      const r = 14 + 2 * Math.min(6, Math.log2(z) * 1.2);
+      let best = -1, bd = r * r;
+      for (let i = 0; i < m; i++) {               // any point can be picked; titles for most arrive with the preview
         const dd = (SX[i] - x) ** 2 + (SY[i] - y) ** 2 + (SZ[i] > 0 ? 40 : 0);   // prefer the near side
         if (dd < bd) { bd = dd; best = i; }
       }
       return best;
     };
-    const unaim = () => { aim = -1; near = null; if (peekCtl) peekCtl.abort(); peek.hidden = true; atlas.classList.remove("aim"); };
+    const unaim = () => { dirty = true; aim = -1; near = null; if (peekCtl) peekCtl.abort(); peek.hidden = true; atlas.classList.remove("aim"); };
     const node = (t, text) => { const e = document.createElement(t); e.textContent = text; return e; };
     const show = (i, tap) => {
-      const [src, title] = titles[i], p = peeks.get(ids[i]);
-      peek.replaceChildren(node("b", p ? p.title : title), node("i", src));
+      const [src, title] = titles[i] || ["", "…"], p = peeks.get(ids[i]);
+      peek.replaceChildren(node("b", p ? p.title : title), node("i", p ? p.source : src));
       if (p && p.lead) peek.append(node("span", p.lead));
-      near = p && p.near && p.near.length ? p.near : null;
+      near = p && p.near && p.near.length ? p.near : null; dirty = true;
       peek.href = "/atlas/open?id=" + ids[i]; peek.classList.toggle("tap", tap); peek.hidden = false;
       // beside the point, flipped to stay inside the map
       const pw = peek.offsetWidth, ph = peek.offsetHeight;
@@ -414,8 +442,8 @@
     const point = (i, tap) => {
       if (i === aim) return;
       unaim();
-      if (i < 0 || !titles[i]) return;
-      aim = i; atlas.classList.add("aim");
+      if (i < 0 || (i < T && !titles[i])) return;
+      aim = i; dirty = true; atlas.classList.add("aim");
       show(i, tap);                                 // title and source at once, from the loaded titles
       const id = ids[i];
       if (peeks.has(id)) return;
