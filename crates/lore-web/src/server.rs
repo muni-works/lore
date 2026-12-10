@@ -20,19 +20,21 @@ const CSS: &str = include_str!("../assets/style.css");
 const JS: &str = include_str!("../assets/app.js");
 const FAVICON: &str = include_str!("../assets/favicon.svg");
 
-/// IBM Plex (SIL OFL 1.1), latin subset, self-hosted so the reader makes no outside requests.
+/// IBM Plex Sans/Mono and Source Serif 4 (SIL OFL 1.1), static instances subset to latin
+/// (+ latin-ext by unicode-range), self-hosted so the reader makes no outside requests.
 const FONTS: &[(&str, &[u8])] = &[
     ("plex-sans-400.woff2", include_bytes!("../assets/fonts/plex-sans-400.woff2")),
     ("plex-sans-600.woff2", include_bytes!("../assets/fonts/plex-sans-600.woff2")),
     ("plex-mono-400.woff2", include_bytes!("../assets/fonts/plex-mono-400.woff2")),
     ("plex-mono-500.woff2", include_bytes!("../assets/fonts/plex-mono-500.woff2")),
-    ("plex-serif-400.woff2", include_bytes!("../assets/fonts/plex-serif-400.woff2")),
-    ("plex-serif-400i.woff2", include_bytes!("../assets/fonts/plex-serif-400i.woff2")),
-    ("plex-serif-600.woff2", include_bytes!("../assets/fonts/plex-serif-600.woff2")),
-    ("plex-serif-ext-400.woff2", include_bytes!("../assets/fonts/plex-serif-ext-400.woff2")),
-    ("plex-serif-ext-400i.woff2", include_bytes!("../assets/fonts/plex-serif-ext-400i.woff2")),
-    ("plex-serif-ext-600.woff2", include_bytes!("../assets/fonts/plex-serif-ext-600.woff2")),
-    ("plex-serif-viet-400.woff2", include_bytes!("../assets/fonts/plex-serif-viet-400.woff2")),
+    ("source-serif-400.woff2", include_bytes!("../assets/fonts/source-serif-400.woff2")),
+    ("source-serif-400i.woff2", include_bytes!("../assets/fonts/source-serif-400i.woff2")),
+    ("source-serif-450.woff2", include_bytes!("../assets/fonts/source-serif-450.woff2")),
+    ("source-serif-600.woff2", include_bytes!("../assets/fonts/source-serif-600.woff2")),
+    ("source-serif-ext-400.woff2", include_bytes!("../assets/fonts/source-serif-ext-400.woff2")),
+    ("source-serif-ext-400i.woff2", include_bytes!("../assets/fonts/source-serif-ext-400i.woff2")),
+    ("source-serif-ext-450.woff2", include_bytes!("../assets/fonts/source-serif-ext-450.woff2")),
+    ("source-serif-ext-600.woff2", include_bytes!("../assets/fonts/source-serif-ext-600.woff2")),
 ];
 const FONTS_LICENSE: &str = include_str!("../assets/fonts/OFL.txt");
 
@@ -260,6 +262,7 @@ fn page(title: &str, total: u64, q: &str, home: bool, main: &str) -> Html<String
 <script>try{{var t=localStorage.getItem("theme");if(t)document.documentElement.dataset.theme=t}}catch(e){{}}</script>
 <link rel="icon" href="/favicon.svg" type="image/svg+xml">
 <link rel="preload" href="/static/fonts/plex-sans-600.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="/static/fonts/source-serif-400.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="/static/style.css?v={v}">
 <script src="/static/app.js?v={v}" defer></script>
 </head>
@@ -498,7 +501,8 @@ struct Fig {
 fn render_body_figs(md: &str, links: &[(String, String)], figs: &[Fig]) -> (String, Vec<(u8, String, String)>, Vec<usize>) {
     use pulldown_cmark::{html, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 
-    let events: Vec<Event> = Parser::new_ext(md, Options::all()).collect();
+    // quotes are curled after linking (see `smarten`), so anchors match the source text
+    let events: Vec<Event> = Parser::new_ext(md, Options::all() - Options::ENABLE_SMART_PUNCTUATION).collect();
     let mut linker = Linker::new(links);
     // inside a link, image (alt text) or code block: leave the text alone
     let mut skip = 0u32;
@@ -601,10 +605,88 @@ fn render_body_figs(md: &str, links: &[(String, String)], figs: &[Fig]) -> (Stri
         i += 1;
     }
     place(&mut out, &mut placed, &cur_sec, None);
+    smarten_events(&mut out);
     let mut s = String::new();
     html::push_html(&mut s, out.into_iter());
     let unplaced = placed.iter().enumerate().filter(|(_, p)| !**p).map(|(k, _)| k).collect();
     (s, toc, unplaced)
+}
+
+/// Typographic quotes and dashes in body text, after links are in: text events only,
+/// never code, URLs or attributes. Context (the character before) carries across
+/// events, so a quote just before or after an inserted link still curls the right way.
+fn smarten_events(out: &mut [pulldown_cmark::Event]) {
+    use pulldown_cmark::{Event, Tag, TagEnd};
+    let mut prev = ' ';
+    let mut code = 0u32;
+    for e in out.iter_mut() {
+        match e {
+            Event::Start(Tag::CodeBlock(_)) => code += 1,
+            Event::End(TagEnd::CodeBlock) => code = code.saturating_sub(1),
+            Event::End(TagEnd::Emphasis | TagEnd::Strong | TagEnd::Link | TagEnd::Strikethrough) => {}
+            Event::Start(Tag::Paragraph | Tag::Heading { .. } | Tag::Item | Tag::TableCell | Tag::BlockQuote(_))
+            | Event::End(_)
+            | Event::SoftBreak
+            | Event::HardBreak => prev = ' ',
+            Event::Code(_) => prev = 'x',
+            Event::Text(t) if code == 0 => {
+                let (s, last) = smarten(t, prev);
+                prev = last;
+                if s != **t {
+                    *t = s.into();
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Curl `"` and `'`, turn `---` / `--` into em / en dashes and `...` into an ellipsis.
+/// `prev` is the character before `text`; returns the text and its last character.
+fn smarten(text: &str, prev: char) -> (String, char) {
+    let cs: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len() + 8);
+    let mut prev = prev;
+    let opens = |p: char| p.is_whitespace() || "([{<\u{2014}\u{2013}/-\u{2018}\u{201c}".contains(p);
+    let mut i = 0;
+    while i < cs.len() {
+        let c = cs[i];
+        let next = cs.get(i + 1).copied();
+        let ch = match c {
+            // wikitext emphasis marks (two or three apostrophes) left in the text: drop them
+            '\'' if next == Some('\'') => {
+                while cs.get(i) == Some(&'\'') {
+                    i += 1;
+                }
+                continue;
+            }
+            '"' => {
+                if opens(prev) { '\u{201c}' } else { '\u{201d}' }
+            }
+            '\'' => {
+                let year = next.is_some_and(|n| n.is_ascii_digit()) && cs.get(i + 2).is_some_and(|n| n.is_ascii_digit());
+                if opens(prev) && !year { '\u{2018}' } else { '\u{2019}' }
+            }
+            '-' if next == Some('-') => {
+                let (n, d) = if cs.get(i + 2) == Some(&'-') { (3, '\u{2014}') } else { (2, '\u{2013}') };
+                i += n;
+                out.push(d);
+                prev = d;
+                continue;
+            }
+            '.' if next == Some('.') && cs.get(i + 2) == Some(&'.') => {
+                i += 3;
+                out.push('\u{2026}');
+                prev = '\u{2026}';
+                continue;
+            }
+            c => c,
+        };
+        out.push(ch);
+        prev = ch;
+        i += 1;
+    }
+    (out, prev)
 }
 
 fn source_str(s: &lore_core::Source) -> String {
@@ -904,7 +986,8 @@ fn wm_thumb(name: &str, width: u32) -> String {
 fn lead_image(name: &str, caption: &str) -> String {
     let file = file_path_encode(name);
     format!(
-        r#"<figure class="lead-img"><img class="lb" src="{a}" srcset="{b} 2x" alt="{cap}" width="330" loading="lazy" decoding="async" referrerpolicy="no-referrer" data-full="{full}" data-caption="{cap}" data-credit="{credit}" onerror="this.closest('figure').remove()"><figcaption><a href="{credit}" target="_blank" rel="noopener noreferrer">image: Wikimedia ↗</a></figcaption></figure>"#,
+        r#"<figure class="lead-img"><img class="lb" src="{a}" srcset="{b} 2x" alt="{cap}" width="330" loading="lazy" decoding="async" referrerpolicy="no-referrer" data-full="{full}" data-caption="{cap}" data-credit="{credit}" onerror="this.closest('figure').remove()"><figcaption>{capline}<a href="{credit}" target="_blank" rel="noopener noreferrer">Wikimedia ↗</a></figcaption></figure>"#,
+        capline = if caption.is_empty() { String::new() } else { format!("<span class=\"fig-cap\">{}</span> ", esc(caption)) },
         a = esc(&wm_thumb(name, 330)),
         b = esc(&wm_thumb(name, 660)),
         full = esc(&wm_thumb(name, 1280)),
@@ -1922,6 +2005,18 @@ mod tests {
 
     fn l(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
         pairs.iter().map(|(a, d)| (a.to_string(), d.to_string())).collect()
+    }
+
+    #[test]
+    fn smart_quotes_after_links() {
+        let (h, _) = render_body(
+            "He said \"O'Brien's heat\" -- in the '90s... `don't \"x\"` and ''La F\u{e8}re''.\n\n    let s = \"q\";\n",
+            &[("O'Brien".into(), "obrien".into())],
+        );
+        assert!(h.contains("He said \u{201c}<a class=\"wl\" href=\"/article/obrien\">O\u{2019}Brien</a>\u{2019}s heat\u{201d} \u{2013} in the \u{2019}90s\u{2026}"), "{h}");
+        assert!(h.contains("<code>don't \"x\"</code>"), "{h}");
+        assert!(h.contains("and La F\u{e8}re."), "{h}");
+        assert!(h.contains("let s = \"q\";"), "{h}");
     }
 
     #[test]
