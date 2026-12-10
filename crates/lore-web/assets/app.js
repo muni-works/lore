@@ -246,12 +246,17 @@
       labels.push({ e, p: [x, y, z], level, rank: NREG + i });
     });
     // with hits on the map, the places nearest them are named first
+    // with hits on the map, only the few names that hold the most hits stay, as quiet context;
+    // the hits carry their own names
     if (search) {
-      const gap = (p) => Math.min(...hits.map((h) => Math.hypot(h.p[0] - p[0], h.p[1] - p[1], h.p[2] - p[2])));
-      const places = labels.splice(NREG).map((l) => [gap(l.p) < 0.12, l]);
-      places.sort((a, b) => b[0] - a[0] || a[1].rank - b[1].rank);
-      labels.push(...places.map(([, l]) => l));
+      const held = (p) => hits.filter((h) => Math.hypot(h.p[0] - p[0], h.p[1] - p[1], h.p[2] - p[2]) < 0.08).length;
+      const keep = labels.map((l) => [held(l.p), l]).filter(([n]) => n > 0).sort((a, b) => b[0] - a[0]).slice(0, 3).map(([, l]) => l);
+      for (const l of labels) l.e.remove();
+      labels.splice(0, labels.length, ...keep);
+      keep.forEach((l) => { l.e.className = "atlas-label ctx"; l.level = 0; atlas.append(l.e); });
     }
+    // the top results named on the map, in the hits' colour
+    const htags = hits.slice(0, 8).map((t) => { const e = el("a", "atlas-tag hit-tag"); e.textContent = t.title; e.href = t.href; return e; });
     let sized = false;   // label sizes, measured once they are on the page
     const flame = el("span", "atlas-flame"), tag = el("a", "atlas-tag"), peek = el("a", "atlas-peek");
     peek.hidden = true;
@@ -466,7 +471,16 @@
       }
       if (!sized) { for (const l of labels) { l.w = l.e.offsetWidth + 6; l.h = l.e.offsetHeight + 4; } sized = true; }
       // smaller places join as the map is zoomed: the next level at 2.2x, the finest at 6x
-      const deepest = z >= 6 ? 2 : z >= 2.2 ? 1 : 0, down = [];
+      const deepest = search ? 9 : z >= 6 ? 2 : z >= 2.2 ? 1 : 0, down = [];
+      htags.forEach((e, k) => {
+        const t = hits[k];
+        if (!e.w) { e.w = e.offsetWidth + 4; e.h = e.offsetHeight + 4; }
+        const right = t.x > w * 0.6, x0 = right ? t.x - 10 - e.w : t.x + 8, y0 = t.y - e.h / 2;
+        const ok = k !== ring && t.z > -2.5 && x0 > 4 && y0 > 4 && x0 + e.w < w - 4 && y0 + e.h < h - 4
+          && !down.some((b) => x0 < b[2] && x0 + e.w > b[0] && y0 < b[3] && y0 + e.h > b[1]);
+        e.classList.toggle("off", !ok);
+        if (ok) { down.push([x0, y0, x0 + e.w, y0 + e.h]); put(e, t.x, t.y, right ? "calc(-100% - 8px),-50%" : "8px,-50%"); }
+      });
       for (const l of labels) {
         let show = l.level <= deepest;
         const q = project(...l.p);
@@ -477,7 +491,7 @@
           if (show) { down.push([x0, y0, x0 + l.w, y0 + l.h]); put(l.e, q[0], q[1], "-50%,-50%"); }
         }
         l.e.classList.toggle("off", !show);
-        if (show && l.level === 0) l.e.style.opacity = focus >= 0 && focus !== l.rank ? 0.35 : q[2] > 0.25 && !zoomed ? 0.35 : 1;
+        if (show && l.level === 0 && !search) l.e.style.opacity = focus >= 0 && focus !== l.rank ? 0.35 : q[2] > 0.25 && !zoomed ? 0.35 : 1;
       }
       if (cur) {
         const q = project(...cur);
@@ -569,7 +583,7 @@
     // click zooms in; by touch, a tap shows the preview and tapping the preview opens it
     const touches = new Map();
     let pinch = null, clickT = 0, lastClick = null;
-    const chrome = (t) => t === tag || t === htag || t === closeBtn || peek.contains(t) || zoomBox.contains(t) || labels.some((l) => l.e === t);
+    const chrome = (t) => t === tag || t === htag || htags.includes(t) || t === closeBtn || peek.contains(t) || zoomBox.contains(t) || labels.some((l) => l.e === t);
     atlas.addEventListener("contextmenu", (e) => { if (!chrome(e.target)) e.preventDefault(); });
     atlas.addEventListener("pointerdown", (e) => {
       if (chrome(e.target)) return;
