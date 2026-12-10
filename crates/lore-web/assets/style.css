@@ -212,6 +212,8 @@ h1, h2, h3, h4 { font-family: var(--sans); font-weight: 600; letter-spacing: -0.
 :is(.satlas, .amap) .atlas-label.ctx { background: none; color: var(--mu); opacity: .7; font-size: 10.5px; letter-spacing: .08em; text-transform: lowercase; text-shadow: 0 0 6px var(--bg); pointer-events: none; }
 :is(.satlas, .amap) .atlas-label.ctx::before { display: none; }
 .satlas-close { display: none; }
+.atlas-hint { position: absolute; z-index: 3; left: 50%; top: 50%; transform: translate(-50%, -50%); font: 12px var(--mono); color: var(--fg); background: color-mix(in srgb, var(--bg) 88%, transparent); border: 1px solid var(--bd); padding: 4px 10px; pointer-events: none; }
+.atlas-hint[hidden] { display: none; }
 /* an article's place on the map, under its text */
 .amap-wrap { margin-top: 56px; }
 .amap-h { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 4px 16px; margin: 0 0 10px; font: 600 15px var(--sans); }

@@ -611,7 +611,11 @@
     let pinch = null, clickT = 0, lastClick = null;
     const chrome = (t) => t === tag || t === htag || t === closeBtn || peek.contains(t) || zoomBox.contains(t) || labels.some((l) => l.e === t);
     atlas.addEventListener("contextmenu", (e) => { if (!chrome(e.target)) e.preventDefault(); });
+    let engaged = false, hintT = 0;
+    const hint = el("span", "atlas-hint"); hint.hidden = true;
+    hint.textContent = (/Mac|iP/.test(navigator.platform) ? "⌘" : "ctrl") + " + scroll to zoom";
     atlas.addEventListener("pointerdown", (e) => {
+      engaged = true; hint.hidden = true;
       if (chrome(e.target)) return;
       if (shut()) { atlas.classList.add("open"); document.body.classList.add("map-open"); return; }
       touches.set(e.pointerId, local(e));
@@ -674,12 +678,18 @@
     atlas.addEventListener("pointercancel", release);
     atlas.addEventListener("pointerleave", (e) => {
       if (e.pointerType !== "mouse") return;
+      engaged = false;
       unaim();
       if (lit) lightHit(null);
     });
     // scroll zooms toward the pointer; a trackpad pinch arrives as ctrl+wheel (Safari: gesture events)
     atlas.addEventListener("wheel", (e) => {
       if (shut()) return;   // the strip lets the page scroll
+      // a lit map sits in a page: a plain wheel scrolls the page unless the map was clicked into
+      if (lit && !engaged && !e.ctrlKey && !e.metaKey) {
+        hint.hidden = false; clearTimeout(hintT); hintT = setTimeout(() => { hint.hidden = true; }, 1400);
+        return;
+      }
       e.preventDefault();
       const dy = e.deltaY * (e.deltaMode === 1 ? 33 : e.deltaMode === 2 ? 400 : 1);
       const [x, y] = local(e); zoomAt(x, y, Math.exp(-dy * (e.ctrlKey ? 0.01 : 0.0018)));
