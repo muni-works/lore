@@ -647,6 +647,79 @@ impl Lore {
         Ok((items, total))
     }
 
+    /// Up to `scan` distinct articles that link to `slug`, in index order (not ranked).
+    /// Bounded, unlike [`Lore::backlinks`]' count: hub pages have 100k+ in-links.
+    pub fn backlink_sample(&self, slug: &str, scan: usize) -> Result<Vec<String>> {
+        let base = self.levels.base(slug).to_string();
+        self.on_links(|c| {
+            let first: Vec<String> = c
+                .prepare_cached("SELECT DISTINCT src FROM links WHERE dst = ?1 LIMIT ?2")?
+                .query_map(params![base, scan as i64], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            if first.len() < scan {
+                return Ok(first);
+            }
+            // more than fit: spread the sample across the alphabet rather than taking
+            // only the first names (index order is by src)
+            let per = (scan / 13).max(1) as i64;
+            let mut stmt = c.prepare_cached("SELECT DISTINCT src FROM links WHERE dst = ?1 AND src >= ?2 LIMIT ?3")?;
+            let mut out = vec![];
+            let mut seen = HashSet::new();
+            for p in ["0", "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q", "r", "s", "t", "u", "v", "w", "x", "y", "z"] {
+                for s in stmt.query_map(params![base, p, per], |r| r.get::<_, String>(0))? {
+                    let s = s?;
+                    if seen.insert(s.clone()) {
+                        out.push(s);
+                    }
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    /// Which of `srcs` link to `slug`: one indexed query per chunk.
+    pub fn which_link_to(&self, slug: &str, srcs: &[String]) -> Result<HashSet<String>> {
+        let base = self.levels.base(slug).to_string();
+        let mut out = HashSet::new();
+        for chunk in srcs.chunks(400) {
+            let qs = vec!["?"; chunk.len()].join(",");
+            let sql = format!("SELECT DISTINCT src FROM links WHERE dst = ? AND src IN ({qs})");
+            let found: Vec<String> = self.on_links(|c| {
+                let mut stmt = c.prepare(&sql)?;
+                let args = std::iter::once(&base).chain(chunk.iter());
+                let rows = stmt.query_map(rusqlite::params_from_iter(args), |r| r.get(0))?;
+                rows.collect()
+            })?;
+            out.extend(found);
+        }
+        Ok(out)
+    }
+
+    /// `slug -> (rowid, title)` for those of `slugs` that are stored; one query per chunk.
+    pub fn titles(&self, slugs: &[String]) -> Result<HashMap<String, (u32, String)>> {
+        let mut out = HashMap::new();
+        if slugs.is_empty() {
+            return Ok(out);
+        }
+        self.with_db(|db| {
+            for chunk in slugs.chunks(400) {
+                let qs = vec!["?"; chunk.len()].join(",");
+                let mut stmt = db
+                    .conn()
+                    .prepare(&format!("SELECT slug, rowid, title FROM articles WHERE slug IN ({qs})"))?;
+                let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u32, r.get::<_, String>(2)?))
+                })?;
+                for row in rows {
+                    let (s, id, t) = row?;
+                    out.insert(s, (id, t));
+                }
+            }
+            Ok(())
+        })?;
+        Ok(out)
+    }
+
     pub fn semantic_enabled(&self) -> bool {
         self.semantic.is_some()
     }

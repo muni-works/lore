@@ -74,7 +74,7 @@
   const watchToc = () => {
     if (io) io.disconnect();
     const links = $$(".rail a");
-    if (!links.length || !("IntersectionObserver" in window)) return;
+    if (links.length) return;   // tracked on scroll now (tocProgress)
     const byId = new Map(links.map((a) => [a.getAttribute("href").slice(1), a]));
     const vis = new Set();
     io = new IntersectionObserver((es) => {
@@ -82,9 +82,51 @@
       const first = [...byId.keys()].find((id) => vis.has(id));
       if (!first) return;
       links.forEach((a) => a.classList.toggle("active", a === byId.get(first)));
+      tocFocus(byId.get(first));
     }, { rootMargin: "-76px 0px -60% 0px" });
     byId.forEach((_, id) => { const h = document.getElementById(id); if (h) io.observe(h); });
   };
+  // compact contents: sub-sections only under the active section, active item kept centred
+  const tocFocus = (a) => {
+    const nav = $(".rail"); if (!nav || !a) return;
+    const li = a.parentElement, items = $$("li", nav);
+    let i = items.indexOf(li);
+    while (i > 0 && !items[i].classList.contains("l2")) i--;
+    let j = i + 1;
+    items.forEach((x) => x.classList.toggle("show", false));
+    while (j < items.length && !items[j].classList.contains("l2")) items[j++].classList.toggle("show", true);
+    const ol = $("ol", nav);
+    if (ol.scrollHeight > ol.clientHeight + 2) ol.scrollTo({ top: li.offsetTop - ol.offsetTop - ol.clientHeight / 2 + li.offsetHeight / 2, behavior: "smooth" });
+  };
+  const tocSetup = () => {
+    const nav = $(".rail"); if (!nav || nav.classList.contains("js")) return;
+    nav.classList.add("js");
+    const ol = $("ol", nav);
+    const box = document.createElement("div"); box.className = "toc-box";
+    const line = document.createElement("span"); line.className = "toc-line"; line.append(document.createElement("i"));
+    ol.replaceWith(box); box.append(line, ol);
+    nav.classList.toggle("long", ol.scrollHeight > ol.clientHeight + 2);
+  };
+  const tocProgress = () => {
+    const bar = $(".toc-line i"), art = $(".article .prose"); if (!bar || !art) return;
+    const r = art.getBoundingClientRect();
+    const p = Math.min(1, Math.max(0, (innerHeight * 0.3 - r.top) / r.height));
+    bar.style.height = (p * 100).toFixed(1) + "%";
+    // the section being read: the last heading above the top fifth of the screen
+    const links = $$(".rail a");
+    let cur = links[0];
+    for (const l of links) {
+      const h = document.getElementById(l.getAttribute("href").slice(1));
+      if (h && h.getBoundingClientRect().top < innerHeight * 0.2) cur = l;
+    }
+    if (cur && !cur.classList.contains("active")) {
+      links.forEach((l) => l.classList.toggle("active", l === cur));
+      tocFocus(cur);
+    }
+  };
+  let tocRaf = 0;
+  addEventListener("scroll", () => { if (!tocRaf) tocRaf = requestAnimationFrame(() => { tocRaf = 0; tocProgress(); }); }, { passive: true });
+  tocSetup(); tocProgress();
   watchToc();
 
   // ---- reading levels: switch in place, remember the choice ---------------
@@ -114,7 +156,7 @@
       const h = heads();
       if (at >= 0 && h.length) h[Math.min(at, h.length - 1)].scrollIntoView();
       else if (!show) scrollTo(0, 0);
-      watchToc();
+      tocSetup(); tocProgress(); watchToc();
       const map = $("#atlas", next); if (map) bootAtlas(map);
       $(".levels a.on")?.focus({ preventScroll: true });
     } catch {
@@ -154,6 +196,95 @@
       document.head.append(l);
     }, 90);
   });
+
+  // ---- link previews: hover card (desktop), bottom sheet (touch) ----------
+  const peeks = new Map();
+  const peekOf = (slug) => {
+    if (!peeks.has(slug)) {
+      peeks.set(slug, fetch("/api/peek/" + encodeURIComponent(slug))
+        .then((r) => (r.ok ? r.json() : null)).catch(() => { peeks.delete(slug); return null; }));
+    }
+    return peeks.get(slug);
+  };
+  const slugOf = (a) => decodeURIComponent(a.getAttribute("href").slice("/article/".length));
+  const touch = matchMedia("(hover: none)");
+  let card = null, showT = 0, hideT = 0, cur = null;
+  const fmtN = (n) => n.toLocaleString("en-US");
+  const fill = (p, a) => {
+    if (!card) {
+      card = document.createElement("div");
+      card.className = "lpeek";
+      card.setAttribute("role", "tooltip");
+      card.hidden = true;
+      card.addEventListener("mouseenter", () => clearTimeout(hideT));
+      card.addEventListener("mouseleave", () => hidePeek(120));
+      document.body.append(card);
+    }
+    card.replaceChildren();
+    if (p.image) {
+      const img = document.createElement("img");
+      img.alt = ""; img.loading = "lazy"; img.referrerPolicy = "no-referrer";
+      img.onerror = () => img.remove();
+      img.src = p.image;
+      card.append(img);
+    }
+    const b = document.createElement("b"); b.textContent = p.title;
+    const meta = [p.source];
+    if (p.indeg) meta.push(fmtN(p.indeg) + " link here");
+    const i = document.createElement("i"); i.textContent = meta.join(" · ");
+    const s = document.createElement("span"); s.textContent = p.lead;
+    const open = document.createElement("a");
+    open.className = "lp-open"; open.href = a.getAttribute("href"); open.textContent = "open →";
+    card.append(b, i, s, open);
+  };
+  const place = (a) => {
+    const r = a.getBoundingClientRect();
+    card.classList.remove("sheet");
+    card.hidden = false;
+    const w = card.offsetWidth, h = card.offsetHeight;
+    let x = Math.min(Math.max(8, r.left), innerWidth - w - 8);
+    let y = r.bottom + 8;
+    if (y + h > innerHeight - 8) y = Math.max(8, r.top - h - 8);
+    card.style.left = x + "px"; card.style.top = y + "px";
+  };
+  const hidePeek = (ms) => {
+    clearTimeout(showT); clearTimeout(hideT);
+    hideT = setTimeout(() => { if (card) card.hidden = true; cur = null; }, ms);
+  };
+  document.addEventListener("mouseover", (e) => {
+    if (touch.matches) return;
+    const a = e.target.closest?.(".prose a.wl, .related a.wl-rel");
+    if (!a || a === cur) return;
+    clearTimeout(showT); clearTimeout(hideT);
+    cur = a;
+    showT = setTimeout(async () => {
+      const p = await peekOf(slugOf(a));
+      if (!p || cur !== a || !a.matches(":hover")) return;
+      fill(p, a); place(a);
+    }, 260);
+  });
+  document.addEventListener("mouseout", (e) => {
+    if (touch.matches) return;
+    const a = e.target.closest?.(".prose a.wl, .related a.wl-rel");
+    if (a && !a.contains(e.relatedTarget)) hidePeek(160);
+  });
+  document.addEventListener("click", async (e) => {
+    if (card && !card.hidden && card.classList.contains("sheet") && !card.contains(e.target)) {
+      card.hidden = true;
+      if (!e.target.closest?.(".prose a.wl")) return;
+    }
+    if (!touch.matches) return;
+    const a = e.target.closest?.(".prose a.wl");
+    if (!a || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button) return;
+    e.preventDefault();
+    const p = await peekOf(slugOf(a));
+    if (!p) { location.href = a.href; return; }
+    fill(p, a);
+    card.classList.add("sheet");
+    card.hidden = false;
+  });
+  document.addEventListener("keydown", (e) => { if (e.key === "Escape" && card) card.hidden = true; });
+  addEventListener("scroll", () => { if (card && !card.hidden && !card.classList.contains("sheet")) card.hidden = true; }, { passive: true });
 
   // ---- keys ---------------------------------------------------------------
   const help = $("#keys");
