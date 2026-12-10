@@ -146,6 +146,15 @@ enum Command {
         #[arg(long, default_value = "data/rank.db")]
         out: String,
     },
+    /// Build spell.db for "did you mean" corrections: slug words weighted by
+    /// in-degree, from rank.db (read-only; seconds). Builds `<out>.tmp` and
+    /// renames when done. Served when found at `LORE_SPELL_DB` or next to lore.db.
+    SpellBuild {
+        #[arg(long, default_value = "data/rank.db")]
+        rank: String,
+        #[arg(long, default_value = "data/spell.db")]
+        out: String,
+    },
     /// Recover wikilinks from the Wikipedia dump into a separate links.db.
     /// Reads lore.db read-only; never touches article bodies. Restartable from
     /// scratch: builds `<out>.tmp` and renames it only after a complete pass.
@@ -370,6 +379,7 @@ fn main() -> anyhow::Result<()> {
         // Fast commands — always foreground
         Command::Stats => cmd_stats(&cli.db),
         Command::LinksRank { links, out } => cmd_links_rank(&links, &out),
+        Command::SpellBuild { rank, out } => lore_query::spell::build(&rank, &out),
         Command::LinksBuild { dump, out, threads, limit_pages } => {
             cmd_links_build(&cli.db, &dump, &out, threads, limit_pages)
         }
