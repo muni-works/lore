@@ -29,7 +29,7 @@
 {"q": "enzymes", "cat": "plural", "rel": {"enzyme": 3}}
 {"q": "viruses", "cat": "plural", "rel": {"virus": 3}}
 {"q": "neurons", "cat": "plural", "rel": {"neuron": 3}}
-{"q": "criteria", "cat": "plural", "rel": {"criterion": 2}}
+{"q": "fungi", "cat": "plural", "rel": {"fungus": 3}}
 {"q": "USA", "cat": "acronym", "rel": {"united-states": 3}}
 {"q": "WWII", "cat": "acronym", "rel": {"world-war-ii": 3}}
 {"q": "NASA", "cat": "acronym", "rel": {"nasa": 3}}
