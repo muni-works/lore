@@ -853,6 +853,13 @@ pub fn resolve_alias(
     None
 }
 
+/// Which of several redirect titles sharing one alias slug wins (lower is
+/// better): an all-caps title (`GDP` over `GdP`, `USA` over `Usa`), then the
+/// shorter, then alphabetical, so builds are deterministic.
+pub fn alias_pref(title: &str) -> (bool, usize, String) {
+    (title.chars().any(char::is_lowercase), title.chars().count(), title.to_string())
+}
+
 /// Stream a MediaWiki XML dump for redirects only (no wikitext is kept) and
 /// write `aliases(alias_slug, slug)` to `<out>.tmp`: each main-namespace
 /// redirect, keyed by [`lore_core::query_slug`] of its title, resolved through
@@ -946,7 +953,8 @@ pub fn build_aliases(
 
     eprintln!("  resolving {} redirects", redirects.len());
     let slugs: HashSet<&str> = titles.values().map(String::as_str).collect();
-    let mut rows: HashMap<String, String> = HashMap::new();
+    // alias slug -> (preference, target); see [`alias_pref`]
+    let mut rows: HashMap<String, ((bool, usize, String), String)> = HashMap::new();
     for from in redirects.keys() {
         let Some((to, hops)) = resolve_alias(from, &redirects, &slugs) else {
             st.unresolved += 1;
@@ -962,14 +970,23 @@ pub fn build_aliases(
             st.shadowed += 1;
             continue;
         }
-        match rows.get(&key) {
-            Some(prev) if *prev != to => st.conflicts += 1,
-            Some(_) => {}
+        let pref = alias_pref(from);
+        match rows.get_mut(&key) {
+            Some((p, t)) => {
+                if *t != to {
+                    st.conflicts += 1;
+                    if pref < *p {
+                        *p = pref;
+                        *t = to;
+                    }
+                }
+            }
             None => {
-                rows.insert(key, to);
+                rows.insert(key, (pref, to));
             }
         }
     }
+    let rows: HashMap<String, String> = rows.into_iter().map(|(k, (_, t))| (k, t)).collect();
 
     let tmp = out.with_extension("db.tmp");
     let _ = std::fs::remove_file(&tmp);

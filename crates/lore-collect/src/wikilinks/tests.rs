@@ -296,3 +296,31 @@ fn build_aliases_from_xml() {
     drop(c);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn alias_conflicts_prefer_acronyms() {
+    let r: HashMap<String, String> = [("GdP", "Gadolinium phosphide"), ("GDP", "Gross domestic product")]
+        .into_iter()
+        .map(|(a, b)| (a.to_string(), b.to_string()))
+        .collect();
+    assert!(alias_pref("GDP") < alias_pref("GdP"));
+    let mut xml = String::from("<mediawiki>");
+    for (a, b) in &r {
+        xml += &format!("<page><title>{a}</title><ns>0</ns><redirect title=\"{b}\" /></page>");
+    }
+    xml += "</mediawiki>";
+    let titles: HashMap<String, String> = [("Gadolinium phosphide", "gadolinium-phosphide"), ("Gross domestic product", "gross-domestic-product")]
+        .into_iter()
+        .map(|(a, b)| (a.to_string(), b.to_string()))
+        .collect();
+    let dir = std::env::temp_dir().join(format!("lore-aliases-pref-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let out = dir.join("aliases.db");
+    let st = build_aliases(xml.as_bytes(), &titles, &out, None).unwrap();
+    assert_eq!((st.conflicts, st.aliases_kept), (1, 1));
+    let c = Connection::open(out.with_extension("db.tmp")).unwrap();
+    let got: String = c.query_row("SELECT slug FROM aliases WHERE alias_slug = \"gdp\"", [], |r| r.get(0)).unwrap();
+    assert_eq!(got, "gross-domestic-product");
+    drop(c);
+    let _ = std::fs::remove_dir_all(&dir);
+}
