@@ -1,0 +1,1567 @@
+{
+ "base": "https://wiki.pedersen.garden",
+ "label": "prod after vec-build complete + #20 ranking + #19 paging (main f54a629)",
+ "date": "2026-12-10",
+ "params": {},
+ "index": {
+  "vectors": 10676525,
+  "dims": 512,
+  "model": "Qwen/Qwen3-Embedding-0.6B"
+ },
+ "overall": {
+  "mrr10": 0.8234811165845648,
+  "ndcg10": 0.8270209273250387,
+  "recall10": 0.8888888888888888,
+  "recall30": 0.9176245210727969,
+  "n": 87,
+  "top1": 0.7471264367816092,
+  "errors": 0
+ },
+ "by_cat": {
+  "acronym": {
+   "mrr10": 0.7638888888888888,
+   "ndcg10": 0.8243991050595311,
+   "recall10": 1.0,
+   "recall30": 1.0,
+   "n": 12,
+   "top1": 0.5833333333333334,
+   "errors": 0
+  },
+  "nav": {
+   "mrr10": 0.9166666666666667,
+   "ndcg10": 0.9204530540060112,
+   "recall10": 0.9469696969696969,
+   "recall30": 0.9469696969696969,
+   "n": 22,
+   "top1": 0.8636363636363636,
+   "errors": 0
+  },
+  "paper": {
+   "mrr10": 0.8888888888888888,
+   "ndcg10": 0.8575798349404372,
+   "recall10": 0.8333333333333334,
+   "recall30": 0.9444444444444444,
+   "n": 9,
+   "top1": 0.8888888888888888,
+   "errors": 0
+  },
+  "plural": {
+   "mrr10": 0.7,
+   "ndcg10": 0.748713694067948,
+   "recall10": 0.9,
+   "recall30": 1.0,
+   "n": 10,
+   "top1": 0.6,
+   "errors": 0
+  },
+  "question": {
+   "mrr10": 0.6646825396825397,
+   "ndcg10": 0.6098824459250392,
+   "recall10": 0.7222222222222222,
+   "recall30": 0.7638888888888888,
+   "n": 12,
+   "top1": 0.5,
+   "errors": 0
+  },
+  "tech": {
+   "mrr10": 0.9444444444444445,
+   "ndcg10": 0.9403432851823229,
+   "recall10": 0.9444444444444445,
+   "recall30": 0.9444444444444445,
+   "n": 12,
+   "top1": 0.9166666666666666,
+   "errors": 0
+  },
+  "typo": {
+   "mrr10": 0.8,
+   "ndcg10": 0.8,
+   "recall10": 0.8,
+   "recall30": 0.8,
+   "n": 10,
+   "top1": 0.8,
+   "errors": 0
+  }
+ },
+ "queries": [
+  {
+   "q": "Napoleon",
+   "cat": "nav",
+   "rank": 1,
+   "rr10": 1.0,
+   "ndcg10": 1.0,
+   "recall10": 1.0,
+   "recall30": 1.0,
+   "top5": [
+    "napoleon",
+    "napoleon-charles-bonaparte",
+    "napoleon-kentucky",
+    "joseph-bonaparte",
+    "pierre-napoleon-bonaparte"
+   ],
+   "ms": 17
+  },
+  {
+   "q": "DNA",
+   "cat": "nav",
+   "rank": 1,
+   "rr10": 1.0,
+   "ndcg10": 1.0,
+   "recall10": 1.0,
+   "recall30": 1.0,
+   "top5": [
+    "dna",
+    "dnas",
+    "nuclear-dna",
+    "dna-virus",
+    "plastid-dna"
+   ],
+   "ms": 3
+  },
+  {
+   "q": "entropy",
+   "cat": "nav",
+   "rank": 1,
+   "rr10": 1.0,
+   "ndcg10": 1.0,
+   "recall10": 1.0,
+   "recall30": 1.0,
+   "top5": [
+    "entropy",
+    "social-entropy",
+    "entropy-unit",
+    "maximum-entropy",
+    "entropy-network"
+   ],
+   "ms": 3
+  },
+  {
+   "q": "black hole",
+   "cat": "nav",
+   "rank": 1,
+   "rr10": 1.0,
+   "ndcg10": 1.0,
+   "recall10": 1.0,
+   "recall30": 1.0,
+   "top5": [
+    "black-hole",
+    "rotating-black-hole",
+    "extremal-black-hole",
+    "the-black-hole-2006-film",
+    "rogue-black-hole"
+   ],
+   "ms": 3
+  },
+  {
+   "q": "Albert Einstein",
+   "cat": "nav",
+   "rank": 1,
+   "rr10": 1.0,
+   "ndcg10": 1.0,
+   "recall10": 1.0,
+   "recall30": 1.0,
+   "top5": [
+    "albert-einstein",
+    "hans-albert-einstein",
+    "albert-einstein-medal",
+    "albert-einstein-creator-and-rebel",
+    "albert-einstein-society"
+   ],
+   "ms": 3
+  },
+  {
+   "q": "photosynthesis",
+   "cat": "nav",
+   "rank": 1,
+   "rr10": 1.0,
+   "ndcg10": 1.0,
+   "recall10": 1.0,
+   "recall30": 1.0,
+   "top5": [
+    "photosynthesis",
+    "anoxygenic-photosynthesis",
+    "artificial-photosynthesis",
+    "photoautotroph",
+    "photosynthesis-system"
+   ],
+   "ms": 3
+  },
+  {
+   "q": "Paris",
+   "cat": "nav",
+   "rank": 1,
+   "rr10": 1.0,
+   "ndcg10": 1.0,
+   "recall10": 1.0,
+   "recall30": 1.0,
+   "top5": [
+    "paris",
+    "city-of-paris",
+    "mayor-of-paris",
+    "council-of-paris",
+    "grand-paris"
+   ],
+   "ms": 3
+  },
+  {
+   "q": "Shakespeare",
+   "cat": "nav",
+   "rank": 3,
+   "rr10": 0.3333333333333333,
+   "ndcg10": 0.5,
+   "recall10": 1.0,
+   "recall30": 1.0,
+   "top5": [
+    "complete-works-of-shakespeare",
+    "shakespeare-quarterly",
+    "william-shakespeare",
+    "shakespeare-s-plays",
+    "macbeth"
+   ],
+   "ms": 3
+  },
+  {
+   "q": "Python",
+   "cat": "nav",
+   "rank": 3,
+   "rr10": 0.3333333333333333,
+   "ndcg10": 0.3631143808977028,
+   "recall10": 0.3333333333333333,
+   "recall30": 0.3333333333333333,
+   "top5": [
+    "python",
+    "python-software-foundation",
+    "python-programming-language",
+    "pypy",
+    "pandas-software"
+   ],
+   "ms": 3
+  },
+  {
+   "q": "Mercury",
+   "cat": "nav",
+   "rank": 2,
+   "rr10": 0.5,
+   "ndcg10": 0.3868528072345416,
+   "recall10": 0.5,
+   "recall30": 0.5,
+   "top5": [
+    "mercury",
+    "mercury-element",
+    "mercury-1",
+    "mercury-house-publishers",
+    "mercury-systems"
+   ],
+   "ms": 3
+  },
+  {
+   "q": "Roman Empire",
+   "cat": "nav",
+   "rank": 1,
+   "rr10": 1.0,
+   "ndcg10": 1.0,
+   "recall10": 1.0,
+   "recall30": 1.0,
+   "top5": [
+    "roman-empire",
+    "new-roman-empire",
+    "holy-roman-empire",
+    "byzantine-empire",
+    "ancient-rome"
+   ],
+   "ms": 3
+  },
+  {
+   "q": "jazz",
+   "cat": "nav",
+   "rank": 1,
+   "rr10": 1.0,
+   "ndcg10": 1.0,
+   "recall10": 1.0,
+   "recall30": 1.0,
+   "top5": [
+    "jazz",
+    "jazz-fusion",
+    "jazz-funk",
+    "jazz-piano",
+    "jazz-dance"
+   ],
+   "ms": 4
+  },
+  {
+   "q": "World War I",
+   "cat": "nav",
+   "rank": 1,
+   "rr10": 1.0,
+   "ndcg10": 1.0,
+   "recall10": 1.0,
+   "recall30": 1.0,
+   "top5": [
+    "world-war-i",
+    "world-war-ii",
+    "world-war",
+    "allies-of-world-war-i",
+    "world-war-iii"
+   ],
+   "ms": 3
+  },
+  {
+   "q": "Moon",
+   "cat": "nav",
+   "rank": 1,
+   "rr10": 1.0,
+   "ndcg10": 1.0,
+   "recall10": 1.0,
+   "recall30": 1.0,
+   "top5": [
+    "moon",
+    "sun-moon",
+    "type-moon",
+    "regular-moon",
+    "moon-seong-hyun"
+   ],
+   "ms": 3
+  },
+  {
+   "q": "Isaac Newton",
+   "cat": "nav",
+   "rank": 1,
+   "rr10": 1.0,
+   "ndcg10": 1.0,
+   "recall10": 1.0,
+   "recall30": 1.0,
+   "top5": [
+    "isaac-newton",
+    "isaac-newton-institute",
+    "isaac-newton-agriculturalist",
+    "isaac-newton-in-popular-culture",
+    "isaac-newton-watt"
+   ],
+   "ms": 3
+  },
+  {
+   "q": "Bitcoin",
+   "cat": "nav",
+   "rank": 1,
+   "rr10": 1.0,
+   "ndcg10": 1.0,
+   "recall10": 1.0,
+   "recall30": 1.0,
+   "top5": [
+    "bitcoin",
+    "bitcoin-cash",
+    "bitcoin-core",
+    "american-bitcoin",
+    "history-of-bitcoin"
+   ],
+   "ms": 3
+  },
+  {
+   "q": "Tokyo",
+   "cat": "nav",
+   "rank": 1,
+   "rr10": 1.0,
+   "ndcg10": 1.0,
+   "recall10": 1.0,
+   "recall30": 1.0,
+   "top5": [
+    "tokyo",
+    "hakozakicho-tokyo",
+    "yokohama",
+    "chuo-tokyo",
+    "tokyo-city"
+   ],
+   "ms": 3
+  },
+  {
+   "q": "evolution",
+   "cat": "nav",
+   "rank": 1,
+   "rr10": 1.0,
+   "ndcg10": 1.0,
+   "recall10": 1.0,
+   "recall30": 1.0,
+   "top5": [
+    "evolution",
+    "evolutionary-biology",
+    "evolutionary-developmental-biology",
+    "evolutionism",
+    "macroevolution"
+   ],
+   "ms": 3
+  },
+  {
+   "q": "quantum mechanics",
+   "cat": "nav",
+   "rank": 1,
+   "rr10": 1.0,
+   "ndcg10": 1.0,
+   "recall10": 1.0,
+   "recall30": 1.0,
+   "top5": [
+    "quantum-mechanics",
+    "introduction-to-quantum-mechanics-book",
+    "quantum-mechanics-book",
+    "matrix-mechanics",
+    "quantization-physics"
+   ],
+   "ms": 3
+  },
+  {
+   "q": "the Beatles",
+   "cat": "nav",
+   "rank": 1,
+   "rr10": 1.0,
+   "ndcg10": 1.0,
+   "recall10": 1.0,
+   "recall30": 1.0,
+   "top5": [
+    "the-beatles",
+    "the-beatles-timeline",
+    "the-beatles-no-1",
+    "global-beatles-day",
+    "4-by-the-beatles"
+   ],
+   "ms": 3
+  },
+  {
+   "q": "gravity",
+   "cat": "nav",
+   "rank": 1,
+   "rr10": 1.0,
+   "ndcg10": 1.0,
+   "recall10": 1.0,
+   "recall30": 1.0,
+   "top5": [
+    "gravity",
+    "acceleration-due-to-gravity",
+    "gravity-of-earth",
+    "standard-gravity",
+    "gravimetry"
+   ],
+   "ms": 3
+  },
+  {
+   "q": "Amazon River",
+   "cat": "nav",
+   "rank": 1,
+   "rr10": 1.0,
+   "ndcg10": 1.0,
+   "recall10": 1.0,
+   "recall30": 1.0,
+   "top5": [
+    "amazon-river",
+    "rio-negro-amazon",
+    "jurua-river",
+    "solimoes-river",
+    "source-of-the-amazon-river"
+   ],
+   "ms": 3
+  },
+  {
+   "q": "mitochondria",
+   "cat": "plural",
+   "rank": 1,
+   "rr10": 1.0,
+   "ndcg10": 1.0,
+   "recall10": 1.0,
+   "recall30": 1.0,
+   "top5": [
+    "mitochondrion",
+    "mitochondrial-fission",
+    "mitosome",
+    "proto-mitochondrion",
+    "mitochondrion-related-organelle"
+   ],
+   "ms": 4
+  },
+  {
+   "q": "bacteria",
+   "cat": "plural",
+   "rank": 1,
+   "rr10": 1.0,
+   "ndcg10": 1.0,
+   "recall10": 1.0,
+   "recall30": 1.0,
+   "top5": [
+    "bacteria",
+    "non-motile-bacteria",
+    "bacteriology",
+    "pathogenic-bacteria",
+    "salmonella"
+   ],
+   "ms": 4
+  },
+  {
+   "q": "vaccines",
+   "cat": "plural",
+   "rank": 1,
+   "rr10": 1.0,
+   "ndcg10": 1.0,
+   "recall10": 1.0,
+   "recall30": 1.0,
+   "top5": [
+    "vaccine",
+    "inactivated-vaccine",
+    "genetic-vaccine",
+    "vaccination",
+    "polio-vaccine"
+   ],
+   "ms": 5
+  },
+  {
+   "q": "volcanoes",
+   "cat": "plural",
+   "rank": 2,
+   "rr10": 0.5,
+   "ndcg10": 0.6309297535714575,
+   "recall10": 1.0,
+   "recall30": 1.0,
+   "top5": [
+    "stratovolcano",
+    "volcano",
+    "complex-volcano",
+    "submarine-volcano",
+    "active-volcano"
+   ],
+   "ms": 3
+  },
+  {
+   "q": "dinosaurs",
+   "cat": "plural",
+   "rank": 1,
+   "rr10": 1.0,
+   "ndcg10": 1.0,
+   "recall10": 1.0,
+   "recall30": 1.0,
+   "top5": [
+    "dinosaur",
+    "dinosaurs-alive",
+    "dinosaurs-pinnacle-products",
+    "ankylosauria",
+    "dinosauromorpha"
+   ],
+   "ms": 3
+  },
+  {
+   "q": "galaxies",
+   "cat": "plural",
+   "rank": 3,
+   "rr10": 0.3333333333333333,
+   "ndcg10": 0.5,
+   "recall10": 1.0,
+   "recall30": 1.0,
+   "top5": [
+    "irregular-galaxy",
+    "peculiar-galaxy",
+    "galaxy",
+    "galaxy-cluster",
+    "elliptical-galaxy"
+   ],
+   "ms": 3
+  },
+  {
+   "q": "enzymes",
+   "cat": "plural",
+   "rank": 1,
+   "rr10": 1.0,
+   "ndcg10": 1.0,
+   "recall10": 1.0,
+   "recall30": 1.0,
+   "top5": [
+    "enzyme",
+    "industrial-enzymes",
+    "enzyme-mimic",
+    "hydrolase",
+    "enzyme-catalysis"
+   ],
+   "ms": 3
+  },
+  {
+   "q": "viruses",
+   "cat": "plural",
+   "rank": 6,
+   "rr10": 0.16666666666666666,
+   "ndcg10": 0.3562071871080222,
+   "recall10": 1.0,
+   "recall30": 1.0,
+   "top5": [
+    "dna-virus",
+    "viral-disease",
+    "rna-virus",
+    "riboviria",
+    "introduction-to-viruses"
+   ],
+   "ms": 3
+  },
+  {
+   "q": "neurons",
+   "cat": "plural",
+   "rank": 1,
+   "rr10": 1.0,
+   "ndcg10": 1.0,
+   "recall10": 1.0,
+   "recall30": 1.0,
+   "top5": [
+    "neuron",
+    "motor-neuron",
+    "unipolar-neuron",
+    "interneuron",
+    "synapse"
+   ],
+   "ms": 3
+  },
+  {
+   "q": "criteria",
+   "cat": "plural",
+   "rank": 13,
+   "rr10": 0.0,
+   "ndcg10": 0.0,
+   "recall10": 0.0,
+   "recall30": 1.0,
+   "top5": [
+    "appropriate-use-criteria",
+    "source-selection-criteria",
+    "centor-criteria",
+    "manning-criteria",
+    "criteria-a-critical-review-of-the-arts"
+   ],
+   "ms": 3
+  },
+  {
+   "q": "USA",
+   "cat": "acronym",
+   "rank": 1,
+   "rr10": 1.0,
+   "ndcg10": 1.0,
+   "recall10": 1.0,
+   "recall30": 1.0,
+   "top5": [
+    "united-states",
+    "usa-network",
+    "u-s-state",
+    "surveyusa",
+    "operation-usa"
+   ],
+   "ms": 3
+  },
+  {
+   "q": "WWII",
+   "cat": "acronym",
+   "rank": 1,
+   "rr10": 1.0,
+   "ndcg10": 1.0,
+   "recall10": 1.0,
+   "recall30": 1.0,
+   "top5": [
+    "world-war-ii",
+    "allies-of-world-war-ii",
+    "european-theatre-of-world-war-ii",
+    "western-front-world-war-ii",
+    "1945"
+   ],
+   "ms": 3
+  },
+  {
+   "q": "NASA",
+   "cat": "acronym",
+   "rank": 1,
+   "rr10": 1.0,
+   "ndcg10": 1.0,
+   "recall10": 1.0,
+   "recall30": 1.0,
+   "top5": [
+    "nasa",
+    "administrator-of-nasa",
+    "nasa-headquarters",
+    "nasa-institute-for-advanced-concepts",
+    "nasa-astronaut-corps"
+   ],
+   "ms": 3
+  },
+  {
+   "q": "UK",
+   "cat": "acronym",
+   "rank": 2,
+   "rr10": 0.5,
+   "ndcg10": 0.6309297535714575,
+   "recall10": 1.0,
+   "recall30": 1.0,
+   "top5": [
+    "uk",
+    "united-kingdom",
+    "government-of-the-united-kingdom",
+    "universities-uk",
+    "united-kingdom-of-great-britain-and-ireland"
+   ],
+   "ms": 3
+  },
+  {
+   "q": "CPU",
+   "cat": "acronym",
+   "rank": 2,
+   "rr10": 0.5,
+   "ndcg10": 0.6309297535714575,
+   "recall10": 1.0,
+   "recall30": 1.0,
+   "top5": [
+    "cpu-card",
+    "central-processing-unit",
+    "microprocessor",
+    "multi-core-processor",
+    "processor-computing"
+   ],
+   "ms": 3
+  },
+  {
+   "q": "HTTP",
+   "cat": "acronym",
+   "rank": 1,
+   "rr10": 1.0,
+   "ndcg10": 1.0,
+   "recall10": 1.0,
+   "recall30": 1.0,
+   "top5": [
+    "http",
+    "https",
+    "http-2",
+    "http-3",
+    "http-speed-mobility"
+   ],
+   "ms": 3
+  },
+  {
+   "q": "AI",
+   "cat": "acronym",
+   "rank": 2,
+   "rr10": 0.5,
+   "ndcg10": 0.6309297535714575,
+   "recall10": 1.0,
+   "recall30": 1.0,
+   "top5": [
+    "ai",
+    "artificial-intelligence",
+    "artificial-general-intelligence",
+    "a-i-artificial-intelligence",
+    "openai"
+   ],
+   "ms": 3
+  },
+  {
+   "q": "GDP",
+   "cat": "acronym",
+   "rank": 1,
+   "rr10": 1.0,
+   "ndcg10": 1.0,
+   "recall10": 1.0,
+   "recall30": 1.0,
+   "top5": [
+    "gross-domestic-product",
+    "gross-regional-domestic-product",
+    "real-gross-domestic-product",
+    "gross-world-product",
+    "economy-of-the-united-states"
+   ],
+   "ms": 3
+  },
+  {
+   "q": "FBI",
+   "cat": "acronym",
+   "rank": 3,
+   "rr10": 0.3333333333333333,
+   "ndcg10": 0.5,
+   "recall10": 1.0,
+   "recall30": 1.0,
+   "top5": [
+    "fbi-franchise",
+    "fbi-police",
+    "federal-bureau-of-investigation",
+    "fbi-human-resources-branch",
+    "fbi-criminal-cyber-response-and-services-branch"
+   ],
+   "ms": 3
+  },
+  {
+   "q": "NATO",
+   "cat": "acronym",
+   "rank": 1,
+   "rr10": 1.0,
+   "ndcg10": 1.0,
+   "recall10": 1.0,
+   "recall30": 1.0,
+   "top5": [
+    "nato",
+    "permanent-mission-of-armenia-to-nato",
+    "united-states-mission-to-nato",
+    "secretary-general-of-nato",
+    "enlargement-of-nato"
+   ],
+   "ms": 3
+  },
+  {
+   "q": "CRISPR",
+   "cat": "acronym",
+   "rank": 1,
+   "rr10": 1.0,
+   "ndcg10": 1.0,
+   "recall10": 1.0,
+   "recall30": 1.0,
+   "top5": [
+    "crispr",
+    "crispr-gene-editing",
+    "crispr-interference",
+    "crispr-cas-tools",
+    "crispr-therapeutics"
+   ],
+   "ms": 3
+  },
+  {
+   "q": "LED",
+   "cat": "acronym",
+   "rank": 3,
+   "rr10": 0.3333333333333333,
+   "ndcg10": 0.5,
+   "recall10": 1.0,
+   "recall30": 1.0,
+   "top5": [
+    "led-film",
+    "led-controller",
+    "light-emitting-diode",
+    "smd-led",
+    "led-lamp"
+   ],
+   "ms": 1528
+  },
+  {
+   "q": "thermodinamics",
+   "cat": "typo",
+   "rank": 1,
+   "rr10": 1.0,
+   "ndcg10": 1.0,
+   "recall10": 1.0,
+   "recall30": 1.0,
+   "top5": [
+    "thermodynamics",
+    "chemical-thermodynamics",
+    "enthalpy",
+    "federal-university-of-abc",
+    "thermodynamic-free-energy"
+   ],
+   "ms": 43
+  },
+  {
+   "q": "photosynthisis",
+   "cat": "typo",
+   "rank": 1,
+   "rr10": 1.0,
+   "ndcg10": 1.0,
+   "recall10": 1.0,
+   "recall30": 1.0,
+   "top5": [
+    "photosynthesis",
+    "photosynthetic-reaction-centre",
+    "phototroph",
+    "photophosphorylation",
+    "anoxygenic-photosynthesis"
+   ],
+   "ms": 72
+  },
+  {
+   "q": "einstien",
+   "cat": "typo",
+   "rank": 1,
+   "rr10": 1.0,
+   "ndcg10": 1.0,
+   "recall10": 1.0,
+   "recall30": 1.0,
+   "top5": [
+    "albert-einstein",
+    "hans-albert-einstein",
+    "jurgen-ehlers",
+    "hiromi-ishikawa",
+    "izzy-einstein-and-moe-smith"
+   ],
+   "ms": 114
+  },
+  {
+   "q": "napolean",
+   "cat": "typo",
+   "rank": 1,
+   "rr10": 1.0,
+   "ndcg10": 1.0,
+   "recall10": 1.0,
+   "recall30": 1.0,
+   "top5": [
+    "napoleon",
+    "joseph-bonaparte",
+    "kingdom-of-naples-napoleonic",
+    "napoleonic-wars",
+    "napoleon-1955-film"
+   ],
+   "ms": 161
+  },
+  {
+   "q": "mitocondria",
+   "cat": "typo",
+   "rank": 1,
+   "rr10": 1.0,
+   "ndcg10": 1.0,
+   "recall10": 1.0,
+   "recall30": 1.0,
+   "top5": [
+    "mitochondrion",
+    "mitochondrial-disease",
+    "crista",
+    "mitochondrial-ribosome",
+    "mitosome"
+   ],
+   "ms": 78
+  },
+  {
+   "q": "shakespear",
+   "cat": "typo",
+   "rank": null,
+   "rr10": 0.0,
+   "ndcg10": 0.0,
+   "recall10": 0.0,
+   "recall30": 0.0,
+   "top5": [
+    "shakespear",
+    "john-shakespear-british-army-officer",
+    "william-shakespear-explorer",
+    "peter-shakespear",
+    "john-shakespear"
+   ],
+   "ms": 212
+  },
+  {
+   "q": "electromagnatism",
+   "cat": "typo",
+   "rank": 1,
+   "rr10": 1.0,
+   "ndcg10": 1.0,
+   "recall10": 1.0,
+   "recall30": 1.0,
+   "top5": [
+    "electromagnetism",
+    "electricity",
+    "magnetic-field",
+    "electromagnetic-induction",
+    "electromagnetic-field"
+   ],
+   "ms": 201
+  },
+  {
+   "q": "philosphy",
+   "cat": "typo",
+   "rank": 1,
+   "rr10": 1.0,
+   "ndcg10": 1.0,
+   "recall10": 1.0,
+   "recall30": 1.0,
+   "top5": [
+    "philosophy",
+    "chinese-philosophy",
+    "philosophy-of-logic",
+    "ketuanan-melayu",
+    "philosophical-anthropology"
+   ],
+   "ms": 326
+  },
+  {
+   "q": "chemestry",
+   "cat": "typo",
+   "rank": null,
+   "rr10": 0.0,
+   "ndcg10": 0.0,
+   "recall10": 0.0,
+   "recall30": 0.0,
+   "top5": [
+    "chemist",
+    "analytical-chemistry",
+    "computational-chemistry",
+    "forensic-chemistry",
+    "chemistry-education"
+   ],
+   "ms": 187
+  },
+  {
+   "q": "renaissence",
+   "cat": "typo",
+   "rank": 1,
+   "rr10": 1.0,
+   "ndcg10": 1.0,
+   "recall10": 1.0,
+   "recall30": 1.0,
+   "top5": [
+    "renaissance",
+    "renaissance-fair",
+    "renaixenca",
+    "english-renaissance",
+    "carolingian-renaissance"
+   ],
+   "ms": 268
+  },
+  {
+   "q": "how do vaccines work",
+   "cat": "question",
+   "rank": 1,
+   "rr10": 1.0,
+   "ndcg10": 0.7895959410076381,
+   "recall10": 0.6666666666666666,
+   "recall30": 0.6666666666666666,
+   "top5": [
+    "vaccination",
+    "vaccine",
+    "edible-vaccine",
+    "immunization",
+    "dna-vaccine"
+   ],
+   "ms": 3246
+  },
+  {
+   "q": "why is the sky blue",
+   "cat": "question",
+   "rank": 7,
+   "rr10": 0.14285714285714285,
+   "ndcg10": 0.20438239758848614,
+   "recall10": 0.5,
+   "recall30": 1.0,
+   "top5": [
+    "blue",
+    "sky-blue",
+    "sky",
+    "cerulean",
+    "azure-color"
+   ],
+   "ms": 18808
+  },
+  {
+   "q": "what causes earthquakes",
+   "cat": "question",
+   "rank": 1,
+   "rr10": 1.0,
+   "ndcg10": 0.7871546029909718,
+   "recall10": 0.5,
+   "recall30": 0.5,
+   "top5": [
+    "earthquake",
+    "induced-seismicity",
+    "earthquake-rupture",
+    "megathrust-earthquake",
+    "fault-geology"
+   ],
+   "ms": 1427
+  },
+  {
+   "q": "how does photosynthesis work",
+   "cat": "question",
+   "rank": 3,
+   "rr10": 0.3333333333333333,
+   "ndcg10": 0.5,
+   "recall10": 1.0,
+   "recall30": 1.0,
+   "top5": [
+    "c4-carbon-fixation",
+    "artificial-photosynthesis",
+    "photosynthesis",
+    "chloroplast",
+    "melvin-calvin"
+   ],
+   "ms": 1452
+  },
+  {
+   "q": "who invented the telephone",
+   "cat": "question",
+   "rank": 1,
+   "rr10": 1.0,
+   "ndcg10": 0.7225895059733694,
+   "recall10": 0.6666666666666666,
+   "recall30": 0.6666666666666666,
+   "top5": [
+    "invention-of-the-telephone",
+    "francis-blake-inventor",
+    "tivadar-puskas",
+    "robert-g-brown",
+    "hanna-hammarstrom"
+   ],
+   "ms": 5466
+  },
+  {
+   "q": "what is the speed of light",
+   "cat": "question",
+   "rank": 2,
+   "rr10": 0.5,
+   "ndcg10": 0.6309297535714575,
+   "recall10": 1.0,
+   "recall30": 1.0,
+   "top5": [
+    "one-way-speed-of-light",
+    "speed-of-light",
+    "that-s-what-i-like-bruno-mars-song",
+    "light-year",
+    "speed-of-sound"
+   ],
+   "ms": 6974
+  },
+  {
+   "q": "how do airplanes fly",
+   "cat": "question",
+   "rank": 3,
+   "rr10": 0.3333333333333333,
+   "ndcg10": 0.14433083962070967,
+   "recall10": 0.3333333333333333,
+   "recall30": 0.3333333333333333,
+   "top5": [
+    "aircraft",
+    "airplane",
+    "flight",
+    "fixed-wing-aircraft",
+    "biplane"
+   ],
+   "ms": 971
+  },
+  {
+   "q": "what is inflation",
+   "cat": "question",
+   "rank": 6,
+   "rr10": 0.16666666666666666,
+   "ndcg10": 0.3562071871080222,
+   "recall10": 1.0,
+   "recall30": 1.0,
+   "top5": [
+    "disinflation",
+    "monetary-inflation",
+    "inflation-targeting",
+    "demand-pull-inflation",
+    "inertial-inflation"
+   ],
+   "ms": 1452
+  },
+  {
+   "q": "how does the heart pump blood",
+   "cat": "question",
+   "rank": 1,
+   "rr10": 1.0,
+   "ndcg10": 0.7871546029909718,
+   "recall10": 0.5,
+   "recall30": 0.5,
+   "top5": [
+    "heart",
+    "atrium-heart",
+    "heart-valve",
+    "skeletal-muscle-pump",
+    "cardiac-physiology"
+   ],
+   "ms": 28317
+  },
+  {
+   "q": "what killed the dinosaurs",
+   "cat": "question",
+   "rank": 2,
+   "rr10": 0.5,
+   "ndcg10": 0.4966392596877323,
+   "recall10": 0.5,
+   "recall30": 0.5,
+   "top5": [
+    "dinosaur",
+    "cretaceous-paleogene-extinction-event",
+    "permian-triassic-extinction-event",
+    "alvarez-hypothesis",
+    "walter-alvarez"
+   ],
+   "ms": 2570
+  },
+  {
+   "q": "how do batteries work",
+   "cat": "question",
+   "rank": 1,
+   "rr10": 1.0,
+   "ndcg10": 1.0,
+   "recall10": 1.0,
+   "recall30": 1.0,
+   "top5": [
+    "electric-battery",
+    "lemon-battery",
+    "rechargeable-battery",
+    "biobattery",
+    "primary-battery"
+   ],
+   "ms": 1078
+  },
+  {
+   "q": "when did the roman empire fall",
+   "cat": "question",
+   "rank": 1,
+   "rr10": 1.0,
+   "ndcg10": 0.8996052605611106,
+   "recall10": 1.0,
+   "recall30": 1.0,
+   "top5": [
+    "fall-of-the-western-roman-empire",
+    "the-history-of-the-decline-and-fall-of-the-roman-empire",
+    "historiography-of-the-fall-of-the-western-roman-empire",
+    "dissolution-of-the-holy-roman-empire",
+    "western-roman-empire"
+   ],
+   "ms": 9494
+  },
+  {
+   "q": "transformer neural network",
+   "cat": "tech",
+   "rank": 1,
+   "rr10": 1.0,
+   "ndcg10": 0.7452525342261976,
+   "recall10": 0.3333333333333333,
+   "recall30": 0.3333333333333333,
+   "top5": [
+    "transformer-deep-learning",
+    "11983619",
+    "12033075",
+    "generative-pre-trained-transformer",
+    "vision-transformer"
+   ],
+   "ms": 1439
+  },
+  {
+   "q": "rust programming language",
+   "cat": "tech",
+   "rank": 1,
+   "rr10": 1.0,
+   "ndcg10": 1.0,
+   "recall10": 1.0,
+   "recall30": 1.0,
+   "top5": [
+    "rust-programming-language",
+    "rust-for-linux",
+    "rust-syntax",
+    "project-verona",
+    "ruby-programming-language"
+   ],
+   "ms": 1530
+  },
+  {
+   "q": "convolutional neural network",
+   "cat": "tech",
+   "rank": 1,
+   "rr10": 1.0,
+   "ndcg10": 1.0,
+   "recall10": 1.0,
+   "recall30": 1.0,
+   "top5": [
+    "convolutional-neural-network",
+    "convolutional-layer",
+    "convolutional-deep-belief-network",
+    "region-based-convolutional-neural-networks",
+    "convolutional-sparse-coding"
+   ],
+   "ms": 270
+  },
+  {
+   "q": "public key cryptography",
+   "cat": "tech",
+   "rank": 1,
+   "rr10": 1.0,
+   "ndcg10": 1.0,
+   "recall10": 1.0,
+   "recall30": 1.0,
+   "top5": [
+    "public-key-cryptography",
+    "public-key-certificate",
+    "public-key-infrastructure",
+    "public-key-fingerprint",
+    "identity-based-cryptography"
+   ],
+   "ms": 2383
+  },
+  {
+   "q": "TCP/IP",
+   "cat": "tech",
+   "rank": 3,
+   "rr10": 0.3333333333333333,
+   "ndcg10": 0.5388668879616774,
+   "recall10": 1.0,
+   "recall30": 1.0,
+   "top5": [
+    "tcp-ip-illustrated",
+    "t-tcp",
+    "internet-protocol-suite",
+    "transmission-control-protocol",
+    "john-romkey"
+   ],
+   "ms": 414
+  },
+  {
+   "q": "gradient descent",
+   "cat": "tech",
+   "rank": 1,
+   "rr10": 1.0,
+   "ndcg10": 1.0,
+   "recall10": 1.0,
+   "recall30": 1.0,
+   "top5": [
+    "gradient-descent",
+    "stochastic-gradient-descent",
+    "gradient-method",
+    "mirror-descent",
+    "descent-direction"
+   ],
+   "ms": 393
+  },
+  {
+   "q": "fast fourier transform",
+   "cat": "tech",
+   "rank": 1,
+   "rr10": 1.0,
+   "ndcg10": 1.0,
+   "recall10": 1.0,
+   "recall30": 1.0,
+   "top5": [
+    "fast-fourier-transform",
+    "fast-wavelet-transform",
+    "fastest-fourier-transform-in-the-west",
+    "6938064",
+    "11568523"
+   ],
+   "ms": 550
+  },
+  {
+   "q": "garbage collection computer science",
+   "cat": "tech",
+   "rank": 1,
+   "rr10": 1.0,
+   "ndcg10": 1.0,
+   "recall10": 1.0,
+   "recall30": 1.0,
+   "top5": [
+    "garbage-collection-computer-science",
+    "garbage-computer-science",
+    "hardware-assisted-garbage-collection",
+    "collection",
+    "boehm-garbage-collector"
+   ],
+   "ms": 2586
+  },
+  {
+   "q": "hash table",
+   "cat": "tech",
+   "rank": 1,
+   "rr10": 1.0,
+   "ndcg10": 1.0,
+   "recall10": 1.0,
+   "recall30": 1.0,
+   "top5": [
+    "hash-table",
+    "hash-function",
+    "hash-list",
+    "hash-consing",
+    "hash-function-security-summary"
+   ],
+   "ms": 715
+  },
+  {
+   "q": "PID controller",
+   "cat": "tech",
+   "rank": 1,
+   "rr10": 1.0,
+   "ndcg10": 1.0,
+   "recall10": 1.0,
+   "recall30": 1.0,
+   "top5": [
+    "proportional-integral-derivative-controller",
+    "pid",
+    "4903192",
+    "lqr-based-improved-discrete-pid-controller-design-via-optimum-selection-of-weigh",
+    "pid-parameters-optimization-by-using-genetic-algorithm"
+   ],
+   "ms": 512
+  },
+  {
+   "q": "lithium ion battery",
+   "cat": "tech",
+   "rank": 1,
+   "rr10": 1.0,
+   "ndcg10": 1.0,
+   "recall10": 1.0,
+   "recall30": 1.0,
+   "top5": [
+    "lithium-ion-battery",
+    "lithium-battery",
+    "nickel-lithium-battery",
+    "aqueous-lithium-ion-battery",
+    "lithium-polymer-battery"
+   ],
+   "ms": 648
+  },
+  {
+   "q": "quicksort",
+   "cat": "tech",
+   "rank": 1,
+   "rr10": 1.0,
+   "ndcg10": 1.0,
+   "recall10": 1.0,
+   "recall30": 1.0,
+   "top5": [
+    "quicksort",
+    "multi-key-quicksort",
+    "heapsort",
+    "quickselect",
+    "merge-sort"
+   ],
+   "ms": 336
+  },
+  {
+   "q": "attention is all you need",
+   "cat": "paper",
+   "rank": 1,
+   "rr10": 1.0,
+   "ndcg10": 0.9173194127129571,
+   "recall10": 0.5,
+   "recall30": 0.5,
+   "top5": [
+    "attention-is-all-you-need",
+    "all-you-need-is",
+    "all-you-need",
+    "attention-doja-cat-song",
+    "attention-machine-learning"
+   ],
+   "ms": 8055
+  },
+  {
+   "q": "a mathematical theory of communication",
+   "cat": "paper",
+   "rank": 1,
+   "rr10": 1.0,
+   "ndcg10": 1.0,
+   "recall10": 1.0,
+   "recall30": 1.0,
+   "top5": [
+    "a-mathematical-theory-of-communication",
+    "communication-theory-of-secrecy-systems",
+    "ocw-6-441-syllabus",
+    "information-theory",
+    "claude-shannon"
+   ],
+   "ms": 15113
+  },
+  {
+   "q": "generative adversarial network for generating images patent",
+   "cat": "paper",
+   "rank": 1,
+   "rr10": 1.0,
+   "ndcg10": 1.0,
+   "recall10": 1.0,
+   "recall30": 1.0,
+   "top5": [
+    "12141700",
+    "halftone",
+    "11379722",
+    "11869057",
+    "12266161"
+   ],
+   "ms": 12362
+  },
+  {
+   "q": "training generative adversarial networks",
+   "cat": "paper",
+   "rank": 1,
+   "rr10": 1.0,
+   "ndcg10": 0.9073218002554915,
+   "recall10": 1.0,
+   "recall30": 1.0,
+   "top5": [
+    "11636345",
+    "10810460",
+    "11651205",
+    "11995805",
+    "11710300"
+   ],
+   "ms": 722
+  },
+  {
+   "q": "neuro pid controller",
+   "cat": "paper",
+   "rank": 13,
+   "rr10": 0.0,
+   "ndcg10": 0.0,
+   "recall10": 0.0,
+   "recall30": 1.0,
+   "top5": [
+    "control-theory",
+    "proportional-integral-derivative-controller",
+    "fuzzy-control-system",
+    "machine-learning-control",
+    "00571dcd73551b6d2d2ce406fc8b04bcc38a4865"
+   ],
+   "ms": 127
+  },
+  {
+   "q": "improving adam stochastic optimizer",
+   "cat": "paper",
+   "rank": 1,
+   "rr10": 1.0,
+   "ndcg10": 1.0,
+   "recall10": 1.0,
+   "recall30": 1.0,
+   "top5": [
+    "2403-13704v2",
+    "deep-backward-stochastic-differential-equation-method",
+    "w3174851698",
+    "9189455",
+    "generative-adversarial-network"
+   ],
+   "ms": 323
+  },
+  {
+   "q": "TRACE transformer-based lossless compressor",
+   "cat": "paper",
+   "rank": 1,
+   "rr10": 1.0,
+   "ndcg10": 1.0,
+   "recall10": 1.0,
+   "recall30": 1.0,
+   "top5": [
+    "w4224314722",
+    "lossless-transform-audio-compression",
+    "11342933",
+    "7613761",
+    "a-coder-decoder-model-for-use-in-lossless-data-compression"
+   ],
+   "ms": 2240
+  },
+  {
+   "q": "transformer failure diagnosis deep learning",
+   "cat": "paper",
+   "rank": 1,
+   "rr10": 1.0,
+   "ndcg10": 1.0,
+   "recall10": 1.0,
+   "recall30": 1.0,
+   "top5": [
+    "12131247",
+    "11619682",
+    "w4403417265",
+    "history-of-artificial-intelligence",
+    "w4390603764"
+   ],
+   "ms": 1066
+  },
+  {
+   "q": "dissolved gas analysis power transformer fault diagnosis",
+   "cat": "paper",
+   "rank": 1,
+   "rr10": 1.0,
+   "ndcg10": 0.8935773014954859,
+   "recall10": 1.0,
+   "recall30": 1.0,
+   "top5": [
+    "w4403021903",
+    "9535134",
+    "w2148714802",
+    "w2508629077",
+    "10782360"
+   ],
+   "ms": 1949
+  }
+ ],
+ "commit": "f54a629"
+}

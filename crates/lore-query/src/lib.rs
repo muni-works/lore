@@ -579,6 +579,19 @@ impl Lore {
         out
     }
 
+    /// Whether `q` names an article: its slug, a redirect, or a singular form exists.
+    fn names_article(&self, q: &str) -> Result<bool> {
+        let cands = self.pin_candidates(q);
+        self.with_db(|db| {
+            for c in &cands {
+                if slug_exists(db, c)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        })
+    }
+
     /// For a slug with no article: the article a redirect or singular form
     /// names, if one exists.
     pub fn canonical_slug(&self, slug: &str) -> Result<Option<String>> {
@@ -855,6 +868,17 @@ impl Lore {
     /// and one keyword pass (the shallower FTS lists are prefixes of the deepest).
     fn search_with(&self, q: &str, depths: &[(usize, usize)]) -> Result<Vec<SearchResults>> {
         let deepest = depths.iter().map(|d| d.0).max().unwrap_or(0);
+        // keyword side sees a what/how question stripped to its topic when that names an
+        // article ("what is inflation" -> Inflation, "what are mitochondria" via the plural);
+        // a partial strip ("heart pump blood") pulls it toward narrow titles, so that stays
+        // whole, as does a title that reads like a question ("What Is Life?"). The embedding
+        // always gets the full question.
+        let full = q;
+        let mut kq = keyword_form(q);
+        if kq != full && (self.names_article(full)? || !self.names_article(&kq)?) {
+            kq = full.to_string();
+        }
+        let q = kq.as_str();
         let cands = self.pin_candidates(q);
         let fts = self.with_db(|db| fts_search_pinned(db, q, deepest, &cands))?;
         let cut = |n: usize| fts.iter().take(n).cloned().collect::<Vec<_>>();
@@ -878,7 +902,7 @@ impl Lore {
         let Some(index) = sem.current() else {
             return fts_only();
         };
-        let qv = match sem.embedder.embed_query(q) {
+        let qv = match sem.embedder.embed_query(full) {
             Ok(v) => v,
             Err(e) => {
                 tracing::warn!("query embedding failed, FTS only: {e:#}");
@@ -1060,6 +1084,49 @@ impl Lore {
 // ------------------------------------------------------------------
 
 /// Turn free text into a safe FTS5 query: every token quoted, implicit AND.
+/// The keyword form of a question: "how does photosynthesis work" → "photosynthesis",
+/// "what is the speed of light" → "speed of light". The question word, a following
+/// auxiliary, articles and a trailing "work"-style verb would otherwise all have to
+/// match in FTS (tokens are ANDed) and the exact-slug pin could never fire. Non-questions,
+/// and questions that would strip to nothing, come back unchanged. Embeddings keep the
+/// full question.
+pub fn keyword_form(q: &str) -> String {
+    // "what is X" / "how does X work" ask about X itself; why/who/when/where ask about
+    // something else ("why is the sky blue" is not Sky Blue), so they stay whole
+    const WH: &[&str] = &["what", "how"];
+    const AUX: &[&str] = &[
+        "is", "are", "was", "were", "do", "does", "did", "can", "could", "should", "would", "will",
+    ];
+    const ARTICLES: &[&str] = &["the", "a", "an"];
+    const TAIL: &[&str] = &["work", "works", "function", "happen", "mean"];
+    let toks: Vec<&str> = q.trim().trim_end_matches('?').split_whitespace().collect();
+    let lower = |t: &str| t.to_lowercase();
+    if toks.len() < 3 || !WH.contains(&lower(toks[0]).as_str()) {
+        return q.to_string();
+    }
+    let mut rest = &toks[1..];
+    if rest.first().is_some_and(|t| AUX.contains(&lower(t).as_str())) {
+        rest = &rest[1..];
+    }
+    if rest.len() > 1 && rest.last().is_some_and(|t| TAIL.contains(&lower(t).as_str())) {
+        rest = &rest[..rest.len() - 1];
+    }
+    let kept: Vec<&str> = rest.iter().copied().filter(|t| !ARTICLES.contains(&lower(t).as_str())).collect();
+    if kept.is_empty() {
+        return q.to_string();
+    }
+    kept.join(" ")
+}
+
+fn slug_exists(db: &LoreDb, slug: &str) -> Result<bool> {
+    Ok(db
+        .conn()
+        .prepare_cached("SELECT 1 FROM articles WHERE slug = ?1")?
+        .query_row(params![slug], |_| Ok(()))
+        .optional()?
+        .is_some())
+}
+
 pub fn fts_query(q: &str) -> Option<String> {
     let toks: Vec<String> = q
         .split(|c: char| !c.is_alphanumeric())

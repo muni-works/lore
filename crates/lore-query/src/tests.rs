@@ -485,3 +485,19 @@ fn images_read_in_order_and_missing_is_empty() {
     assert!(fixture().with_images(&q).images("entropy").unwrap().is_empty());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn keyword_form_strips_question_scaffolding() {
+    assert_eq!(keyword_form("how does photosynthesis work"), "photosynthesis");
+    assert_eq!(keyword_form("What is the speed of light?"), "speed of light");
+    assert_eq!(keyword_form("what is inflation"), "inflation");
+    assert_eq!(keyword_form("how do airplanes fly"), "airplanes fly");
+    // why/who/when/where ask about something other than the topic: whole
+    assert_eq!(keyword_form("why is the sky blue"), "why is the sky blue");
+    assert_eq!(keyword_form("who invented the telephone"), "who invented the telephone");
+    // not questions, or nothing left: unchanged
+    assert_eq!(keyword_form("the who"), "the who");
+    assert_eq!(keyword_form("how the west was won"), "west was won");
+    assert_eq!(keyword_form("what is the"), "what is the");
+    assert_eq!(keyword_form("black hole"), "black hole");
+}
