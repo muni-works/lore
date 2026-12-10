@@ -18,6 +18,7 @@ pub mod redpajama_arxiv;
 pub mod s2orc;
 pub mod stackexchange;
 pub mod thingiverse;
+pub mod wikilinks;
 pub mod wikipedia;
 
 /// Statistics returned by a collector run.

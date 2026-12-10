@@ -137,6 +137,23 @@ enum Command {
     },
     /// Show corpus statistics.
     Stats,
+    /// Recover wikilinks from the Wikipedia dump into a separate links.db.
+    /// Reads lore.db read-only; never touches article bodies. Restartable from
+    /// scratch: builds `<out>.tmp` and renames it only after a complete pass.
+    LinksBuild {
+        /// MediaWiki XML dump (.xml or .xml.bz2; bz2 is piped through lbzip2).
+        #[arg(long, default_value = "~/.gaia/corpus/enwiki-latest-pages-articles.xml.bz2")]
+        dump: String,
+        /// Output SQLite file.
+        #[arg(long, default_value = "data/links.db")]
+        out: String,
+        /// lbzip2 decompression threads.
+        #[arg(long, default_value = "12")]
+        threads: usize,
+        /// Stop after this many pages (dry run; output is left as <out>.tmp).
+        #[arg(long)]
+        limit_pages: Option<u64>,
+    },
     /// Manage background jobs.
     Jobs {
         #[command(subcommand)]
@@ -309,6 +326,9 @@ fn main() -> anyhow::Result<()> {
     match cli.command {
         // Fast commands — always foreground
         Command::Stats => cmd_stats(&cli.db),
+        Command::LinksBuild { dump, out, threads, limit_pages } => {
+            cmd_links_build(&cli.db, &dump, &out, threads, limit_pages)
+        }
         Command::Filter { action } => cmd_filter(&cli.db, action),
         Command::Export { format, output, min_quality, stages, bpe, sources, licenses, val_frac, split_files, pairs, limit } => {
             let opts = export::ExportOpts {
@@ -1130,5 +1150,54 @@ fn cmd_publish(db_path: &str, output: &str) -> anyhow::Result<()> {
         "published {} articles ({} bytes) to {output}",
         stats.articles, stats.bytes
     );
+    Ok(())
+}
+
+fn cmd_links_build(db: &str, dump: &str, out: &str, threads: usize, limit_pages: Option<u64>) -> anyhow::Result<()> {
+    use std::io::BufReader;
+    use std::process::{Command as Proc, Stdio};
+    let dump = match dump.strip_prefix("~/") {
+        Some(rest) => format!("{}/{rest}", std::env::var("HOME")?),
+        None => dump.to_string(),
+    };
+    let out = std::path::PathBuf::from(out);
+    let t0 = std::time::Instant::now();
+    eprintln!("loading wikipedia titles from {db} (read-only)");
+    let titles = lore_collect::wikilinks::load_titles(db)?;
+    eprintln!("  {} titles", titles.len());
+
+    let mut child = None;
+    let reader: Box<dyn std::io::BufRead> = if dump.ends_with(".bz2") {
+        let mut c = Proc::new("lbzip2")
+            .args(["-dc", "-n", &threads.to_string(), &dump])
+            .stdout(Stdio::piped())
+            .spawn()?;
+        let so = c.stdout.take().expect("piped stdout");
+        child = Some(c);
+        Box::new(BufReader::with_capacity(8 << 20, so))
+    } else {
+        Box::new(BufReader::with_capacity(8 << 20, std::fs::File::open(&dump)?))
+    };
+    let st = lore_collect::wikilinks::build_links(reader, &titles, &out, limit_pages)?;
+    let dec_ok = match child.as_mut() {
+        Some(c) => {
+            if limit_pages.is_some() {
+                let _ = c.kill();
+            }
+            c.wait().map(|s| s.success()).unwrap_or(false)
+        }
+        None => true,
+    };
+    eprintln!("{st:#?}");
+    eprintln!("runtime: {:.1} min", t0.elapsed().as_secs_f64() / 60.0);
+    let tmp = out.with_extension("db.tmp");
+    if limit_pages.is_some() {
+        eprintln!("dry run: left at {}", tmp.display());
+        return Ok(());
+    }
+    anyhow::ensure!(st.complete && dec_ok, "incomplete pass (complete={}, lbzip2 ok={dec_ok}); not installing", st.complete);
+    lore_collect::wikilinks::install(&out)?;
+    let size = std::fs::metadata(&out)?.len();
+    eprintln!("wrote {} ({:.1} MB)", out.display(), size as f64 / 1e6);
     Ok(())
 }

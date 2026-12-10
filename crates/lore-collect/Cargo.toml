@@ -18,3 +18,4 @@ serde_json = { workspace = true }
 quick-xml = "0.37"
 flate2 = { workspace = true }
 zstd = "0.13"
+rusqlite = { workspace = true }

@@ -190,3 +190,81 @@ fn id_titles_read_from_body() {
     let r = lore.related("1984").unwrap();
     assert_eq!(r.items[0].1, "LIGO and gravitational waves");
 }
+
+fn links_fixture() -> (Lore, std::path::PathBuf) {
+    let dir = std::env::temp_dir().join(format!("lore-q-links-{}-{}", std::process::id(), rand_u64()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("links.db");
+    let c = rusqlite::Connection::open(&path).unwrap();
+    c.execute_batch(
+        "CREATE TABLE links (src TEXT NOT NULL, ord INTEGER NOT NULL, anchor TEXT NOT NULL, dst TEXT NOT NULL,
+                             PRIMARY KEY (src, ord)) WITHOUT ROWID;
+         CREATE INDEX links_dst ON links (dst, src);
+         INSERT INTO links VALUES ('entropy', 5, 'temperature', 'temperature'),
+                                  ('entropy', 1, 'heat', 'heat'),
+                                  ('heat', 0, 'entropy', 'entropy'),
+                                  ('heat', 3, 'Entropy', 'entropy'),
+                                  ('temperature', 2, 'entropy', 'entropy');
+         CREATE TABLE refs (src TEXT NOT NULL, ord INTEGER NOT NULL, name TEXT, title TEXT, url TEXT, author TEXT,
+                            date TEXT, work TEXT, text TEXT NOT NULL, PRIMARY KEY (src, ord)) WITHOUT ROWID;
+         INSERT INTO refs VALUES ('entropy', 1, NULL, NULL, NULL, NULL, NULL, NULL, 'Plain note.'),
+                                 ('entropy', 0, 'w', 'General properties', 'https://doi.org/x', 'Wehrl, A.', '1978', 'RMP',
+                                  'Wehrl, A. 1978. General properties. RMP');
+         CREATE TABLE page_meta (slug TEXT PRIMARY KEY, image TEXT, infobox INTEGER NOT NULL) WITHOUT ROWID;
+         INSERT INTO page_meta VALUES ('entropy', 'Ice.jpg', 1);
+         CREATE TABLE categories (src TEXT NOT NULL, ord INTEGER NOT NULL, name TEXT NOT NULL, PRIMARY KEY (src, ord)) WITHOUT ROWID;
+         INSERT INTO categories VALUES ('entropy', 1, 'State functions'), ('entropy', 0, 'Thermodynamics');
+         CREATE TABLE sections (src TEXT NOT NULL, ord INTEGER NOT NULL, level INTEGER NOT NULL, title TEXT NOT NULL, PRIMARY KEY (src, ord)) WITHOUT ROWID;
+         INSERT INTO sections VALUES ('entropy', 0, 2, 'History'), ('entropy', 1, 3, 'Clausius');",
+    )
+    .unwrap();
+    drop(c);
+    (fixture().with_links(&path), dir)
+}
+
+#[test]
+fn wikilinks_in_order() {
+    let (l, dir) = links_fixture();
+    assert!(l.links_enabled());
+    let want = vec![("heat".to_string(), "heat".to_string()), ("temperature".into(), "temperature".into())];
+    assert_eq!(l.links("entropy").unwrap(), want);
+    // Derived versions resolve to the original's links.
+    assert_eq!(l.links("entropy-intro").unwrap(), want);
+    assert!(l.links("nope").unwrap().is_empty());
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn backlinks_dedup_and_limit() {
+    let (l, dir) = links_fixture();
+    let (items, total) = l.backlinks("entropy", 10).unwrap();
+    assert_eq!(total, 2);
+    assert_eq!(items, vec![("heat".to_string(), "Heat".to_string()), ("temperature".into(), "Temperature".into())]);
+    let (items, total) = l.backlinks("entropy-expert", 1).unwrap();
+    assert_eq!((items.len(), total), (1, 2));
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn links_missing_file_is_empty() {
+    let l = fixture().with_links(std::path::Path::new("/nonexistent/links.db"));
+    assert!(!l.links_enabled());
+    assert!(l.links("entropy").unwrap().is_empty());
+    assert_eq!(l.backlinks("entropy", 5).unwrap(), (vec![], 0));
+}
+
+#[test]
+fn refs_meta_and_missing_tables() {
+    let (l, dir) = links_fixture();
+    let r = l.refs("entropy-intro").unwrap();
+    assert_eq!(r.len(), 2);
+    assert_eq!(r[0].author.as_deref(), Some("Wehrl, A."));
+    assert_eq!(r[1].text, "Plain note.");
+    assert_eq!(l.page_meta("entropy").unwrap(), Some(PageMeta { image: Some("Ice.jpg".into()), infobox: true }));
+    assert_eq!(l.page_meta("heat").unwrap(), None);
+    assert_eq!(l.categories("entropy-expert").unwrap(), vec!["Thermodynamics".to_string(), "State functions".into()]);
+    assert_eq!(l.sections("entropy").unwrap(), vec![(2, "History".to_string()), (3, "Clausius".into())]);
+    // ext_links table absent in this fixture: empty, not an error.
+    assert!(l.external_links("entropy").unwrap().is_empty());
+    std::fs::remove_dir_all(dir).ok();
+}

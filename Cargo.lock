@@ -1367,6 +1367,7 @@ dependencies = [
  "lore-db",
  "quick-xml",
  "reqwest",
+ "rusqlite",
  "serde",
  "serde_json",
  "slug",
