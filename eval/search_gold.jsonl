@@ -1,0 +1,87 @@
+{"q": "Napoleon", "cat": "nav", "rel": {"napoleon": 3}}
+{"q": "DNA", "cat": "nav", "rel": {"dna": 3}}
+{"q": "entropy", "cat": "nav", "rel": {"entropy": 3}}
+{"q": "black hole", "cat": "nav", "rel": {"black-hole": 3}}
+{"q": "Albert Einstein", "cat": "nav", "rel": {"albert-einstein": 3}}
+{"q": "photosynthesis", "cat": "nav", "rel": {"photosynthesis": 3}}
+{"q": "Paris", "cat": "nav", "rel": {"paris": 3}}
+{"q": "Shakespeare", "cat": "nav", "rel": {"william-shakespeare": 3}}
+{"q": "Python", "cat": "nav", "rel": {"python-programming-language": 2, "python-genus": 1, "pythonidae": 1}}
+{"q": "Mercury", "cat": "nav", "rel": {"mercury-planet": 2, "mercury-element": 2}}
+{"q": "Roman Empire", "cat": "nav", "rel": {"roman-empire": 3}}
+{"q": "jazz", "cat": "nav", "rel": {"jazz": 3}}
+{"q": "World War I", "cat": "nav", "rel": {"world-war-i": 3}}
+{"q": "Moon", "cat": "nav", "rel": {"moon": 3}}
+{"q": "Isaac Newton", "cat": "nav", "rel": {"isaac-newton": 3}}
+{"q": "Bitcoin", "cat": "nav", "rel": {"bitcoin": 3}}
+{"q": "Tokyo", "cat": "nav", "rel": {"tokyo": 3}}
+{"q": "evolution", "cat": "nav", "rel": {"evolution": 3}}
+{"q": "quantum mechanics", "cat": "nav", "rel": {"quantum-mechanics": 3}}
+{"q": "the Beatles", "cat": "nav", "rel": {"the-beatles": 3}}
+{"q": "gravity", "cat": "nav", "rel": {"gravity": 3}}
+{"q": "Amazon River", "cat": "nav", "rel": {"amazon-river": 3}}
+{"q": "mitochondria", "cat": "plural", "rel": {"mitochondrion": 3}}
+{"q": "bacteria", "cat": "plural", "rel": {"bacteria": 3}}
+{"q": "vaccines", "cat": "plural", "rel": {"vaccine": 3}}
+{"q": "volcanoes", "cat": "plural", "rel": {"volcano": 3}}
+{"q": "dinosaurs", "cat": "plural", "rel": {"dinosaur": 3}}
+{"q": "galaxies", "cat": "plural", "rel": {"galaxy": 3}}
+{"q": "enzymes", "cat": "plural", "rel": {"enzyme": 3}}
+{"q": "viruses", "cat": "plural", "rel": {"virus": 3}}
+{"q": "neurons", "cat": "plural", "rel": {"neuron": 3}}
+{"q": "criteria", "cat": "plural", "rel": {"criterion": 2}}
+{"q": "USA", "cat": "acronym", "rel": {"united-states": 3}}
+{"q": "WWII", "cat": "acronym", "rel": {"world-war-ii": 3}}
+{"q": "NASA", "cat": "acronym", "rel": {"nasa": 3}}
+{"q": "UK", "cat": "acronym", "rel": {"united-kingdom": 3}}
+{"q": "CPU", "cat": "acronym", "rel": {"central-processing-unit": 3}}
+{"q": "HTTP", "cat": "acronym", "rel": {"http": 3}}
+{"q": "AI", "cat": "acronym", "rel": {"artificial-intelligence": 3}}
+{"q": "GDP", "cat": "acronym", "rel": {"gross-domestic-product": 3}}
+{"q": "FBI", "cat": "acronym", "rel": {"federal-bureau-of-investigation": 3}}
+{"q": "NATO", "cat": "acronym", "rel": {"nato": 3}}
+{"q": "CRISPR", "cat": "acronym", "rel": {"crispr": 3}}
+{"q": "LED", "cat": "acronym", "rel": {"light-emitting-diode": 3}}
+{"q": "thermodinamics", "cat": "typo", "rel": {"thermodynamics": 3}}
+{"q": "photosynthisis", "cat": "typo", "rel": {"photosynthesis": 3}}
+{"q": "einstien", "cat": "typo", "rel": {"albert-einstein": 3}}
+{"q": "napolean", "cat": "typo", "rel": {"napoleon": 3}}
+{"q": "mitocondria", "cat": "typo", "rel": {"mitochondrion": 3}}
+{"q": "shakespear", "cat": "typo", "rel": {"william-shakespeare": 3}}
+{"q": "electromagnatism", "cat": "typo", "rel": {"electromagnetism": 3}}
+{"q": "philosphy", "cat": "typo", "rel": {"philosophy": 3}}
+{"q": "chemestry", "cat": "typo", "rel": {"chemistry": 3}}
+{"q": "renaissence", "cat": "typo", "rel": {"renaissance": 3}}
+{"q": "how do vaccines work", "cat": "question", "rel": {"vaccine": 3, "vaccination": 2, "immune-system": 1}}
+{"q": "why is the sky blue", "cat": "question", "rel": {"rayleigh-scattering": 3, "diffuse-sky-radiation": 3}}
+{"q": "what causes earthquakes", "cat": "question", "rel": {"earthquake": 3, "plate-tectonics": 2}}
+{"q": "how does photosynthesis work", "cat": "question", "rel": {"photosynthesis": 3}}
+{"q": "who invented the telephone", "cat": "question", "rel": {"alexander-graham-bell": 3, "telephone": 2, "invention-of-the-telephone": 3}}
+{"q": "what is the speed of light", "cat": "question", "rel": {"speed-of-light": 3}}
+{"q": "how do airplanes fly", "cat": "question", "rel": {"lift-force": 3, "flight": 2, "aerodynamics": 2}}
+{"q": "what is inflation", "cat": "question", "rel": {"inflation": 3}}
+{"q": "how does the heart pump blood", "cat": "question", "rel": {"heart": 3, "circulatory-system": 2}}
+{"q": "what killed the dinosaurs", "cat": "question", "rel": {"cretaceous-paleogene-extinction-event": 3, "chicxulub-crater": 2}}
+{"q": "how do batteries work", "cat": "question", "rel": {"electric-battery": 3}}
+{"q": "when did the roman empire fall", "cat": "question", "rel": {"fall-of-the-western-roman-empire": 3, "roman-empire": 2}}
+{"q": "transformer neural network", "cat": "tech", "rel": {"transformer-deep-learning": 3, "attention-is-all-you-need": 2, "attention-machine-learning": 1}}
+{"q": "rust programming language", "cat": "tech", "rel": {"rust-programming-language": 3}}
+{"q": "convolutional neural network", "cat": "tech", "rel": {"convolutional-neural-network": 3}}
+{"q": "public key cryptography", "cat": "tech", "rel": {"public-key-cryptography": 3}}
+{"q": "TCP/IP", "cat": "tech", "rel": {"internet-protocol-suite": 3, "transmission-control-protocol": 2}}
+{"q": "gradient descent", "cat": "tech", "rel": {"gradient-descent": 3}}
+{"q": "fast fourier transform", "cat": "tech", "rel": {"fast-fourier-transform": 3}}
+{"q": "garbage collection computer science", "cat": "tech", "rel": {"garbage-collection-computer-science": 3}}
+{"q": "hash table", "cat": "tech", "rel": {"hash-table": 3}}
+{"q": "PID controller", "cat": "tech", "rel": {"proportional-integral-derivative-controller": 3}}
+{"q": "lithium ion battery", "cat": "tech", "rel": {"lithium-ion-battery": 3}}
+{"q": "quicksort", "cat": "tech", "rel": {"quicksort": 3}}
+{"q": "attention is all you need", "cat": "paper", "rel": {"attention-is-all-you-need": 3, "transformer-deep-learning": 1}}
+{"q": "a mathematical theory of communication", "cat": "paper", "rel": {"a-mathematical-theory-of-communication": 3}}
+{"q": "generative adversarial network for generating images patent", "cat": "paper", "rel": {"12141700": 3}}
+{"q": "training generative adversarial networks", "cat": "paper", "rel": {"11636345": 3, "generative-adversarial-network": 2}}
+{"q": "neuro pid controller", "cat": "paper", "rel": {"5396415": 3}}
+{"q": "improving adam stochastic optimizer", "cat": "paper", "rel": {"2403-13704v2": 3}}
+{"q": "TRACE transformer-based lossless compressor", "cat": "paper", "rel": {"w4224314722": 3}}
+{"q": "transformer failure diagnosis deep learning", "cat": "paper", "rel": {"12131247": 3}}
+{"q": "dissolved gas analysis power transformer fault diagnosis", "cat": "paper", "rel": {"w4403021903": 3, "dissolved-gas-analysis": 2}}

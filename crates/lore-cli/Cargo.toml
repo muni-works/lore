@@ -8,6 +8,7 @@ name = "lore"
 path = "src/main.rs"
 
 [dependencies]
+rusqlite = { workspace = true }
 lore-core = { workspace = true }
 lore-db = { workspace = true }
 lore-collect = { workspace = true }
@@ -32,4 +33,3 @@ gaia-tokenizer = { path = "../../../gaia/crates/gaia-tokenizer" }
 rayon = "1"
 
 [dev-dependencies]
-rusqlite = { workspace = true }
