@@ -18,6 +18,7 @@ use tower_http::{compression::CompressionLayer, trace::TraceLayer};
 
 const CSS: &str = include_str!("../assets/style.css");
 const JS: &str = include_str!("../assets/app.js");
+const NAV_JS: &str = include_str!("../assets/atlas-nav.js");
 const FAVICON: &str = include_str!("../assets/favicon.svg");
 
 /// IBM Plex Sans/Mono and Source Serif 4 (SIL OFL 1.1), static instances subset to latin
@@ -153,10 +154,12 @@ pub async fn serve(db_path: String, port: u16) -> Result<()> {
         .route("/api/atlas/peek", get(atlas_peek_handler))
         .route("/api/peek/{slug}", get(link_peek_handler))
         .route("/api/atlas/near", get(atlas_near_handler))
+        .route("/api/atlas/around", get(atlas_around_handler))
         .route("/atlas/open", get(atlas_open_handler))
         .route("/healthz", get(|| async { "ok" }))
         .route("/static/style.css", get(|| async { asset(CSS, "text/css; charset=utf-8") }))
         .route("/static/app.js", get(|| async { asset(JS, "text/javascript; charset=utf-8") }))
+        .route("/static/atlas-nav.js", get(|| async { asset(NAV_JS, "text/javascript; charset=utf-8") }))
         .route("/favicon.svg", get(|| async { asset(FAVICON, "image/svg+xml") }))
         .route("/static/fonts/{name}", get(font_handler))
         .layer(CompressionLayer::new())
@@ -265,6 +268,7 @@ fn page(title: &str, total: u64, q: &str, home: bool, main: &str) -> Html<String
 <link rel="preload" href="/static/fonts/source-serif-400.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="/static/style.css?v={v}">
 <script src="/static/app.js?v={v}" defer></script>
+<script src="/static/atlas-nav.js?v={v}" defer></script>
 </head>
 <body>
 <header class="top"><div class="top-in">
@@ -749,8 +753,27 @@ fn round3(p: [f32; 3]) -> [f64; 3] {
 /// to, as `[x, y, z, title, slug]`. Empty when there is no atlas or the article is not on it.
 fn article_map(s: &AppState, base: &str, title: &str) -> Result<String> {
     let Some(atlas) = &s.atlas else { return Ok(String::new()) };
-    let Some(id) = rowid_of(s, base)? else { return Ok(String::new()) };
-    let Some(me) = atlas.position(id) else { return Ok(String::new()) };
+    let Some(data) = article_map_data(s, base, title)? else { return Ok(String::new()) };
+    let data = json_blob(&data);
+    Ok(format!(
+        r#"<section class="amap-wrap">
+<h2 class="amap-h">On the map <span class="amap-views" hidden><button type="button" data-view="map">map</button><button type="button" data-view="ring" title="Neighbours by true similarity: nearer the centre is closer in meaning">ring</button></span><span><i class="k-near"></i>nearest in meaning <i class="k-link"></i>linked from here</span></h2>
+<noscript><style>.amap-wrap {{ display: none; }}</style></noscript>
+<div class="atlas amap" id="atlas" data-built="{built}" data-mode="article" hidden>
+<canvas role="img" aria-label="This article on the map, with its nearest articles and links"></canvas>
+<script type="application/json" class="atlas-data">{data}</script>
+</div>
+</section>"#,
+        built = atlas.built_at,
+    ))
+}
+
+/// The article's map data, `{self, near, links}`; None when it is not on the map. Also served
+/// by `/api/atlas/around` so walk mode can hop without loading the page.
+fn article_map_data(s: &AppState, base: &str, title: &str) -> Result<Option<serde_json::Value>> {
+    let Some(atlas) = &s.atlas else { return Ok(None) };
+    let Some(id) = rowid_of(s, base)? else { return Ok(None) };
+    let Some(me) = atlas.position(id) else { return Ok(None) };
     // the last field is the true cosine similarity to the article, for the ring view
     let dot = |p: [f32; 3], t: &str, slug: &str, r: u32| {
         let [x, y, z] = round3(p);
@@ -793,18 +816,7 @@ fn article_map(s: &AppState, base: &str, title: &str) -> Result<String> {
         }
         Ok((near, out))
     })?;
-    let data = json_blob(&serde_json::json!({ "self": dot(me, title, base, id), "near": near, "links": links }));
-    Ok(format!(
-        r#"<section class="amap-wrap">
-<h2 class="amap-h">On the map <span class="amap-views" hidden><button type="button" data-view="map">map</button><button type="button" data-view="ring" title="Neighbours by true similarity: nearer the centre is closer in meaning">ring</button></span><span><i class="k-near"></i>nearest in meaning <i class="k-link"></i>linked from here</span></h2>
-<noscript><style>.amap-wrap {{ display: none; }}</style></noscript>
-<div class="atlas amap" id="atlas" data-built="{built}" data-mode="article" hidden>
-<canvas role="img" aria-label="This article on the map, with its nearest articles and links"></canvas>
-<script type="application/json" class="atlas-data">{data}</script>
-</div>
-</section>"#,
-        built = atlas.built_at,
-    ))
+    Ok(Some(serde_json::json!({ "self": dot(me, title, base, id), "near": near, "links": links })))
 }
 
 /// Why a related article is related, as the row says it.
@@ -1590,6 +1602,29 @@ async fn atlas_near_handler(State(state): State<Arc<AppState>>, Query(q): Query<
     .await;
     match near {
         Ok(n) => ([(header::CACHE_CONTROL, "public, max-age=3600")], Json(n)).into_response(),
+        Err(e) => err500(e),
+    }
+}
+
+/// An article's place and surroundings, `{self, near, links}` as on its page, for walk mode.
+async fn atlas_around_handler(State(state): State<Arc<AppState>>, Query(q): Query<SlugQuery>) -> Response {
+    let data = blocking(&state, move |s| {
+        let base = s.levels.base(&q.slug).to_string();
+        let row: Option<(String, String)> = s.with_db(|db| {
+            Ok(rusqlite::OptionalExtension::optional(db.conn().query_row(
+                "SELECT title, substr(body, 1, 200) FROM articles WHERE slug = ?1",
+                [&base],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            ))?)
+        })?;
+        let Some((t, body)) = row else { return Ok(None) };
+        let t = named(&t, &base, &body);
+        article_map_data(s, &base, clean_title(&t))
+    })
+    .await;
+    match data {
+        Ok(Some(d)) => ([(header::CACHE_CONTROL, "public, max-age=3600")], Json(d)).into_response(),
+        Ok(None) => StatusCode::NOT_FOUND.into_response(),
         Err(e) => err500(e),
     }
 }

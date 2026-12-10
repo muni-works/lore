@@ -661,10 +661,15 @@
         put(flame, q[0], q[1], "-50%,-50%");
         put(tag, q[0], q[1], q[0] > w * 0.6 ? "calc(-100% - 10px),-50%" : "10px,-50%");
       }
+      // anything another module lays on top (walk mode, the reading trail)
+      if (o.overlay) { g.globalAlpha = 1; o.overlay(g, project, d, w, h); g.globalAlpha = 1; g.fillStyle = line; g.strokeStyle = line; }
     };
     // ---- the dot under the pointer, or the hit a list points at ----
     let ring = null;
     const htag = el("a", "atlas-tag"); htag.hidden = true;
+    // a dot opened: another module (walk mode) may take it instead of the page following it
+    const go = (t) => { if (!o.onPick || !o.onPick(t)) location.href = t.href; };
+    htag.addEventListener("click", (e) => { if (ring && o.onPick && o.onPick(ring)) e.preventDefault(); });
     const lightHit = (t) => {
       if (t === ring) return;
       ring = t; dirty = true;
@@ -818,10 +823,10 @@
       const was = drag; drag = null; atlas.classList.remove("turning", "panning");
       if (!was || was.moved || was.pan || e.type !== "pointerup") return;
       const [x, y] = local(e);
-      if (was.tagged) { location.href = was.tagged.href; return; }
+      if (was.tagged) { go(was.tagged); return; }
       const hk = lit ? hitAt(e) : null;
-      if (hk && e.pointerType === "mouse") { location.href = hk.href; return; }
-      if (hk) { unaim(); if (ring === hk) location.href = hk.href; else lightHit(hk); return; }   // by touch: name it first; the name opens it
+      if (hk && e.pointerType === "mouse") { go(hk); return; }
+      if (hk) { unaim(); if (ring === hk) go(hk); else lightHit(hk); return; }   // by touch: name it first; the name opens it
       if (e.pointerType !== "mouse") { point(nearest(e), true); return; }
       // a second click soon after, near the first, is a double click: zoom in there
       if (lastClick && e.timeStamp - lastClick.t < 280 && Math.hypot(x - lastClick.x, y - lastClick.y) < 8) {
@@ -894,6 +899,12 @@
       setCenter(p) { center = p || null; dirty = true; },
       focus(k) { lightHit(hits[k] || null); },
       fit, reset,
+      // for modules built on the map (atlas-nav.js)
+      ringDot(t) { lightHit(t || null); },
+      open() { if (shut()) expand(); },
+      redraw() { dirty = true; },
+      project: (p) => project(...p),
+      el: atlas,
     };
   };
 
@@ -1013,14 +1024,17 @@
   // ---- the atlas on each page ----
   const atlasData = (root) => { try { return JSON.parse($("script.atlas-data", root)?.textContent || "{}"); } catch { return {}; } };
   const dotsOf = (list) => (list || []).map(([x, y, z, title, slug, cos]) => ({ p: [x, y, z], title, href: slug ? "/article/" + encodeURIComponent(slug) : "", cos }));
+  // modules built on the map (atlas-nav.js) hear about it here; they draw through root.onAtlasDraw
+  const overlayOf = (root) => (...a) => root.onAtlasDraw?.(...a);
+  const ready = (root, detail) => { root.atlas = detail; root.dispatchEvent(new CustomEvent("atlas-ready", { detail, bubbles: true })); };
   const bootAtlas = async (root) => {
     const mode = root.dataset.mode || "landing";
-    if (mode === "landing") { await createAtlas(root); return; }
+    if (mode === "landing") { const api = await createAtlas(root, { overlay: overlayOf(root) }); if (api) ready(root, { api, mode }); return; }
     if (mode === "search") {
       let rows = $$(".hit[data-pos]");
       if (!rows.length) return;
       const light = (k) => rows.forEach((r, j) => r.classList.toggle("lit", j === k));
-      const api = await createAtlas(root, { mode, compact: true, onHover: light });
+      const api = await createAtlas(root, { mode, compact: true, onHover: light, overlay: overlayOf(root) });
       if (!api) return;
       root.parentElement.classList.add("with-map");
       // rows (from the first page, or appended by "load more") become hits on the map
@@ -1037,12 +1051,13 @@
       };
       sync(); api.setNeighbours(dotsOf(atlasData(root).near)); api.fit();
       root.addEventListener("hits-added", sync);
+      ready(root, { api, mode });
       return;
     }
     if (mode === "article") {
       const d = atlasData(root);
       if (!d.self) return;
-      const api = await createAtlas(root, { mode, compact: true });
+      const api = await createAtlas(root, { mode, compact: true, overlay: overlayOf(root), onPick: (t) => !!root.onAtlasPick?.(t) });
       if (!api) return;
       const [me] = dotsOf([d.self]);
       const near = dotsOf(d.near), links = dotsOf(d.links);
@@ -1050,9 +1065,10 @@
       // map | ring, remembered
       const views = $(".amap-views", root.closest(".amap-wrap") || document);
       const ring = ringView(root, me, near, links);
-      if (!views || !ring) return;
+      if (!views || !ring) { ready(root, { api, mode, data: d, show: () => {} }); return; }
       views.hidden = false;
       const show = (view) => {
+        if (view === "ring" && root.classList.contains("walking")) view = "map";   // walk lives on the map
         root.classList.toggle("ringed", view === "ring");
         $$("button", views).forEach((b) => b.classList.toggle("on", b.dataset.view === view));
         try { localStorage.setItem("atlasView", view); } catch {}
@@ -1061,6 +1077,8 @@
       views.addEventListener("click", (e) => { const b = e.target.closest("button"); if (b) show(b.dataset.view); });
       let pref = "map"; try { pref = localStorage.getItem("atlasView") || "map"; } catch {}
       show(pref);
+      ready(root, { api, mode, data: d, show });
+      return;
     }
   };
   const atlasEl = $("#atlas");

@@ -406,3 +406,35 @@ a.chip:hover { color: var(--fg); border-color: var(--bd); }
 }
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; scroll-behavior: auto !important; } }
 @media print { .top, .side, .keys, .levels, .lpeek { display: none; } }
+
+/* ---- atlas as navigation (atlas-nav.js): walk mode, the reading trail, near here and unread ---- */
+.anav { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; margin: 10px 0 0; font: 12px var(--mono); color: var(--mu); }
+.anav button, .anav-wbar button { font: inherit; color: var(--mu); background: var(--bg); border: 1px solid var(--bm); padding: 3px 10px; cursor: pointer; }
+.anav button:hover, .anav-wbar button:hover:not(:disabled) { color: var(--fg); border-color: var(--bd); }
+.anav button.on { color: var(--bg); background: var(--ac); border-color: var(--ac); }
+.anav button.off { border-style: dashed; }
+.anav button:focus-visible, .anav-wbar button:focus-visible { outline: 2px solid var(--ac); outline-offset: 2px; }
+.anav-note { margin-left: auto; font-size: 11px; }
+.anav-unread h3 { margin: 22px 0 6px; font: 600 13px var(--sans); }
+.anav-unread ol { list-style: none; margin: 0; padding: 0; columns: 2 16rem; column-gap: 24px; }
+.anav-unread li { display: flex; gap: 8px; align-items: baseline; break-inside: avoid; padding: 2px 0; font: 14px/1.4 var(--sans); }
+.anav-unread a { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.anav-cos { font: 11px var(--mono); color: var(--mu); }
+.anav-wbar { position: absolute; z-index: 4; left: 12px; right: 12px; top: 12px; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font: 12px var(--mono); color: var(--mu); pointer-events: none; }
+.anav-wbar[hidden] { display: none; }
+.anav-wbar > * { pointer-events: auto; }
+.anav-wbar button:disabled { opacity: .4; cursor: default; }
+.anav-wtitle, .anav-wsel { max-width: 15rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; background: var(--bg); padding: 3px 8px; border: 1px solid var(--bm); }
+.anav-wtitle { color: var(--fg); text-decoration: none; font-weight: 500; }
+.anav-wtitle::after { content: " ↗"; color: var(--mu); }
+.anav-wsel { color: var(--ac); }
+.anav-sep { background: var(--bg); padding: 0 2px; }
+.atlas.walking { outline: 1px solid var(--ac); outline-offset: -1px; }
+@media (max-width: 899px) {
+  .anav, .anav-unread { padding: 0 16px; }
+  .amap:not(.open) .anav-wbar { display: none; }
+  .amap.walking .atlas-zoom { display: none; }
+  .amap.open .anav-wbar { top: auto; bottom: calc(14px + env(safe-area-inset-bottom)); }
+  .anav-wbar button { padding: 8px 12px; }
+  .anav-wtitle, .anav-wsel { max-width: 42vw; padding: 8px; }
+}
