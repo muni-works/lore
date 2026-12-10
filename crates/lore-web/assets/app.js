@@ -408,14 +408,18 @@
     // name that would overlap one already down waits
     const NREG = meta.labels.length;
     const labels = meta.labels.map(([name, x, y, z], i) => {
-      const e = el("span", "atlas-label"); e.textContent = name;
+      const e = el("span", "atlas-label lv0"); e.textContent = name;
       e.style.setProperty("--sw", `var(--atlas-${(i % PAL) + 1})`);
-      return { e, p: [x, y, z], level: 0, rank: i };
+      return { e, p: [x, y, z], level: 0, rank: i, size: 1e6 };
     });
-    (meta.places || []).slice().sort((p, q) => p[4] - q[4] || q[5] - p[5]).forEach(([name, x, y, z, level], i) => {
-      const e = el("span", "atlas-label place"); e.textContent = name;
-      labels.push({ e, p: [x, y, z], level, rank: NREG + i });
+    (meta.places || []).slice().sort((p, q) => p[4] - q[4] || q[5] - p[5]).forEach(([name, x, y, z, level, size], i) => {
+      const e = el("span", `atlas-label place lv${Math.min(level, 4)}`); e.textContent = name;
+      labels.push({ e, p: [x, y, z], level, rank: NREG + i, size: size || 1 });
     });
+    // within a level, bigger clusters get bigger type
+    { const BASE = small ? [11.5, 10.5, 10, 10, 10] : [13, 12, 11.5, 10.5, 10], lo = [], hi = [];
+      for (const l of labels) { const v = Math.log2(l.size + 2), k = Math.min(l.level, 4); lo[k] = Math.min(lo[k] ?? v, v); hi[k] = Math.max(hi[k] ?? v, v); }
+      for (const l of labels) { const k = Math.min(l.level, 4), t = hi[k] > lo[k] ? (Math.log2(l.size + 2) - lo[k]) / (hi[k] - lo[k]) : 0.5; l.e.style.fontSize = (BASE[k] * (0.9 + 0.22 * t)).toFixed(1) + "px"; } }
     // on a lit map only the few names that hold the most dots stay, as quiet context; the hits
     // carry their own names
     const allLabels = labels.slice();
@@ -438,7 +442,7 @@
         e.addEventListener("click", (ev) => ev.preventDefault());   // opened on release, so a drag from a tag still orbits
         return e; });
     };
-    var sized = false;   // label sizes, measured once they are on the page
+    var sized = false, hud = null;   // label sizes, measured once they are on the page
     const flame = el("span", "atlas-flame"), tag = el("a", "atlas-tag"), peek = el("a", "atlas-peek");
     peek.hidden = true;
     const home = mode === "landing" && atlas.dataset.pos
@@ -494,7 +498,19 @@
       for (let j = 0; j < 3; j++) tt[j] = Math.max(-1.2, Math.min(1.2, tt[j] + d[j]));
       if (still) tgt.splice(0, 3, ...tt);
     };
+    // fly-to: eased in log zoom, rising out a little on the way when the trip is long
+    let flight = null, spin = null;
+    const land = () => { if (flight) { flight = null; tz = z; tt.splice(0, 3, ...tgt); } spin = null; };
+    const fly = (nz, nt) => {
+      spin = null;
+      if (still) { tz = z = nz; tt.splice(0, 3, ...nt); tgt.splice(0, 3, ...nt); dirty = true; return; }
+      const d = Math.hypot(nt[0] - tgt[0], nt[1] - tgt[1], nt[2] - tgt[2]);
+      flight = { t0: performance.now(), a: tgt.slice(), b: nt.slice(), l0: Math.log2(z), l1: Math.log2(nz),
+        dur: 650 + Math.min(650, d * 900), bump: Math.min(1.6, d * Math.min(z, nz) * 1.1) };
+      tz = nz; tt.splice(0, 3, ...nt); dirty = true;
+    };
     const zoomAt = (x, y, f) => {
+      land();
       const nz = Math.max(1, Math.min(24, tz * f)), S = base * tz;
       // keep the spot under the pointer where it is
       const k = 1 - tz / nz;
@@ -503,7 +519,7 @@
       if (still) { z = tz; tgt.splice(0, 3, ...tt); }
       unaim();
     };
-    const reset = () => { tz = 1; tt.fill(0); if (still) { z = 1; tgt.fill(0); } };
+    const reset = () => fly(1, [0, 0, 0]);
     // send the camera to the dots: centred on the centre or their median, sized to the nearer 80%
     // of them so a stray dot far off does not pull the view wide
     const fit = () => {
@@ -512,17 +528,14 @@
       const med = center || [0, 1, 2].map((j) => { const v = pts.map((h) => h.p[j]).sort((a, b) => a - b); return v[v.length >> 1]; });
       const ds = pts.map((h) => Math.hypot(h.p[0] - med[0], h.p[1] - med[1], h.p[2] - med[2])).sort((a, b) => a - b);
       const r = Math.max(0.05 * reach, ds[Math.min(ds.length - 1, Math.floor(ds.length * (center ? 0.6 : 0.8)))]);
-      tz = Math.max(1, Math.min(24, (0.9 * reach) / r));
-      for (let j = 0; j < 3; j++) tt[j] = Math.max(-1.2, Math.min(1.2, med[j]));
-      if (still) { z = tz; tgt.splice(0, 3, ...tt); }
-      dirty = true;
+      fly(Math.max(1, Math.min(24, (0.9 * reach) / r)), med.map((v) => Math.max(-1.2, Math.min(1.2, v))));
     };
 
     // ---- the GPU side: positions and regions go up once; each frame only the camera changes ----
     const shader = (type, src) => { const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s); return s; };
     const prog = gl.createProgram();
     gl.attachShader(prog, shader(gl.VERTEX_SHADER, `
-      attribute vec3 p; attribute float r;
+      attribute vec3 p; attribute float r; attribute float den; uniform float fade, cov;
       uniform vec4 rot; uniform vec3 tgt; uniform vec2 view; uniform float S, size, focus;
       uniform vec2 wgt; uniform vec3 pal[8]; uniform vec3 mu; uniform float dim;
       varying vec4 col;
@@ -537,20 +550,35 @@
         int ri = int(mod(r, 8.0));
         vec3 c = mu;
         for (int i = 0; i < 8; i++) if (i == ri) c = pal[i];
-        float a = Z > 0.0 ? wgt.x : wgt.y;
+        // crowded ground draws each point fainter, sparse ground a little stronger: structure, not a wash
+        float a = (Z > 0.0 ? wgt.x : wgt.y) * clamp(pow(max(den, 0.05), -0.8), 0.06, 1.8) * fade * cov;
         if (!lit) { c = mu; a *= 0.3; }
         c = mix(c, mu, 1.0 - dim); a *= dim;
         col = vec4(c * a, a);
       }`));
     gl.attachShader(prog, shader(gl.FRAGMENT_SHADER, `precision mediump float; varying vec4 col; void main() { gl_FragColor = col; }`));
     gl.linkProgram(prog); gl.useProgram(prog);
-    const U = {}; for (const n of ["rot", "tgt", "view", "S", "size", "focus", "wgt", "pal", "mu", "dim"]) U[n] = gl.getUniformLocation(prog, n);
+    const U = {}; for (const n of ["rot", "tgt", "view", "S", "size", "focus", "wgt", "pal", "mu", "dim", "fade", "cov"]) U[n] = gl.getUniformLocation(prog, n);
     const attr = (name, data, n) => {
       const b = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, b); gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
       const l = gl.getAttribLocation(prog, name); gl.enableVertexAttribArray(l); gl.vertexAttribPointer(l, n, gl.FLOAT, false, 0, 0);
       return b;
     };
     const bP = attr("p", P, 3), bR = attr("r", Float32Array.from(REG), 1);
+    // local density: points per cell of a coarse grid, against the mean of occupied cells
+    const G = 32, DEN = new Float32Array(cap).fill(1); let gridC = null, gridMean = 1;
+    const cell = (o) => { const f = (v) => Math.max(0, Math.min(G - 1, Math.floor((v + 1) * 0.5 * G))); return (f(P[o]) * G + f(P[o + 1])) * G + f(P[o + 2]); };
+    const bD = attr("den", DEN, 1);
+    const regrid = (n) => {
+      gridC = new Uint32Array(G * G * G); for (let i = 0; i < n; i++) gridC[cell(i * 3)]++;
+      let occ = 0; for (const c of gridC) if (c) occ++; gridMean = n / Math.max(1, occ);
+    };
+    const density = (a, b) => {
+      if (!gridC || b <= a) return;
+      for (let i = a; i < b; i++) DEN[i] = gridC[cell(i * 3)] / gridMean;
+      gl.bindBuffer(gl.ARRAY_BUFFER, bD); gl.bufferSubData(gl.ARRAY_BUFFER, a * 4, DEN.subarray(a, b));
+    };
+    regrid(got); density(0, got);
     // the rest of the overview, block by block, with a quiet progress note until it is all in
     const loadNote = el("span", "atlas-load");
     const showProg = () => { loadNote.hidden = got >= m; loadNote.textContent = `loading map ${Math.round((100 * got) / m)}%`; };
@@ -564,10 +592,13 @@
             gl.bindBuffer(gl.ARRAY_BUFFER, bR); gl.bufferSubData(gl.ARRAY_BUFFER, a * 4, Float32Array.from(REG.subarray(a, a + k)));
           }
           if (!blocks.length) break;
+          for (const [a, k] of blocks) density(a, a + k);
           budget = Math.max(budget, got); projected = -1; dirty = true; showProg();
         }
       } catch {}
-      loadNote.hidden = true;
+      // the whole overview is in: a finer census of where points crowd
+      regrid(got); density(0, got); for (let s = 0; s < SLOTS; s++) if (slots[s].n) density(m + s * LEAF, m + s * LEAF + slots[s].n);
+      loadNote.hidden = true; dirty = true;
     })();
     // ---- detail tiles: when zoomed in, the tiles near the view are fetched into free slots ----
     if (meta.tiles) fetch("/api/atlas/tiles" + v).then((r) => r.json()).then((t) => { tiles = t; dirty = true; }).catch(() => {});
@@ -591,7 +622,7 @@
         P.set(q, a * 3); const rg = new Uint8Array(b, n0 * 10, n); REG.set(rg, a);
         gl.bindBuffer(gl.ARRAY_BUFFER, bP); gl.bufferSubData(gl.ARRAY_BUFFER, a * 12, q);
         gl.bindBuffer(gl.ARRAY_BUFFER, bR); gl.bufferSubData(gl.ARRAY_BUFFER, a * 4, Float32Array.from(rg));
-        sl.n = n; projected = -1; dirty = true; wantKey = "";
+        sl.n = n; sl.at = performance.now(); density(a, a + n); projected = -1; dirty = true; wantKey = "";
       }).catch(() => { if (sl.t === t) sl.t = -1; }).finally(() => { inflight--; dirty = true; });
     };
     const wantTiles = () => {
@@ -649,10 +680,10 @@
     const frame = (now) => {
       requestAnimationFrame(frame);
       if (!benching && (!seen || document.hidden)) return;
-      const moving = Math.abs(tz - z) > 0.002 * tz || tt.some((v, j) => Math.abs(v - tgt[j]) > 0.0005 / tz);
+      const moving = !!flight || !!spin || Math.abs(tz - z) > 0.002 * tz || tt.some((v, j) => Math.abs(v - tgt[j]) > 0.0005 / tz);
       const zoomed = tz > 1.001;
       // hold still while a point is being read, a region is focused, or the map is zoomed
-      const turning = !lit && !still && !drag && aim < 0 && focus < 0 && !zoomed;
+      const turning = !lit && !still && !drag && aim < 0 && focus < 0 && !zoomed && !hold;
       const gliding = cur && target && Math.abs(cur[0] - target.p[0]) + Math.abs(cur[1] - target.p[1]) + Math.abs(cur[2] - target.p[2]) > 1e-4;
       const nw = atlas.clientWidth, nh = atlas.clientHeight;
       // a still map is not drawn again until something changes
@@ -670,12 +701,25 @@
         else if (ema < 15 && budget < got) budget = Math.min(got, Math.ceil(budget * 1.1));
       } else if (!busy && budget < got) { budget = got; dirty = true; }
       if (nw !== w || nh !== h) {
-        w = nw; h = nh; cv.width = top.width = w; cv.height = top.height = h;   // one canvas pixel per CSS pixel
+        w = nw; h = nh; cv.width = top.width = w; cv.height = top.height = h; hud = null;   // one canvas pixel per CSS pixel
         gl.viewport(0, 0, w, h);
         // fill the height; the near side swells with perspective, so leave it room
         base = Math.min(w * 0.5, h * 0.58) / reach;
       }
-      if (moving) { const e = 0.25; z += (tz - z) * e; for (let j = 0; j < 3; j++) tgt[j] += (tt[j] - tgt[j]) * e; }
+      // a released drag keeps going and slows; wheel and buttons ease in log zoom at any frame rate
+      if (spin) {
+        const s = Math.min(dt, 50);
+        if (spin.pu !== undefined) move(spin.pu * s, spin.pv * s);
+        else { ry += spin.vry * s; rx = Math.max(-1.5, Math.min(1.5, rx + spin.vrx * s)); }
+        const k = Math.exp(-s / 280); for (const key in spin) spin[key] *= k;
+        if (Object.values(spin).every((v) => Math.abs(v) < 3e-5)) spin = null;
+      }
+      if (flight) {
+        const t = Math.min(1, (now - flight.t0) / flight.dur), e = t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
+        z = Math.max(0.8, Math.pow(2, flight.l0 + (flight.l1 - flight.l0) * e - flight.bump * Math.sin(Math.PI * e)));
+        for (let j = 0; j < 3; j++) tgt[j] = flight.a[j] + (flight.b[j] - flight.a[j]) * e;
+        if (t >= 1) { flight = null; z = tz; tgt.splice(0, 3, ...tt); }
+      } else if (moving) { const e = 1 - Math.exp(-dt / 75); z *= Math.pow(tz / z, e); for (let j = 0; j < 3; j++) tgt[j] += (tt[j] - tgt[j]) * e; }
       else { z = tz; tgt.splice(0, 3, ...tt); }
       atlas.classList.toggle("zoomed", zoomed); resetBtn.hidden = !zoomed;
       if (turning) ry += dt * 0.00013;
@@ -684,13 +728,26 @@
 
       // points grow as the map is zoomed, so they stay big enough to point at; spread apart,
       // each weighs more, so the ground keeps its colour
-      const d = Math.min(6, 1 + Math.floor(Math.log2(z) * 1.2)), boost = Math.min(2.2, Math.sqrt(z));
+      // size grows smoothly: whole pixels for crisp squares, with the fraction carried as coverage
+      const sz = Math.min(6, 1 + Math.max(0, Math.log2(z)) * 1.2), d = Math.floor(sz), boost = Math.min(2.2, Math.sqrt(z));
       gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT);
       gl.uniform4f(U.rot, cy, sy, cx, sx); gl.uniform3f(U.tgt, tgt[0], tgt[1], tgt[2]);
       gl.uniform2f(U.view, w, h); gl.uniform1f(U.S, base * z); gl.uniform1f(U.size, d);
-      gl.uniform1f(U.focus, focus); const drawnN = ranges().reduce((s, [a, b]) => s + b - a, 0), dens = Math.min(1, Math.sqrt(200000 / Math.max(1, drawnN))); gl.uniform2f(U.wgt, Math.min(0.9, 0.2 * boost * dens), Math.min(0.95, 0.42 * boost * dens));
+      gl.uniform1f(U.focus, focus); 
+      // aim for the same ink per pixel at any zoom: about how many points land in view, times their area
+      const rr0 = ranges(), ovN = rr0[0][1] - rr0[0][0], tileN = rr0.slice(1).reduce((s, [a, b]) => s + b - a, 0);
+      const vis = ovN / Math.max(1, z ** 1.7) + tileN * 0.6, ink = Math.min(0.9, ((lit ? 0.16 : 0.07) * w * h) / Math.max(1, vis * d * d));   // a lit map is dimmed after: start it stronger
+      gl.uniform2f(U.wgt, ink, Math.min(0.95, ink * 2.1));
       gl.uniform3fv(U.pal, pal); gl.uniform3fv(U.mu, mu); gl.uniform1f(U.dim, lit ? 0.32 : 1);
-      for (const [i0, i1] of ranges()) gl.drawArrays(gl.POINTS, i0, i1 - i0);
+      gl.uniform1f(U.cov, 1);
+      // the overview, then each tile, fading in as it lands and as the map is zoomed past DETAIL
+      const rr = ranges(), zf = Math.max(0, Math.min(1, (z - DETAIL) / (DETAIL * 0.6)));
+      gl.uniform1f(U.fade, 1); gl.drawArrays(gl.POINTS, rr[0][0], rr[0][1] - rr[0][0]);
+      for (let s = 0; s < SLOTS; s++) {
+        const sl = slots[s]; if (!sl.n || z < DETAIL) continue;
+        const f = zf * Math.min(1, (now - (sl.at || 0)) / 450); if (f < 1) dirty = true;
+        gl.uniform1f(U.fade, f); gl.drawArrays(gl.POINTS, m + s * LEAF, sl.n);
+      }
       wantTiles();
 
       // by hand, on top: the marker's neighbourhood, the point under the pointer and its connections;
@@ -750,8 +807,16 @@
         g.fillStyle = line; g.strokeStyle = line;
       }
       if (!sized) { for (const l of labels) { l.w = l.e.offsetWidth + 6; l.h = l.e.offsetHeight + 4; } sized = true; }
-      // smaller places join as the map is zoomed: a level deeper at 2.2x, 5x, 10x and 17x
-      const deepest = lit ? 9 : z >= 17 ? 4 : z >= 10 ? 3 : z >= 5 ? 2 : z >= 2.2 ? 1 : 0, down = [];
+      // names keep off the title, the footer and the buttons
+      if (!hud) {
+        const ar = atlas.getBoundingClientRect(); hud = [];
+        const box = (r, px, py) => { if (r.width) hud.push([r.left - ar.left - px, r.top - ar.top - py, r.right - ar.left + px, r.bottom - ar.top + py]); };
+        const t = atlas.parentElement?.querySelector(".display");
+        if (t) { const rg = document.createRange(); rg.selectNodeContents(t); box(rg.getBoundingClientRect(), 18, 12); }
+        for (const e of atlas.parentElement?.querySelector(".atlas-foot")?.children || []) box(e.getBoundingClientRect(), 8, 6);
+        for (const e of [zoomBox, closeBtn]) if (e) box(e.getBoundingClientRect(), 8, 6);
+      }
+      const down = hud.slice();
       htags.forEach((e, k) => {
         const t = hits[k];
         if (!e.w) { e.w = e.offsetWidth + 4; e.h = e.offsetHeight + 4; }
@@ -761,19 +826,39 @@
         e.classList.toggle("off", !ok);
         if (ok) { down.push([x0, y0, x0 + e.w, y0 + e.h]); put(e, t.x, t.y, right ? "calc(-100% - 8px),-50%" : "8px,-50%"); }
       });
+      // each level of names comes in over a stretch of zoom (full at 1x, 2.2x, 5x, 10x, 17x) and
+      // stays, faded, while the next comes in under it. the strongest and biggest are laid down
+      // first; a name that would overlap one already down waits; a view holds ~20 at most
+      const lz = Math.log2(z), cand = [], LZ = [0, 1.14, 2.32, 3.32, 4.09];
+      const sm = (e0, e1, x) => { const t = Math.max(0, Math.min(1, (x - e0) / (e1 - e0))); return t * t * (3 - 2 * t); };
       for (const l of labels) {
-        let show = l.level <= deepest;
-        if (!show) { if (!l.off) { l.e.classList.add("off"); l.off = true; } continue; }
-        l.off = false;
-        const q = project(...l.p);
-        if (show) {
-          const x0 = q[0] - l.w / 2, y0 = q[1] - l.h / 2;
-          show = q[2] > -2.5 && x0 > 4 && y0 > 4 && x0 + l.w < w - 4 && y0 + l.h < h - 4
-            && !down.some((b) => x0 < b[2] && x0 + l.w > b[0] && y0 < b[3] && y0 + l.h > b[1]);
-          if (show) { down.push([x0, y0, x0 + l.w, y0 + l.h]); put(l.e, q[0], q[1], "-50%,-50%"); }
+        let a = 1;
+        if (!lit) {
+          const lv = Math.min(l.level, 4), z0 = LZ[lv];
+          a = lv === 0 ? 1 : sm(z0 - 0.85, z0, lz);
+          if (lv < 4) { const out = sm(LZ[lv + 1] - 0.3, LZ[lv + 1] + 0.7, lz); a *= 1 - 0.62 * out; l.parent = out > 0.3; } else l.parent = false;
         }
-        l.e.classList.toggle("off", !show);
-        if (show && l.level === 0 && !lit) l.e.style.opacity = focus >= 0 && focus !== l.rank ? 0.35 : q[2] > 0.25 && !zoomed ? 0.35 : 1;
+        l.a = a;
+        if (a < 0.06) continue;
+        // a parent fading back keeps its place among its children, so the nesting stays readable
+        l.q = project(...l.p); l.pri = a * Math.log2(l.size + 2) + (l.parent ? 4 : 0);
+        cand.push(l);
+      }
+      cand.sort((p, q) => q.pri - p.pri);
+      const on = new Set(), most = small ? 10 : 22;
+      for (const l of cand) {
+        if (on.size >= most) break;
+        const q = l.q, x0 = q[0] - l.w / 2, y0 = q[1] - l.h / 2;
+        if (!(q[2] > -2.5 && x0 > 4 && y0 > 4 && x0 + l.w < w - 4 && y0 + l.h < h - 4)) continue;
+        if (down.some((b) => x0 < b[2] && x0 + l.w > b[0] && y0 < b[3] && y0 + l.h > b[1])) continue;
+        down.push([x0 - 6, y0 - 3, x0 + l.w + 6, y0 + l.h + 3]); put(l.e, q[0], q[1], "-50%,-50%"); on.add(l);
+      }
+      for (const l of labels) {
+        if (!on.has(l)) { if (!l.off) { l.e.classList.add("off"); l.off = true; } continue; }
+        if (l.off) { l.e.classList.remove("off"); l.off = false; }
+        let op = l.a;
+        if (l.level === 0 && !lit) op *= focus >= 0 && focus !== l.rank ? 0.35 : l.q[2] > 0.25 && !zoomed ? 0.35 : 1;
+        const s = op.toFixed(2); if (l.op !== s) { l.e.style.opacity = s; l.op = s; }
       }
       if (cur) {
         const q = project(...cur);
@@ -893,6 +978,7 @@
       if (chrome(e.target)) return;
       if (shut()) { expand(); return; }
       if (ringed()) return;
+      land();
       touches.set(e.pointerId, local(e));
       try { atlas.setPointerCapture(e.pointerId); } catch {}
       if (touches.size === 2) {
@@ -927,17 +1013,25 @@
       const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
       if (Math.abs(dx) + Math.abs(dy) > 5 && !drag.moved) { drag.moved = true; atlas.classList.add(drag.pan ? "panning" : "turning"); unaim(); }
       if (!drag.moved) return;
+      const dtm = Math.max(4, e.timeStamp - (drag.t || e.timeStamp - 16)); drag.t = e.timeStamp;
       if (drag.pan) {
-        const S = base * tz;
-        move(-(e.clientX - drag.lx) / S, (e.clientY - drag.ly) / S); tgt.splice(0, 3, ...tt);
+        const S = base * tz, du = -(e.clientX - drag.lx) / S, dv = (e.clientY - drag.ly) / S;
+        move(du, dv); tgt.splice(0, 3, ...tt);
+        drag.vu = du / dtm; drag.vv = dv / dtm;
         drag.lx = e.clientX; drag.ly = e.clientY;
-      } else { ry = drag.ry + dx * 0.007; rx = Math.max(-1.5, Math.min(1.5, drag.rx + dy * 0.007)); }
+      } else {
+        const nry = drag.ry + dx * 0.007, nrx = Math.max(-1.5, Math.min(1.5, drag.rx + dy * 0.007));
+        drag.vry = (nry - ry) / dtm; drag.vrx = (nrx - rx) / dtm; ry = nry; rx = nrx;
+      }
     });
     const release = (e) => {
       if (ringed()) { touches.delete(e.pointerId); drag = null; return; }
       touches.delete(e.pointerId);
       if (pinch) { if (touches.size < 2) pinch = null; drag = null; return; }
       const was = drag; drag = null; atlas.classList.remove("turning", "panning");
+      // a flick keeps the map moving for a moment
+      if (was && was.moved && !still && e.type === "pointerup" && e.timeStamp - (was.t || 0) < 90)
+        spin = was.pan ? { pu: was.vu || 0, pv: was.vv || 0 } : { vry: was.vry || 0, vrx: was.vrx || 0 };
       if (!was || was.moved || was.pan || e.type !== "pointerup") return;
       const [x, y] = local(e);
       if (was.tagged) { location.href = was.tagged.href; return; }
@@ -1010,6 +1104,10 @@
 
     const items = (list) => (list || []).filter((t) => t && t.p);
     // debugging: atlas._bench(n) draws n turning frames and times them, with the GPU finished
+    // debugging: atlas._view(ry, rx, zoom, [x, y, z]) puts the camera somewhere exact, held still
+    atlas._view = (ry_, rx_, zoom, t) => { ry = ry_; rx = rx_; tz = z = zoom; tt.splice(0, 3, ...t); tgt.splice(0, 3, ...t); hold = true; dirty = true; };
+    var hold = false;
+    atlas._den = () => ({ gridMean, got, sample: Array.from(DEN.subarray(0, 8)).map((x) => +x.toFixed(2)), loc: gl.getAttribLocation(prog, "den") });
     var benching = false;
     atlas._bench = (n = 30, zoom = 1) => {
       benching = true;
