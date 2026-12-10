@@ -137,6 +137,15 @@ enum Command {
     },
     /// Show corpus statistics.
     Stats,
+    /// Precompute a popularity prior for search: distinct in-links per article
+    /// from links.db, written to a separate rank.db (`indeg(dst, n)`).
+    /// Reads links.db read-only; builds `<out>.tmp` and renames when done.
+    LinksRank {
+        #[arg(long, default_value = "data/links.db")]
+        links: String,
+        #[arg(long, default_value = "data/rank.db")]
+        out: String,
+    },
     /// Recover wikilinks from the Wikipedia dump into a separate links.db.
     /// Reads lore.db read-only; never touches article bodies. Restartable from
     /// scratch: builds `<out>.tmp` and renames it only after a complete pass.
@@ -326,6 +335,7 @@ fn main() -> anyhow::Result<()> {
     match cli.command {
         // Fast commands — always foreground
         Command::Stats => cmd_stats(&cli.db),
+        Command::LinksRank { links, out } => cmd_links_rank(&links, &out),
         Command::LinksBuild { dump, out, threads, limit_pages } => {
             cmd_links_build(&cli.db, &dump, &out, threads, limit_pages)
         }
@@ -1150,6 +1160,40 @@ fn cmd_publish(db_path: &str, output: &str) -> anyhow::Result<()> {
         "published {} articles ({} bytes) to {output}",
         stats.articles, stats.bytes
     );
+    Ok(())
+}
+
+fn cmd_links_rank(links: &str, out: &str) -> anyhow::Result<()> {
+    let t0 = std::time::Instant::now();
+    let src = rusqlite::Connection::open_with_flags(links, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let tmp = format!("{out}.tmp");
+    let _ = std::fs::remove_file(&tmp);
+    let mut dst = rusqlite::Connection::open(&tmp)?;
+    dst.execute_batch(
+        "PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF;
+         CREATE TABLE indeg (dst TEXT PRIMARY KEY, n INTEGER NOT NULL) WITHOUT ROWID;",
+    )?;
+    // links_dst is (dst, src): a covering index scan, already grouped and sorted.
+    let mut stmt = src.prepare(
+        "SELECT dst, COUNT(DISTINCT src) FROM links INDEXED BY links_dst WHERE src <> dst GROUP BY dst",
+    )?;
+    let mut rows = stmt.query([])?;
+    let tx = dst.transaction()?;
+    let mut n = 0u64;
+    {
+        let mut ins = tx.prepare("INSERT INTO indeg (dst, n) VALUES (?1, ?2)")?;
+        while let Some(r) = rows.next()? {
+            ins.execute(rusqlite::params![r.get::<_, String>(0)?, r.get::<_, i64>(1)?])?;
+            n += 1;
+            if n % 1_000_000 == 0 {
+                eprintln!("  {n} articles ({:.0}s)", t0.elapsed().as_secs_f64());
+            }
+        }
+    }
+    tx.commit()?;
+    drop(dst);
+    std::fs::rename(&tmp, out)?;
+    eprintln!("wrote {n} in-degrees to {out} in {:.0}s", t0.elapsed().as_secs_f64());
     Ok(())
 }
 
