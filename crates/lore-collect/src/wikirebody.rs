@@ -23,6 +23,7 @@ pub struct RebodyStats {
     pub updated: u64,
     pub unchanged: u64,
     pub too_short: u64,
+    pub panics: u64,
     pub complete: bool,
 }
 
@@ -111,7 +112,12 @@ pub fn rebody(
                         );
                     }
                     if want && !text.starts_with("#REDIRECT") && !text.starts_with("#redirect") {
-                        let body = crate::clean::clean_text(&crate::wikitext::strip(&text));
+                        let stripped = std::panic::catch_unwind(|| crate::clean::clean_text(&crate::wikitext::strip(&text)));
+                        let Ok(body) = stripped else {
+                            st.panics += 1;
+                            buf.clear();
+                            continue;
+                        };
                         if body.len() < 200 {
                             st.too_short += 1;
                         } else {

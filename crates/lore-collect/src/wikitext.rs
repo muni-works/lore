@@ -8,7 +8,7 @@
 //! - renders common inline templates instead of dropping them (`{{convert}}`,
 //!   `{{val}}`, `{{lang}}`, `{{nowrap}}`, `{{circa}}`, birth/death dates, ...),
 //! - drops `<ref>` contents and whole `<!-- -->` comments,
-//! - flattens tables to their cell text and removes list markers,
+//! - flattens tables to their cell text, turns `*`/`#` lists into `- ` bullets,
 //! - decodes common HTML entities and tidies the `()` / `( , )` shells that
 //!   pronunciation templates leave behind.
 
@@ -255,14 +255,18 @@ fn skip_until_close(chars: &mut std::iter::Peekable<std::str::Chars>, name: &str
 }
 
 fn take_until_close(chars: &mut std::iter::Peekable<std::str::Chars>, name: &str) -> String {
+    // ASCII case-insensitive match on `buf` itself (to_lowercase can change byte lengths).
     let close = format!("</{name}");
     let mut buf = String::new();
     for c in chars.by_ref() {
         buf.push(c);
         if c == '>' {
-            if let Some(p) = buf.to_lowercase().rfind(&close) {
-                buf.truncate(p);
-                return buf;
+            if let Some(i) = buf.rfind('<') {
+                let tail = &buf.as_bytes()[i..];
+                if tail.len() > close.len() && tail[..close.len()].eq_ignore_ascii_case(close.as_bytes()) {
+                    buf.truncate(i);
+                    return buf;
+                }
             }
         }
     }
@@ -325,10 +329,17 @@ fn flatten_tables_and_lists(text: &str) -> String {
             }
             continue;
         }
-        // List and indent markers: "* foo", "#: bar", "; term : def".
+        // List and indent markers: "* foo" / "# foo" become markdown "- foo"
+        // (lore-web renders bodies as markdown; a leading '#' would read as a
+        // heading); ":" indents and ";" terms just lose the marker.
         let stripped = t.trim_start_matches(['*', '#', ':', ';']);
         if stripped.len() != t.len() && !t.starts_with("#REDIRECT") {
-            out.push_str(stripped.trim_start());
+            let marks = &t[..t.len() - stripped.len()];
+            let text = stripped.trim_start();
+            if marks.ends_with(['*', '#']) && !text.is_empty() {
+                out.push_str("- ");
+            }
+            out.push_str(text);
         } else {
             out.push_str(line);
         }
@@ -1030,12 +1041,19 @@ mod tests {
     }
 
     #[test]
+    fn odd_case_tags_dont_panic() {
+        assert_eq!(t("a<ref>KÅẞ x</REF> b"), "a b");
+        assert_eq!(t("a<ref>KÅẞ never closed"), "a");
+        assert_eq!(t("<math>x^2</Math> y"), "x^2 y");
+    }
+
+    #[test]
     fn tables_and_lists() {
         assert_eq!(
             t("{| class=\"wikitable\"\n|-\n! Name !! Mass\n|-\n| style=\"x\" | [[Io]] || {{val|8.9|e=22|u=kg}}\n|}\nAfter"),
             "Name | Mass\nIo | 8.9×10^22 kg\n\nAfter"
         );
-        assert_eq!(t("* one\n** two\n# three\n: indented"), "one\ntwo\nthree\nindented");
+        assert_eq!(t("* one\n** two\n# three\n: indented\n#: sub"), "- one\n- two\n- three\nindented\nsub");
     }
 
     #[test]
