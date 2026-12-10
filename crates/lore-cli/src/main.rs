@@ -1324,7 +1324,7 @@ fn cmd_rebody(
     if !skip_fts {
         let t1 = std::time::Instant::now();
         eprintln!("rebuilding articles_fts");
-        conn.execute_batch("INSERT INTO articles_fts(articles_fts) VALUES(rebuild)")?;
+        conn.execute_batch("INSERT INTO articles_fts(articles_fts) VALUES('rebuild')")?;
         eprintln!("fts rebuild: {:.1} min", t1.elapsed().as_secs_f64() / 60.0);
     }
     // Restores the FTS update trigger dropped for the pass.
