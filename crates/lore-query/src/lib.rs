@@ -269,6 +269,8 @@ pub struct Lore {
     links_db: Option<Mutex<rusqlite::Connection>>,
     /// Wikipedia redirects as `alias slug -> lore slug` (`lore aliases-build`), if present.
     aliases_db: Option<Mutex<rusqlite::Connection>>,
+    /// Article images (`lore images-build`), if present.
+    images_db: Option<Mutex<rusqlite::Connection>>,
     /// Popularity prior (`lore links-rank`), if present.
     rank_db: Option<Mutex<rusqlite::Connection>>,
     /// Recent deep (fused) result lists, so later pages of a search are cheap.
@@ -362,6 +364,28 @@ pub fn aliases_db_path(db_path: &str) -> PathBuf {
     Path::new(db_path).with_file_name("aliases.db")
 }
 
+/// Default `images.db` location: `LORE_IMAGES_DB`, else next to `lore.db`.
+pub fn images_db_path(db_path: &str) -> PathBuf {
+    if let Ok(p) = std::env::var("LORE_IMAGES_DB") {
+        return PathBuf::from(p);
+    }
+    Path::new(db_path).with_file_name("images.db")
+}
+
+/// One image of a Wikipedia article (`images.db`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArticleImage {
+    /// Wikimedia file name, no namespace, spaces not underscores.
+    pub file: String,
+    pub caption: String,
+    /// Heading id it sits under (`lore_core::section_id`); "" = the lead.
+    pub section: String,
+    /// It precedes this paragraph of the section.
+    pub para: u32,
+    /// `thumb`, `gallery` or `infobox`.
+    pub kind: String,
+}
+
 pub fn rank_db_path(db_path: &str) -> PathBuf {
     if let Ok(p) = std::env::var("LORE_RANK_DB") {
         return PathBuf::from(p);
@@ -377,7 +401,8 @@ impl Lore {
             .map(|_| LoreDb::open_readonly(path))
             .collect::<Result<Vec<_>>>()?;
         let lore = Self::from_pool(pool, Semantic::from_env())?.with_links(&links_db_path(path)).with_rank(&rank_db_path(path))
-            .with_aliases(&aliases_db_path(path));
+            .with_aliases(&aliases_db_path(path))
+            .with_images(&images_db_path(path));
         tracing::info!(
             parents = lore.levels.children.len(),
             total = lore.total,
@@ -402,6 +427,7 @@ impl Lore {
             semantic,
             links_db: None,
             aliases_db: None,
+            images_db: None,
             search_cache: Mutex::default(),
             rank_db: None,
         })
@@ -495,6 +521,51 @@ impl Lore {
             Err(e) => tracing::warn!("aliases db {} unusable: {e}", path.display()),
         }
         self
+    }
+
+    /// Attach an `images.db` (read-only). Missing or unreadable: [`Lore::images`] is empty.
+    pub fn with_images(mut self, path: &Path) -> Self {
+        if !path.exists() {
+            return self;
+        }
+        let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        match rusqlite::Connection::open_with_flags(path, flags) {
+            Ok(c) => {
+                tracing::info!("images db: {}", path.display());
+                self.images_db = Some(Mutex::new(c));
+            }
+            Err(e) => tracing::warn!("images db {} unusable: {e}", path.display()),
+        }
+        self
+    }
+
+    /// Images of the original Wikipedia article, in page order (one indexed query).
+    /// Any version resolves to the original. No db, table or rows: empty.
+    pub fn images(&self, slug: &str) -> Result<Vec<ArticleImage>> {
+        let Some(c) = &self.images_db else { return Ok(vec![]) };
+        let base = self.levels.base(slug).to_string();
+        let c = c.lock().unwrap_or_else(|e| e.into_inner());
+        let rows = c
+            .prepare_cached("SELECT file, caption, section, para, kind FROM images WHERE slug = ?1 ORDER BY ord")
+            .and_then(|mut st| {
+                st.query_map(params![base], |r| {
+                    Ok(ArticleImage {
+                        file: r.get(0)?,
+                        caption: r.get(1)?,
+                        section: r.get(2)?,
+                        para: r.get::<_, i64>(3)?.max(0) as u32,
+                        kind: r.get(4)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()
+            });
+        match rows {
+            Ok(v) => Ok(v),
+            Err(e) => {
+                tracing::debug!("images lookup: {e}");
+                Ok(vec![])
+            }
+        }
     }
 
     /// The lore slug a redirect slug points at (`usa` -> `united-states`).

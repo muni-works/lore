@@ -459,6 +459,34 @@ fn aliases_missing_file_or_table_is_noop() {
 }
 
 #[test]
+fn images_read_in_order_and_missing_is_empty() {
+    assert!(fixture().with_images(std::path::Path::new("/nonexistent/images.db")).images("entropy").unwrap().is_empty());
+    let dir = std::env::temp_dir().join(format!("lore-q-images-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let p = dir.join("images.db");
+    let _ = std::fs::remove_file(&p);
+    let c = rusqlite::Connection::open(&p).unwrap();
+    c.execute_batch(
+        "CREATE TABLE images (slug TEXT NOT NULL, ord INTEGER NOT NULL, file TEXT NOT NULL, caption TEXT NOT NULL,
+          section TEXT NOT NULL, para INTEGER NOT NULL, kind TEXT NOT NULL, PRIMARY KEY (slug, ord)) WITHOUT ROWID;
+         INSERT INTO images VALUES ('entropy', 1, 'B.jpg', '', 'history', 2, 'thumb');
+         INSERT INTO images VALUES ('entropy', 0, 'A.jpg', 'Cap', '', 0, 'infobox');",
+    )
+    .unwrap();
+    drop(c);
+    let lore = fixture().with_images(&p);
+    let v = lore.images("entropy").unwrap();
+    assert_eq!(v.iter().map(|i| i.file.as_str()).collect::<Vec<_>>(), ["A.jpg", "B.jpg"]);
+    assert_eq!((v[1].section.as_str(), v[1].para), ("history", 2));
+    assert!(lore.images("heat").unwrap().is_empty());
+    // a db without the table is not an error
+    let q = dir.join("empty.db");
+    rusqlite::Connection::open(&q).unwrap().execute_batch("CREATE TABLE IF NOT EXISTS x (y)").unwrap();
+    assert!(fixture().with_images(&q).images("entropy").unwrap().is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn keyword_form_strips_question_scaffolding() {
     assert_eq!(keyword_form("how does photosynthesis work"), "photosynthesis");
     assert_eq!(keyword_form("What is the speed of light?"), "speed of light");
