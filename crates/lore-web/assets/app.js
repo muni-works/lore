@@ -212,7 +212,13 @@
     let reach = 0;
     { const r = new Float32Array(m); for (let i = 0, o = 0; i < m; i++, o += 3) r[i] = Math.hypot(P[o], P[o + 1], P[o + 2]); r.sort(); reach = r[Math.floor(m * 0.985)] || 1; }
     const SX = new Float32Array(m), SY = new Float32Array(m), SZ = new Float32Array(m);
-    const cv = $("#atlas-canvas"), g = cv.getContext("2d");
+    const cv = $("#atlas-canvas");
+    // the points are drawn by the GPU, which also places them; a plain canvas on top carries
+    // the few things drawn by hand: the point under the pointer, its connections, the marker
+    const gl = cv.getContext("webgl", { antialias: false, premultipliedAlpha: true, alpha: true });
+    if (!gl) { atlas.hidden = true; return; }
+    const top = document.createElement("canvas"); top.className = "atlas-top"; cv.after(top);
+    const g = top.getContext("2d");
     const still = matchMedia("(prefers-reduced-motion: reduce)").matches;
     const el = (tag, cls, parent = atlas) => { const e = document.createElement(tag); e.className = cls; parent.append(e); return e; };
     const PAL = 8;
@@ -244,25 +250,15 @@
       l.e.addEventListener("pointerleave", () => { if (focus === i) focus = -1; dirty = true; });
       l.e.addEventListener("click", (e) => { e.stopPropagation(); const [x, y] = local(e); zoomAt(x, y, 2.5); });
     });
-    // points are written straight into a pixel buffer, and pile up: a pixel's colour comes from
-    // how much lands on it, so dense ground reads brighter. dim: neutral, behind a focused region;
-    // tint: the palette by weight; cls: which palette colour a pixel carries (255 none)
-    let fg, line, dim, tint, img = null, px = null, acc = null, cls = null;
-    const ramp = (out, off, from, to, fade) => {
-      for (let k = 1; k < 256; k++) {
-        const wgt = k / 32, al = (1 - Math.exp(-wgt * 1.4)) * fade, t = Math.min(1, Math.max(0, (wgt - 1.2) / 4)) * (to === from ? 0 : 0.55);
-        const ch = (sh) => Math.round(((from >> sh) & 255) * (1 - t) + ((to >> sh) & 255) * t);
-        out[off + k] = ((al * 255) << 24 | ch(0) << 16 | ch(8) << 8 | ch(16)) >>> 0;
-      }
-    };
+    // each region its own muted tone; points are translucent, so where they pile up the ground
+    // reads denser. a focused region keeps its colour and the rest fade to a dim neutral
+    let line = "#fff", pal = new Float32Array(24), mu = [0.5, 0.5, 0.5];
     const colours = () => {
-      const s = getComputedStyle(document.documentElement), hex = (v) => parseInt(v.trim().slice(1), 16);
-      const mu = hex(s.getPropertyValue("--mu")), f = hex(s.getPropertyValue("--fg"));
-      fg = (0xff000000 | (f & 255) << 16 | (f >> 8 & 255) << 8 | f >> 16) >>> 0;
+      const s = getComputedStyle(document.documentElement);
+      const rgb = (v) => { const n = parseInt(v.trim().slice(1), 16); return [(n >> 16) / 255, (n >> 8 & 255) / 255, (n & 255) / 255]; };
       line = s.getPropertyValue("--fg").trim();
-      dim = new Uint32Array(256); tint = new Uint32Array(PAL * 256);
-      ramp(dim, 0, mu, mu, 0.3);
-      for (let c = 0; c < PAL; c++) { const p = hex(s.getPropertyValue(`--atlas-${c + 1}`)); ramp(tint, c * 256, p, f, 1); }
+      mu = rgb(s.getPropertyValue("--mu"));
+      for (let c = 0; c < PAL; c++) pal.set(rgb(s.getPropertyValue(`--atlas-${c + 1}`)), c * 3);
     };
     colours();
     const recolour = () => { colours(); dirty = true; };
@@ -293,6 +289,52 @@
       unaim();
     };
     const reset = () => { tz = 1; tt.fill(0); if (still) { z = 1; tgt.fill(0); } };
+
+    // ---- the GPU side: positions and regions go up once; each frame only the camera changes ----
+    const shader = (type, src) => { const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s); return s; };
+    const prog = gl.createProgram();
+    gl.attachShader(prog, shader(gl.VERTEX_SHADER, `
+      attribute vec3 p; attribute float r;
+      uniform vec4 rot; uniform vec3 tgt; uniform vec2 view; uniform float S, size, focus;
+      uniform vec2 wgt; uniform vec3 pal[8]; uniform vec3 mu;
+      varying vec4 col;
+      void main() {
+        vec3 q = p - tgt;
+        float X = q.x * rot.x + q.z * rot.y, Z0 = -q.x * rot.y + q.z * rot.x;
+        float Y = q.y * rot.z - Z0 * rot.w, Z = q.y * rot.w + Z0 * rot.z, k = 1.0 / (1.0 + Z * 0.25);
+        vec2 s = floor(vec2(X, Y) * k * S) + 0.5 * mod(size, 2.0);   // whole pixels: square, crisp points
+        gl_Position = vec4(s / (view * 0.5), 0.0, 1.0);
+        gl_PointSize = size;
+        bool lit = focus < 0.0 || abs(r - focus) < 0.5;
+        int ri = int(mod(r, 8.0));
+        vec3 c = mu;
+        for (int i = 0; i < 8; i++) if (i == ri) c = pal[i];
+        float a = Z > 0.0 ? wgt.x : wgt.y;
+        if (!lit) { c = mu; a *= 0.3; }
+        col = vec4(c * a, a);
+      }`));
+    gl.attachShader(prog, shader(gl.FRAGMENT_SHADER, `precision mediump float; varying vec4 col; void main() { gl_FragColor = col; }`));
+    gl.linkProgram(prog); gl.useProgram(prog);
+    const U = {}; for (const n of ["rot", "tgt", "view", "S", "size", "focus", "wgt", "pal", "mu"]) U[n] = gl.getUniformLocation(prog, n);
+    const attr = (name, data, n) => {
+      const b = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, b); gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
+      const l = gl.getAttribLocation(prog, name); gl.enableVertexAttribArray(l); gl.vertexAttribPointer(l, n, gl.FLOAT, false, 0, 0);
+    };
+    attr("p", P, 3); attr("r", Float32Array.from(REG), 1);
+    gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+    // the CPU knows where points are on screen only when it needs to: picking, the marker
+    let projected = -1, frames = 0;
+    const projectAll = () => {
+      if (projected === frames) return; projected = frames;
+      const hw = w / 2, hh = h / 2, S = base * z, t0 = tgt[0], t1 = tgt[1], t2 = tgt[2];
+      for (let i = 0, o = 0; i < m; i++, o += 3) {
+        const x = P[o] - t0, y = P[o + 1] - t1, zz = P[o + 2] - t2;
+        const X = x * cy + zz * sy, Z0 = -x * sy + zz * cy, Z = y * sx + Z0 * cx, k = 1 / (1 + Z * 0.25);
+        SX[i] = hw + X * k * S; SY[i] = hh - (y * cx - Z0 * sx) * k * S; SZ[i] = Z;
+      }
+    };
+    // the points near the marker, found again only when the marker is sent somewhere new
+    let around = [], aroundOf = null;
     const zoomBox = el("div", "atlas-zoom");
     const btn = (parent, text, label, fn) => { const b = el("button", "", parent); b.type = "button"; b.textContent = text; b.setAttribute("aria-label", label); b.addEventListener("click", fn); return b; };
     btn(zoomBox, "+", "Zoom in", () => zoomAt(w / 2, h / 2, 2));
@@ -306,9 +348,6 @@
     };
     const put = (e, x, y, shift) => { e.style.transform = `translate(${Math.round(x)}px,${Math.round(y)}px) translate(${shift})`; };
     let last = 0, drag = null, seen = true, near = null;
-    // only the pixels points landed on are touched: cleared from the last frame, coloured in this
-    // one, and only the box around them is sent to the screen
-    let touched = null, nt = 0, rect = [0, 0, 0, 0];
     const frame = (now) => {
       requestAnimationFrame(frame);
       if (!seen || document.hidden) return;
@@ -321,13 +360,12 @@
       // a still map is not drawn again until something changes
       if (!drag && !pinch && !moving && !turning && !gliding && !dirty && nw === w && nh === h) return;
       // the slow turn needs no more than 30 frames a second; dragging and zooming get every frame
-      if (!drag && !moving && !dirty && now - last < 32) return;
-      dirty = false;
+      if (!drag && !pinch && !moving && !dirty && now - last < 32) return;
+      dirty = false; frames++;
       const dt = Math.min(100, now - last); last = now;
-      if (nw !== w || nh !== h || !img) {
-        w = nw; h = nh; cv.width = w; cv.height = h;   // one canvas pixel per CSS pixel: square points either way
-        img = g.createImageData(w, h); px = new Uint32Array(img.data.buffer); acc = new Uint8Array(w * h); cls = new Uint8Array(w * h).fill(255);
-        touched = new Int32Array(w * h + 65536); nt = 0; rect = [0, 0, w, h];
+      if (nw !== w || nh !== h) {
+        w = nw; h = nh; cv.width = top.width = w; cv.height = top.height = h;   // one canvas pixel per CSS pixel
+        gl.viewport(0, 0, w, h);
         // fill the height; the near side swells with perspective, so leave it room
         base = Math.min(w * 0.5, h * 0.58) / reach;
       }
@@ -338,64 +376,43 @@
       cy = Math.cos(ry); sy = Math.sin(ry); cx = Math.cos(rx); sx = Math.sin(rx);
       if (gliding) for (let j = 0; j < 3; j++) cur[j] += (target.p[j] - cur[j]) * 0.12;
 
-      // points grow as the map is zoomed, so they stay big enough to point at
-      const W = w, H = h, hw = w / 2, hh = h / 2, S = base * z, d = Math.min(6, 1 + Math.floor(Math.log2(z) * 1.2));
-      // zoomed in, points spread apart: each weighs more, so the ground keeps its colour
-      const near1 = Math.round(7 * Math.min(3, Math.sqrt(z))), near2 = Math.round(16 * Math.min(3, Math.sqrt(z)));
-      const t0 = tgt[0], t1 = tgt[1], t2 = tgt[2];
-      for (let k = 0; k < nt; k++) { const p = touched[k]; acc[p] = 0; cls[p] = 255; px[p] = 0; }
-      let [rx0, ry0, rx1, ry1] = rect;   // last frame's box must be cleared on screen too
-      let x0 = W, y0 = H, x1 = 0, y1 = 0;
-      nt = 0;
-      for (let i = 0, o = 0; i < m; i++, o += 3) {
-        const x = P[o] - t0, y = P[o + 1] - t1, zz = P[o + 2] - t2;
-        const X = x * cy + zz * sy, Z0 = -x * sy + zz * cy, Z = y * sx + Z0 * cx, k = 1 / (1 + Z * 0.25);
-        const ux = hw + X * k * S, uy = hh - (y * cx - Z0 * sx) * k * S;
-        SX[i] = ux; SY[i] = uy; SZ[i] = Z;
-        // far points weigh less than near ones; the last point to land on a pixel gives its colour
-        const a0 = Math.round(ux) - (d >> 1), b0 = Math.round(uy) - (d >> 1);
-        if (a0 < 0 || b0 < 0 || a0 + d > W || b0 + d > H) continue;
-        if (a0 < x0) x0 = a0; if (a0 + d > x1) x1 = a0 + d; if (b0 < y0) y0 = b0; if (b0 + d > y1) y1 = b0 + d;
-        const add = Z > 0 ? near1 : near2, c = focus < 0 ? REG[i] % PAL : REG[i] === focus ? focus % PAL : 255;
-        for (let b = 0; b < d; b++) {
-          const row = (b0 + b) * W + a0;
-          for (let q = 0; q < d; q++) {
-            const p = row + q, v = acc[p];
-            if (v === 0) touched[nt++] = p;
-            acc[p] = v + add > 255 ? 255 : v + add; cls[p] = c;
+      // points grow as the map is zoomed, so they stay big enough to point at; spread apart,
+      // each weighs more, so the ground keeps its colour
+      const d = Math.min(6, 1 + Math.floor(Math.log2(z) * 1.2)), boost = Math.min(2.2, Math.sqrt(z));
+      gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT);
+      gl.uniform4f(U.rot, cy, sy, cx, sx); gl.uniform3f(U.tgt, tgt[0], tgt[1], tgt[2]);
+      gl.uniform2f(U.view, w, h); gl.uniform1f(U.S, base * z); gl.uniform1f(U.size, d);
+      gl.uniform1f(U.focus, focus); gl.uniform2f(U.wgt, Math.min(0.9, 0.2 * boost), Math.min(0.95, 0.42 * boost));
+      gl.uniform3fv(U.pal, pal); gl.uniform3fv(U.mu, mu);
+      gl.drawArrays(gl.POINTS, 0, m);
+
+      // by hand, on top: the marker's neighbourhood, the point under the pointer and its connections;
+      // not amber: the marker is the only flame
+      g.clearRect(0, 0, w, h);
+      g.fillStyle = line; g.strokeStyle = line; g.lineWidth = 1;
+      const sq = (x, y, s) => g.fillRect(Math.round(x) - (s >> 1), Math.round(y) - (s >> 1), s, s);
+      if (cur && target) {
+        if (aroundOf !== target) {
+          aroundOf = target; around = [];
+          for (let i = 0, o = 0; i < m; i++, o += 3) {
+            const a = P[o] - target.p[0], b = P[o + 1] - target.p[1], c = P[o + 2] - target.p[2];
+            if (a * a + b * b + c * c < 0.018) around.push(i);
           }
         }
+        const dx = cur[0] - target.p[0], dy = cur[1] - target.p[1], dz = cur[2] - target.p[2];
+        for (const i of around) { const o = i * 3, q = project(P[o] + dx, P[o + 1] + dy, P[o + 2] + dz); sq(q[0], q[1], d); }
       }
-      for (let k = 0; k < nt; k++) { const p = touched[k], c = cls[p]; px[p] = c === 255 ? dim[acc[p]] : tint[c * 256 + acc[p]]; }
-      const dot = (x, y, colour, s) => {
-        const a0 = Math.round(x) - (s >> 1), b0 = Math.round(y) - (s >> 1);
-        if (a0 < 0 || b0 < 0 || a0 + s > W || b0 + s > H) return;
-        if (a0 < x0) x0 = a0; if (a0 + s > x1) x1 = a0 + s; if (b0 < y0) y0 = b0; if (b0 + s > y1) y1 = b0 + s;
-        for (let b = 0; b < s; b++) for (let q = 0, row = (b0 + b) * W + a0; q < s; q++) { px[row + q] = colour; if (nt < touched.length) touched[nt++] = row + q; }
-      };
-      if (cur) for (let i = 0, o = 0; i < m; i++, o += 3) {
-        const a = P[o] - cur[0], b = P[o + 1] - cur[1], c = P[o + 2] - cur[2];
-        if (a * a + b * b + c * c < 0.018) dot(SX[i], SY[i], fg, d);
-      }
-      // the point under the pointer, larger, with its nearest articles; not amber: the marker is the only flame
-      const ends = aim >= 0 && near ? near.map((p) => project(...p)) : [];
       if (aim >= 0) {
-        dot(SX[aim], SY[aim], fg, d + 4); for (const q of ends) dot(q[0], q[1], fg, d + 2);
-        for (const q of [[SX[aim], SY[aim]], ...ends]) {   // the lines' box too, so they are wiped next frame
-          x0 = Math.max(0, Math.min(x0, Math.floor(q[0]) - 1)); x1 = Math.min(W, Math.max(x1, Math.ceil(q[0]) + 2));
-          y0 = Math.max(0, Math.min(y0, Math.floor(q[1]) - 1)); y1 = Math.min(H, Math.max(y1, Math.ceil(q[1]) + 2));
-        }
-      }
-      rect = x1 > x0 ? [x0, y0, x1, y1] : [0, 0, 0, 0];
-      rx0 = Math.min(rx0, rect[0]); ry0 = Math.min(ry0, rect[1]); rx1 = Math.max(rx1, rect[2]); ry1 = Math.max(ry1, rect[3]);
-      if (rx1 > rx0 && ry1 > ry0) g.putImageData(img, 0, 0, rx0, ry0, rx1 - rx0, ry1 - ry0);
-      if (ends.length) {
-        g.strokeStyle = line; g.lineWidth = 1;
+        const o = aim * 3, a = project(P[o], P[o + 1], P[o + 2]);
+        SX[aim] = a[0]; SY[aim] = a[1];
+        const ends = near ? near.map((p) => project(...p)) : [];
         ends.forEach((q, j) => {
           g.globalAlpha = 0.55 - j * 0.03;
-          g.beginPath(); g.moveTo(SX[aim] + 0.5, SY[aim] + 0.5); g.lineTo(q[0] + 0.5, q[1] + 0.5); g.stroke();
+          g.beginPath(); g.moveTo(a[0] + 0.5, a[1] + 0.5); g.lineTo(q[0] + 0.5, q[1] + 0.5); g.stroke();
         });
         g.globalAlpha = 1;
+        for (const q of ends) sq(q[0], q[1], d + 2);
+        sq(a[0], a[1], d + 4);
       }
       for (const [i, l] of labels.entries()) {
         const q = project(...l.p);
@@ -417,6 +434,7 @@
     const peeks = new Map();
     const local = (e) => { const r = atlas.getBoundingClientRect(); return [e.clientX - r.left, e.clientY - r.top]; };
     const nearest = (e) => {
+      projectAll();
       const [x, y] = local(e);
       const r = 14 + 2 * Math.min(6, Math.log2(z) * 1.2);
       let best = -1, bd = r * r;

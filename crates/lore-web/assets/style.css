@@ -112,6 +112,7 @@ h1, h2, h3, h4 { font-family: var(--sans); font-weight: 600; letter-spacing: -0.
 .atlas.turning { cursor: grabbing; }
 .atlas.panning { cursor: move; }
 .atlas canvas { display: block; width: 100%; height: 100%; }
+.atlas .atlas-top { position: absolute; left: 0; top: 0; pointer-events: none; }
 .atlas-label, .atlas-flame, .atlas-tag { position: absolute; left: 0; top: 0; will-change: transform; }
 .atlas-label { font: 11.5px var(--mono); color: var(--mu); background: var(--bg); padding: 0 5px; white-space: nowrap; cursor: zoom-in; }
 .atlas-label:hover { color: var(--fg); }
