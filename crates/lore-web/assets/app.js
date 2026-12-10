@@ -549,6 +549,7 @@
     };
     // narrow screens: a compact map is a strip; a tap opens it full height
     const narrow = matchMedia("(max-width: 899px)");
+    const ringed = () => atlas.classList.contains("ringed");
     const shut = () => !!o.compact && narrow.matches && !atlas.classList.contains("open");
     let closeBtn = null;
     if (o.compact) {
@@ -618,6 +619,7 @@
       engaged = true; hint.hidden = true;
       if (chrome(e.target)) return;
       if (shut()) { atlas.classList.add("open"); document.body.classList.add("map-open"); return; }
+      if (ringed()) return;
       touches.set(e.pointerId, local(e));
       try { atlas.setPointerCapture(e.pointerId); } catch {}
       if (touches.size === 2) {
@@ -628,6 +630,7 @@
       drag = { tagged: hits[htags.indexOf(e.target.closest?.(".hit-tag"))], x: e.clientX, y: e.clientY, lx: e.clientX, ly: e.clientY, ry, rx, moved: false, pan: e.button === 2 || e.button === 1 || e.shiftKey };
     });
     atlas.addEventListener("pointermove", (e) => {
+      if (ringed()) return;
       if (touches.has(e.pointerId)) touches.set(e.pointerId, local(e));
       if (pinch && touches.size === 2) {
         const [a, b] = [...touches.values()];
@@ -655,6 +658,7 @@
       } else { ry = drag.ry + dx * 0.007; rx = Math.max(-1.5, Math.min(1.5, drag.rx + dy * 0.007)); }
     });
     const release = (e) => {
+      if (ringed()) { touches.delete(e.pointerId); drag = null; return; }
       touches.delete(e.pointerId);
       if (pinch) { if (touches.size < 2) pinch = null; drag = null; return; }
       const was = drag; drag = null; atlas.classList.remove("turning", "panning");
@@ -684,7 +688,7 @@
     });
     // scroll zooms toward the pointer; a trackpad pinch arrives as ctrl+wheel (Safari: gesture events)
     atlas.addEventListener("wheel", (e) => {
-      if (shut()) return;   // the strip lets the page scroll
+      if (shut() || ringed()) return;   // the strip, and the ring, let the page scroll
       // a lit map sits in a page: a plain wheel scrolls the page unless the map was clicked into
       if (lit && !engaged && !e.ctrlKey && !e.metaKey) {
         hint.hidden = false; clearTimeout(hintT); hintT = setTimeout(() => { hint.hidden = true; }, 1400);
@@ -735,9 +739,98 @@
     };
   };
 
+  // ---- the ring: an article's neighbours by true similarity ----
+  // The map squeezes meaning into three dimensions, so distances on it lie a little. The ring
+  // puts the article at the centre and each neighbour at a radius of 1 - its cosine similarity
+  // to it, measured on the full vectors. Around the ring neighbours are ordered by a walk from
+  // each to the nearest next one on the map, so related ones sit together. Links are hollow.
+  const ringView = (root, me, near, links) => {
+    const linked = new Set(links.map((t) => t.href));
+    const seen = new Set(near.map((t) => t.href));
+    const dots = [...near.map((t) => ({ ...t, n: true, l: linked.has(t.href) })), ...links.filter((t) => !seen.has(t.href)).map((t) => ({ ...t, n: false, l: true }))]
+      .filter((t) => typeof t.cos === "number");
+    if (!dots.length) return null;
+    // the walk: start at the most similar, step to the nearest unvisited on the map
+    const order = [], left = dots.slice().sort((a, b) => b.cos - a.cos);
+    let at = left.shift(); order.push(at);
+    while (left.length) {
+      let bi = 0, bd = Infinity;
+      left.forEach((t, i) => { const d = Math.hypot(t.p[0] - at.p[0], t.p[1] - at.p[1], t.p[2] - at.p[2]); if (d < bd) { bd = d; bi = i; } });
+      at = left.splice(bi, 1)[0]; order.push(at);
+    }
+    order.forEach((t, i) => { t.a = (i / order.length) * Math.PI * 2 - Math.PI / 2; });
+    // guide rings every 0.05 when the neighbours are close together, every 0.1 otherwise
+    const cmax = Math.max(...dots.map((t) => t.cos)), cmin = Math.min(...dots.map((t) => t.cos));
+    const step = cmax - cmin < 0.2 ? 0.05 : 0.1;
+    const hi = Math.min(1, Math.ceil(cmax / step + 1e-6) * step), lo = Math.max(0, Math.floor(cmin / step - 1e-6) * step);
+    const cv = document.createElement("canvas"); cv.className = "atlas-ring"; root.append(cv);
+    const tag = document.createElement("a"); tag.className = "atlas-tag hit-tag ring-tag"; tag.hidden = true; root.append(tag);
+    const g = cv.getContext("2d");
+    let w = 0, h = 0, hover = null, R0 = 0;
+    const draw = () => {
+      if (!root.classList.contains("ringed")) return;
+      w = root.clientWidth; h = root.clientHeight;
+      const dpr = devicePixelRatio || 1;
+      cv.width = w * dpr; cv.height = h * dpr; cv.style.width = w + "px"; cv.style.height = h + "px";
+      g.setTransform(dpr, 0, 0, dpr, 0, 0); g.clearRect(0, 0, w, h);
+      const css = getComputedStyle(document.documentElement), v = (n) => css.getPropertyValue(n).trim();
+      const fg = v("--fg"), mu = v("--mu"), ac = v("--ac");
+      const cx = w / 2, cy = h / 2, small = h < 160;
+      R0 = Math.min(w, h) / 2 - (small ? 8 : 34);
+      // nearer the centre is closer in meaning; the centre itself would be the article's own 1.0
+      const rad = (c) => 18 + ((hi - c) / Math.max(0.05, hi - lo)) * (R0 - 18);
+      g.font = "10.5px " + v("--mono"); g.textAlign = "left"; g.textBaseline = "middle";
+      for (let c = hi; c >= lo - 1e-6; c -= step) {
+        const r = rad(c);
+        g.strokeStyle = mu; g.globalAlpha = 0.25; g.lineWidth = 1;
+        g.beginPath(); g.arc(cx, cy, r, 0, Math.PI * 2); g.stroke();
+        if (!small) { g.globalAlpha = 0.7; g.fillStyle = mu; g.fillText(c.toFixed(step < 0.1 ? 2 : 1), cx + r * Math.cos(-0.35) + 3, cy + r * Math.sin(-0.35)); }
+      }
+      for (const t of dots) { const r = rad(t.cos); t.x = cx + r * Math.cos(t.a); t.y = cy + r * Math.sin(t.a); }
+      g.lineWidth = 1;
+      for (const t of dots) {
+        g.strokeStyle = t.n ? ac : fg; g.globalAlpha = t === hover ? 0.7 : t.n ? 0.25 : 0.14;
+        g.beginPath(); g.moveTo(cx, cy); g.lineTo(t.x, t.y); g.stroke();
+      }
+      const sq = (x, y, s) => g.fillRect(Math.round(x - s / 2), Math.round(y - s / 2), s, s);
+      for (const t of dots) {
+        const s = t === hover ? 9 : small ? 4 : 6;
+        if (t.n) { g.globalAlpha = 0.85; g.fillStyle = ac; sq(t.x, t.y, s); }
+        if (t.l) { g.globalAlpha = 0.85; g.strokeStyle = fg; const k = s + (t.n ? 5 : 1); g.strokeRect(Math.round(t.x - k / 2) + 0.5, Math.round(t.y - k / 2) + 0.5, k - 1, k - 1); }
+      }
+      g.globalAlpha = 1; g.fillStyle = ac; sq(cx, cy, small ? 6 : 9);
+      if (hover) {
+        tag.hidden = false; tag.textContent = (hover.title.length > 48 ? hover.title.slice(0, 46).trimEnd() + "…" : hover.title) + "  " + hover.cos.toFixed(2);
+        tag.href = hover.href; tag.title = hover.title;
+        const right = hover.x > w * 0.6;
+        tag.style.transform = `translate(${Math.round(hover.x)}px,${Math.round(hover.y)}px) translate(${right ? "calc(-100% - 12px)" : "12px"},-50%)`;
+      } else tag.hidden = true;
+    };
+    const pick = (e) => {
+      const r = root.getBoundingClientRect(), x = e.clientX - r.left, y = e.clientY - r.top;
+      let best = null, bd = 14 * 14;
+      for (const t of dots) { const d = (t.x - x) ** 2 + (t.y - y) ** 2; if (d < bd) { bd = d; best = t; } }
+      return best;
+    };
+    const set = (t) => { if (t !== hover) { hover = t; draw(); } root.classList.toggle("aim", !!t); };
+    const live = () => root.classList.contains("ringed") && !(matchMedia("(max-width: 899px)").matches && !root.classList.contains("open"));
+    cv.addEventListener("pointermove", (e) => { if (e.pointerType === "mouse" && live()) set(pick(e)); });
+    cv.addEventListener("pointerleave", (e) => { if (e.pointerType === "mouse") set(null); });
+    cv.addEventListener("click", (e) => {
+      if (!live()) return;
+      const t = pick(e);
+      if (!t) { set(null); return; }
+      if (e.pointerType === "mouse" || t === hover) location.href = t.href; else set(t);
+    });
+    tag.addEventListener("pointerdown", (e) => e.stopPropagation());
+    new ResizeObserver(draw).observe(root);
+    new MutationObserver(draw).observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
+    return { draw };
+  };
+
   // ---- the atlas on each page ----
   const atlasData = (root) => { try { return JSON.parse($("script.atlas-data", root)?.textContent || "{}"); } catch { return {}; } };
-  const dotsOf = (list) => (list || []).map(([x, y, z, title, slug]) => ({ p: [x, y, z], title, href: slug ? "/article/" + encodeURIComponent(slug) : "" }));
+  const dotsOf = (list) => (list || []).map(([x, y, z, title, slug, cos]) => ({ p: [x, y, z], title, href: slug ? "/article/" + encodeURIComponent(slug) : "", cos }));
   const bootAtlas = async (root) => {
     const mode = root.dataset.mode || "landing";
     if (mode === "landing") { await createAtlas(root); return; }
@@ -763,7 +856,22 @@
       const api = await createAtlas(root, { mode, compact: true });
       if (!api) return;
       const [me] = dotsOf([d.self]);
-      api.setCenter(me.p); api.setHits([me]); api.setNeighbours(dotsOf(d.near)); api.setLinks(dotsOf(d.links)); api.fit();
+      const near = dotsOf(d.near), links = dotsOf(d.links);
+      api.setCenter(me.p); api.setHits([me]); api.setNeighbours(near); api.setLinks(links); api.fit();
+      // map | ring, remembered
+      const views = $(".amap-views", root.closest(".amap-wrap") || document);
+      const ring = ringView(root, me, near, links);
+      if (!views || !ring) return;
+      views.hidden = false;
+      const show = (view) => {
+        root.classList.toggle("ringed", view === "ring");
+        $$("button", views).forEach((b) => b.classList.toggle("on", b.dataset.view === view));
+        try { localStorage.setItem("atlasView", view); } catch {}
+        ring.draw();
+      };
+      views.addEventListener("click", (e) => { const b = e.target.closest("button"); if (b) show(b.dataset.view); });
+      let pref = "map"; try { pref = localStorage.getItem("atlasView") || "map"; } catch {}
+      show(pref);
     }
   };
   const atlasEl = $("#atlas");

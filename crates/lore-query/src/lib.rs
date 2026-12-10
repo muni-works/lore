@@ -654,6 +654,19 @@ impl Lore {
         index.search(&v, k + 1, 400).into_iter().map(|(id, _)| id).filter(|&id| id != rowid).take(k).collect()
     }
 
+    /// Cosine similarity of two articles' vectors, when both are in the vector store.
+    pub fn cosine(&self, a: u32, b: u32) -> Option<f32> {
+        let index = self.semantic.as_ref()?.current()?;
+        let (va, vb) = (index.vector(index.position(a)?), index.vector(index.position(b)?));
+        let (mut d, mut na, mut nb) = (0f32, 0f32, 0f32);
+        for (x, y) in va.iter().zip(vb.iter()) {
+            d += x * y;
+            na += x * x;
+            nb += y * y;
+        }
+        (na > 0.0 && nb > 0.0).then(|| d / (na.sqrt() * nb.sqrt()))
+    }
+
     /// A random article slug, preferring ones with some substance.
     pub fn random(&self) -> Result<Option<String>> {
         let max = self.total;

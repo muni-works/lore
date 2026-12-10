@@ -426,9 +426,11 @@ fn article_map(s: &AppState, base: &str, title: &str) -> Result<String> {
     let Some(atlas) = &s.atlas else { return Ok(String::new()) };
     let Some(id) = rowid_of(s, base)? else { return Ok(String::new()) };
     let Some(me) = atlas.position(id) else { return Ok(String::new()) };
-    let dot = |p: [f32; 3], t: &str, slug: &str| {
+    // the last field is the true cosine similarity to the article, for the ring view
+    let dot = |p: [f32; 3], t: &str, slug: &str, r: u32| {
         let [x, y, z] = round3(p);
-        serde_json::json!([x, y, z, clean_title(t), slug])
+        let cos = s.cosine(id, r).map(|c| (c as f64 * 1000.0).round() / 1000.0);
+        serde_json::json!([x, y, z, clean_title(t), slug, cos])
     };
     let near_ids = s.neighbours_of(id, 30);
     let links = s.links(base)?;
@@ -445,7 +447,7 @@ fn article_map(s: &AppState, base: &str, title: &str) -> Result<String> {
                 by_id.query_row([r], |x| Ok((x.get(0)?, x.get(1)?, x.get(2)?))),
             )?;
             if let Some((slug, t, body)) = row {
-                near.push(dot(p, &named(&t, &slug, &body), &slug));
+                near.push(dot(p, &named(&t, &slug, &body), &slug, r));
             }
         }
         let mut by_slug = c.prepare_cached("SELECT rowid, title, substr(body, 1, 200) FROM articles WHERE slug = ?1")?;
@@ -460,16 +462,16 @@ fn article_map(s: &AppState, base: &str, title: &str) -> Result<String> {
             )?;
             if let Some((r, t, body)) = row {
                 if let Some(p) = atlas.position(r as u32) {
-                    out.push(dot(p, &named(&t, dst, &body), dst));
+                    out.push(dot(p, &named(&t, dst, &body), dst, r as u32));
                 }
             }
         }
         Ok((near, out))
     })?;
-    let data = json_blob(&serde_json::json!({ "self": dot(me, title, base), "near": near, "links": links }));
+    let data = json_blob(&serde_json::json!({ "self": dot(me, title, base, id), "near": near, "links": links }));
     Ok(format!(
         r#"<section class="amap-wrap">
-<h2 class="amap-h">On the map <span><i class="k-near"></i>nearest in meaning <i class="k-link"></i>linked from here</span></h2>
+<h2 class="amap-h">On the map <span class="amap-views" hidden><button type="button" data-view="map">map</button><button type="button" data-view="ring" title="Neighbours by true similarity: nearer the centre is closer in meaning">ring</button></span><span><i class="k-near"></i>nearest in meaning <i class="k-link"></i>linked from here</span></h2>
 <noscript><style>.amap-wrap {{ display: none; }}</style></noscript>
 <div class="atlas amap" id="atlas" data-built="{built}" data-mode="article" hidden>
 <canvas role="img" aria-label="This article on the map, with its nearest articles and links"></canvas>
