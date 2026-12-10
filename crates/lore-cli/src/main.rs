@@ -206,6 +206,27 @@ enum Command {
         #[arg(long)]
         limit_pages: Option<u64>,
     },
+    /// Re-strip Wikipedia bodies from the dump with the current wikitext
+    /// stripper, IN PLACE on `--db`. Run it on a copy of lore.db, never the live
+    /// file: it rewrites body/tokens and resets domains on wikipedia rows, then
+    /// rebuilds articles_fts. With --sample-out it writes JSONL and changes nothing.
+    RebodyWikipedia {
+        /// MediaWiki XML dump (.xml or .xml.bz2; bz2 is piped through lbzip2).
+        #[arg(long, default_value = "~/.gaia/corpus/enwiki-latest-pages-articles.xml.bz2")]
+        dump: String,
+        /// lbzip2 decompression threads.
+        #[arg(long, default_value = "12")]
+        threads: usize,
+        /// Stop after this many dump pages.
+        #[arg(long)]
+        limit_pages: Option<u64>,
+        /// Write {slug, body} JSONL here instead of updating the db.
+        #[arg(long)]
+        sample_out: Option<String>,
+        /// Skip the articles_fts rebuild at the end.
+        #[arg(long)]
+        skip_fts: bool,
+    },
     /// Manage background jobs.
     Jobs {
         #[command(subcommand)]
@@ -385,6 +406,9 @@ fn main() -> anyhow::Result<()> {
         }
         Command::ImagesBuild { dump, out, threads, limit_pages } => {
             cmd_images_build(&cli.db, &dump, &out, threads, limit_pages)
+        }
+        Command::RebodyWikipedia { dump, threads, limit_pages, sample_out, skip_fts } => {
+            cmd_rebody(&cli.db, &dump, threads, limit_pages, sample_out.as_deref(), skip_fts)
         }
         Command::AliasesBuild { dump, out, threads, limit_pages } => {
             cmd_aliases_build(&cli.db, &dump, &out, threads, limit_pages)
@@ -1267,6 +1291,57 @@ fn open_dump(
         .spawn()?;
     let so = c.stdout.take().expect("piped stdout");
     Ok((Box::new(BufReader::with_capacity(8 << 20, so)), Some(c)))
+}
+
+fn cmd_rebody(
+    db: &str,
+    dump: &str,
+    threads: usize,
+    limit_pages: Option<u64>,
+    sample_out: Option<&str>,
+    skip_fts: bool,
+) -> anyhow::Result<()> {
+    let canon = std::fs::canonicalize(db)?;
+    anyhow::ensure!(
+        sample_out.is_some() || !canon.ends_with("code/lore/data/lore.db"),
+        "refusing to rebody the live {}; copy it first", canon.display()
+    );
+    let t0 = std::time::Instant::now();
+    let conn = if sample_out.is_some() {
+        rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?
+    } else {
+        rusqlite::Connection::open(db)?
+    };
+    let mut file = sample_out.map(std::fs::File::create).transpose()?.map(std::io::BufWriter::new);
+    let (reader, mut child) = open_dump(dump, threads)?;
+    let st = lore_collect::wikirebody::rebody(
+        reader,
+        &conn,
+        limit_pages,
+        file.as_mut().map(|f| f as &mut dyn std::io::Write),
+    )?;
+    if let Some(c) = child.as_mut() {
+        if limit_pages.is_some() {
+            let _ = c.kill();
+        }
+        let _ = c.wait();
+    }
+    eprintln!("{st:#?}");
+    eprintln!("rebody: {:.1} min", t0.elapsed().as_secs_f64() / 60.0);
+    if sample_out.is_some() {
+        return Ok(());
+    }
+    if !skip_fts {
+        let t1 = std::time::Instant::now();
+        eprintln!("rebuilding articles_fts");
+        conn.execute_batch("INSERT INTO articles_fts(articles_fts) VALUES('rebuild')")?;
+        eprintln!("fts rebuild: {:.1} min", t1.elapsed().as_secs_f64() / 60.0);
+    }
+    // Restores the FTS update trigger dropped for the pass.
+    drop(conn);
+    lore_db::LoreDb::open(db)?;
+    eprintln!("total: {:.1} min", t0.elapsed().as_secs_f64() / 60.0);
+    Ok(())
 }
 
 fn cmd_aliases_build(db: &str, dump: &str, out: &str, threads: usize, limit_pages: Option<u64>) -> anyhow::Result<()> {

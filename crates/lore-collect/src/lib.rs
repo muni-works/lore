@@ -21,6 +21,8 @@ pub mod thingiverse;
 pub mod wikiimages;
 pub mod wikilinks;
 pub mod wikipedia;
+pub mod wikirebody;
+pub mod wikitext;
 
 /// Statistics returned by a collector run.
 #[derive(Debug, Default)]

@@ -79,18 +79,60 @@ const DOMAIN_KEYWORDS: &[(&str, &[&str])] = &[
 
 /// Classify text into engineering/STEM domains based on keyword matching.
 ///
+/// Keywords match whole words only ("pid" doesn't fire on "rapid", "casting"
+/// not on "broadcasting"), and a domain needs enough hits for the text's
+/// length: one per ~800 words, and two distinct keywords once the text is
+/// longer than a paragraph. A single passing mention of "temperature" in a
+/// 15,000-word biography no longer tags it thermodynamics.
+///
 /// Returns all matching domain names. An article can belong to multiple domains.
 pub fn classify_domains(text: &str) -> Vec<String> {
     let lower = text.to_lowercase();
+    let words = lower.split_whitespace().count();
+    let min_hits = (words / 800).max(1);
+    let min_distinct = if words > 300 { 2 } else { 1 };
     let mut domains = Vec::new();
 
     for &(domain, keywords) in DOMAIN_KEYWORDS {
-        if keywords.iter().any(|kw| lower.contains(kw)) {
+        let mut hits = 0usize;
+        let mut distinct = 0usize;
+        for kw in keywords.iter() {
+            let n = count_word(&lower, kw);
+            hits += n;
+            distinct += (n > 0) as usize;
+        }
+        if hits >= min_hits && distinct >= min_distinct {
             domains.push(domain.to_string());
         }
     }
 
     domains
+}
+
+/// Occurrences of `kw` in `hay` bounded by non-alphanumerics on both sides.
+/// A trailing plural "s" is allowed ("beams", "alloys").
+fn count_word(hay: &str, kw: &str) -> usize {
+    let b = hay.as_bytes();
+    let mut n = 0;
+    let mut from = 0;
+    while let Some(p) = hay[from..].find(kw) {
+        let start = from + p;
+        let mut end = start + kw.len();
+        let before_ok = start == 0 || !is_word_byte(b[start - 1]);
+        if end < b.len() && b[end] == b's' {
+            end += 1;
+        }
+        let after_ok = end >= b.len() || !is_word_byte(b[end]);
+        if before_ok && after_ok {
+            n += 1;
+        }
+        from = start + kw.len();
+    }
+    n
+}
+
+fn is_word_byte(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || c >= 0x80
 }
 
 /// Classify all articles where domains = '[]'. Returns count classified.
@@ -194,6 +236,23 @@ mod tests {
             domains.len() >= 4,
             "should match at least 4 domains, got {domains:?}"
         );
+    }
+
+    #[test]
+    fn whole_words_only() {
+        assert!(classify_domains("The rapid broadcasting of the news").is_empty());
+        assert_eq!(classify_domains("A PID loop"), vec!["controls"]);
+    }
+
+    #[test]
+    fn long_text_needs_density() {
+        // A long non-technical text with scattered incidental keywords.
+        let filler = "The emperor marched his army across the river and the people cheered. ".repeat(200);
+        let text = format!("{filler} The temperature fell. Under great stress he wrote a proof. {filler}");
+        assert!(classify_domains(&text).is_empty(), "got {:?}", classify_domains(&text));
+        // A long technical text still classifies.
+        let tech = "Heat transfer by conduction and convection depends on temperature and thermal conductivity. ".repeat(150);
+        assert!(classify_domains(&tech).contains(&"thermodynamics".to_string()));
     }
 
     #[test]
