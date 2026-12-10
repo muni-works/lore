@@ -38,6 +38,19 @@ pub fn source_weight(source: &str) -> f32 {
     }
 }
 
+const STOP: &[&str] = &[
+    "a", "an", "the", "of", "in", "on", "for", "to", "and", "or", "is", "are", "was", "were", "do", "does",
+    "did", "how", "what", "why", "who", "when", "where", "which", "work", "works", "with", "by", "from",
+];
+
+/// How specific a query is, 0..=1: 0 for one or two content words, 1 from
+/// four up. Specific queries ("neuro pid controller") often want a paper or
+/// patent, so the source and popularity priors fade as this rises.
+pub fn specificity(words: &[String]) -> f32 {
+    let n = words.iter().filter(|w| !STOP.contains(&w.as_str())).count() as f32;
+    ((n - 2.0) / 2.0).clamp(0.0, 1.0)
+}
+
 /// Lowercase alphanumerics, single spaces.
 pub fn norm(s: &str) -> String {
     s.split(|c: char| !c.is_alphanumeric())
@@ -81,18 +94,21 @@ pub struct Ranker {
     indeg: HashMap<String, u32>,
     /// False → plain RRF (no priors), as before.
     priors: bool,
+    spec: f32,
 }
 
 impl Ranker {
     pub fn new(q: &str, indeg: HashMap<String, u32>) -> Self {
         let q = norm(q);
         let words = q.split(' ').filter(|w| !w.is_empty()).map(String::from).collect();
-        Self { q, words, indeg, priors: true }
+        let words: Vec<String> = words;
+        let spec = specificity(&words);
+        Self { q, words, indeg, priors: true, spec }
     }
 
     /// No priors: plain reciprocal rank fusion.
     pub fn plain() -> Self {
-        Self { q: String::new(), words: vec![], indeg: HashMap::new(), priors: false }
+        Self { q: String::new(), words: vec![], indeg: HashMap::new(), priors: false, spec: 0.0 }
     }
 
     fn asks(&self, w: &[&str]) -> bool {
@@ -114,7 +130,9 @@ impl Ranker {
             return 1.0;
         }
         let n = self.indeg.get(&h.slug).copied().unwrap_or(0) as f32;
-        let mut m = source_weight(&h.source) * (1.0 + POP * n.ln_1p());
+        let w = source_weight(&h.source);
+        let w = w + (1.0 - w) * self.spec;
+        let mut m = w * (1.0 + POP * (1.0 - self.spec) * n.ln_1p());
         if self.exact(&h.title) {
             m *= EXACT;
         }
@@ -153,7 +171,7 @@ impl Ranker {
             }
         }
         let hits: Vec<Hit> = v.into_iter().map(|(h, _)| h).collect();
-        if !self.priors || self.wants_patents() {
+        if !self.priors || self.wants_patents() || self.spec >= 1.0 {
             return hits;
         }
         cap_source(hits, "patent", PATENT_CAP, PATENT_WINDOW)

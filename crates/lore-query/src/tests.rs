@@ -364,3 +364,19 @@ fn rank_pinned_stays_first() {
     let out = r.order(vec![(hit("a", "A"), 0.01), (hit("b", "B"), 0.02)], Some("a"));
     assert_eq!(slugs(&out), vec!["a", "b"]);
 }
+
+#[test]
+fn rank_specific_queries_fade_priors() {
+    let w = |q: &str| rank::norm(q).split(' ').map(String::from).collect::<Vec<_>>();
+    assert_eq!(rank::specificity(&w("how do vaccines work")), 0.0);
+    assert_eq!(rank::specificity(&w("neuro pid controller")), 0.5);
+    assert_eq!(rank::specificity(&w("improving adam stochastic optimizer")), 1.0);
+    // a specific query lets a patent beat a popular wiki page on equal RRF
+    let indeg = HashMap::from([("adam".to_string(), 5_000u32)]);
+    let r = Ranker::new("improving adam stochastic optimizer", indeg);
+    let out = r.order(
+        vec![(hit("adam", "Adam"), 0.02), (src_hit("p1", "Improving Adam", "patent"), 0.021)],
+        None,
+    );
+    assert_eq!(slugs(&out)[0], "p1");
+}
