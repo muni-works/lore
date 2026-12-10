@@ -149,6 +149,10 @@ pub fn title_is_id(title: &str) -> bool {
     if digits == n && n <= 4 {
         return false;
     }
+    // content hashes (s2orc sha1 = 40 hex, sha256 = 64 hex); may be digit-light
+    if matches!(n, 32 | 40 | 64) && t.chars().all(|c| c.is_ascii_hexdigit()) {
+        return true;
+    }
     n > 0 && n <= 32 && !t.contains(char::is_whitespace) && digits * 2 >= n
 }
 
@@ -332,10 +336,18 @@ mod title_tests {
 
     #[test]
     fn ids() {
-        for t in ["W2033442379", "7034926", "2108.09675v1", "a126972"] {
+        for t in [
+            "W2033442379",
+            "7034926",
+            "2108.09675v1",
+            "a126972",
+            "fdbe1cbd1b9a0ff5f8d1e1d4d0b7a0f2c3e4d5ab",
+            "abcdefabcdefabcdefabcdefabcdefabcdefabcd",
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        ] {
             assert!(title_is_id(t), "{t}");
         }
-        for t in ["Entropy", "General Relativity", "C++", "1984", "H2O", "2006"] {
+        for t in ["Entropy", "General Relativity", "C++", "1984", "H2O", "2006", "deadbeef", "Facade"] {
             assert!(!title_is_id(t), "{t}");
         }
     }

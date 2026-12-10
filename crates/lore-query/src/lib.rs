@@ -21,6 +21,9 @@ use lore_embed::vecstore::VecIndex;
 use rusqlite::{params, OptionalExtension};
 use serde::Serialize;
 
+pub mod rank;
+pub use rank::Ranker;
+
 /// Connections in the default pool.
 pub const POOL: usize = 4;
 /// How many related items an article shows.
@@ -264,6 +267,8 @@ pub struct Lore {
     semantic: Option<Semantic>,
     /// Wikilinks recovered from the dump (`lore links-build`), if present.
     links_db: Option<Mutex<rusqlite::Connection>>,
+    /// Popularity prior (`lore links-rank`), if present.
+    rank_db: Option<Mutex<rusqlite::Connection>>,
 }
 
 /// A citation recovered from the dump (`refs` in links.db).
@@ -301,6 +306,14 @@ pub fn links_db_path(db_path: &str) -> PathBuf {
     Path::new(db_path).with_file_name("links.db")
 }
 
+/// Default `rank.db` location: `LORE_RANK_DB`, else next to `lore.db`.
+pub fn rank_db_path(db_path: &str) -> PathBuf {
+    if let Ok(p) = std::env::var("LORE_RANK_DB") {
+        return PathBuf::from(p);
+    }
+    Path::new(db_path).with_file_name("rank.db")
+}
+
 impl Lore {
     /// Open the db at `path` read-only, build the level index, and configure
     /// semantic search from the environment.
@@ -308,7 +321,7 @@ impl Lore {
         let pool = (0..POOL)
             .map(|_| LoreDb::open_readonly(path))
             .collect::<Result<Vec<_>>>()?;
-        let lore = Self::from_pool(pool, Semantic::from_env())?.with_links(&links_db_path(path));
+        let lore = Self::from_pool(pool, Semantic::from_env())?.with_links(&links_db_path(path)).with_rank(&rank_db_path(path));
         tracing::info!(
             parents = lore.levels.children.len(),
             total = lore.total,
@@ -332,6 +345,7 @@ impl Lore {
             total: total as u64,
             semantic,
             links_db: None,
+            rank_db: None,
         })
     }
 
@@ -350,6 +364,44 @@ impl Lore {
             Err(e) => tracing::warn!("links db {} unusable: {e}", path.display()),
         }
         self
+    }
+
+    /// Attach a `rank.db` (read-only). Missing → no popularity prior.
+    pub fn with_rank(mut self, path: &Path) -> Self {
+        if !path.exists() {
+            return self;
+        }
+        let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        match rusqlite::Connection::open_with_flags(path, flags) {
+            Ok(c) => {
+                tracing::info!("rank db: {}", path.display());
+                self.rank_db = Some(Mutex::new(c));
+            }
+            Err(e) => tracing::warn!("rank db {} unusable: {e}", path.display()),
+        }
+        self
+    }
+
+    /// In-link counts for `slugs` (absent → not in the map). One primary-key
+    /// lookup each; empty when there's no rank.db.
+    pub fn indeg<'a>(&self, slugs: impl IntoIterator<Item = &'a str>) -> HashMap<String, u32> {
+        let mut out = HashMap::new();
+        let Some(m) = &self.rank_db else { return out };
+        let c = m.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(mut stmt) = c.prepare_cached("SELECT n FROM indeg WHERE dst = ?1") else {
+            return out;
+        };
+        for s in slugs {
+            if let Ok(Some(n)) = stmt.query_row(params![s], |r| r.get::<_, i64>(0)).optional() {
+                out.insert(s.to_string(), n as u32);
+            }
+        }
+        out
+    }
+
+    fn ranker(&self, q: &str, lists: &[&[Hit]]) -> Ranker {
+        let slugs = lists.iter().flat_map(|l| l.iter().map(|h| h.slug.as_str()));
+        Ranker::new(q, self.indeg(slugs))
     }
 
     pub fn links_enabled(&self) -> bool {
@@ -494,7 +546,17 @@ impl Lore {
     /// off or the embeddings server is unreachable.
     pub fn search(&self, q: &str, limit: usize) -> Result<SearchResults> {
         let fts = self.with_db(|db| fts_search(db, q, limit))?;
-        let fts_only = |fts| Ok(SearchResults { hits: fts, semantic: false });
+        let pinned = fts
+            .first()
+            .filter(|h| h.slug == slugify(q))
+            .map(|h| h.slug.clone());
+        let fts_only = |fts: Vec<Hit>| {
+            let ranker = self.ranker(q, &[&fts]);
+            Ok(SearchResults {
+                hits: fuse_ranked(&ranker, fts, vec![], pinned.as_deref(), limit),
+                semantic: false,
+            })
+        };
         let Some(sem) = &self.semantic else {
             return fts_only(fts);
         };
@@ -510,12 +572,9 @@ impl Lore {
         };
         let ids: Vec<u32> = index.search(&qv, limit, 400).into_iter().map(|(id, _)| id).collect();
         let vec_hits = self.with_db(|db| hits_by_rowid(db, &ids))?;
-        let pinned = fts
-            .first()
-            .filter(|h| h.slug == slugify(q))
-            .map(|h| h.slug.clone());
+        let ranker = self.ranker(q, &[&fts, &vec_hits]);
         Ok(SearchResults {
-            hits: fuse(fts, vec_hits, pinned.as_deref(), limit),
+            hits: fuse_ranked(&ranker, fts, vec_hits, pinned.as_deref(), limit),
             semantic: true,
         })
     }
@@ -777,7 +836,8 @@ pub fn fts_search(db: &LoreDb, q: &str, limit: usize) -> Result<Vec<Hit>> {
     let sql = "SELECT a.slug, a.title, a.source, a.domains,
                       snippet(articles_fts, 1, char(2), char(3), '…', 28)
                FROM articles_fts JOIN articles a ON a.rowid = articles_fts.rowid
-               WHERE articles_fts MATCH ?1 ORDER BY rank LIMIT ?2";
+               WHERE articles_fts MATCH ?1 AND rank MATCH 'bm25(8.0, 1.0)'
+               ORDER BY rank LIMIT ?2";
     for (query, n) in [(format!("{{title}} : {fq}"), 10), (fq.clone(), limit)] {
         if hits.len() >= limit {
             break;
@@ -828,10 +888,15 @@ pub fn hits_by_rowid(db: &LoreDb, ids: &[u32]) -> Result<Vec<Hit>> {
     Ok(out)
 }
 
-/// Reciprocal rank fusion (k = 60) of FTS and vector hits. `pinned` (the
-/// exact-slug hit) stays first; the FTS row wins for duplicates (it has
-/// highlighted snippets); results are deduped by lowercase title.
+/// Reciprocal rank fusion (k = 60) of FTS and vector hits, no priors.
+/// `pinned` (the exact-slug hit) stays first; the FTS row wins for duplicates
+/// (it has highlighted snippets); results are deduped by lowercase title.
 pub fn fuse(fts: Vec<Hit>, vec_hits: Vec<Hit>, pinned: Option<&str>, limit: usize) -> Vec<Hit> {
+    fuse_ranked(&Ranker::plain(), fts, vec_hits, pinned, limit)
+}
+
+/// [`fuse`], with each fused score scaled by the [`Ranker`]'s priors.
+pub fn fuse_ranked(r: &Ranker, fts: Vec<Hit>, vec_hits: Vec<Hit>, pinned: Option<&str>, limit: usize) -> Vec<Hit> {
     const K: f32 = 60.0;
     let mut score: HashMap<String, f32> = HashMap::new();
     let mut rows: HashMap<String, Hit> = HashMap::new();
@@ -841,18 +906,13 @@ pub fn fuse(fts: Vec<Hit>, vec_hits: Vec<Hit>, pinned: Option<&str>, limit: usiz
             rows.entry(h.slug.clone()).or_insert(h);
         }
     }
-    let mut order: Vec<(String, f32)> = score.into_iter().collect();
-    order.sort_by(|a, b| b.1.total_cmp(&a.1));
-    if let Some(p) = pinned {
-        if let Some(i) = order.iter().position(|(s, _)| s == p) {
-            let e = order.remove(i);
-            order.insert(0, e);
-        }
-    }
-    let mut titles = HashSet::new();
-    order
+    let scored: Vec<(Hit, f32)> = score
         .into_iter()
-        .filter_map(|(slug, _)| rows.remove(&slug))
+        .filter_map(|(slug, s)| rows.remove(&slug).map(|h| (h, s)))
+        .collect();
+    let mut titles = HashSet::new();
+    r.order(scored, pinned)
+        .into_iter()
         .filter(|h| titles.insert(h.title.to_lowercase()))
         .take(limit)
         .collect()

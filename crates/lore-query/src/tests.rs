@@ -268,3 +268,99 @@ fn refs_meta_and_missing_tables() {
     assert!(l.external_links("entropy").unwrap().is_empty());
     std::fs::remove_dir_all(dir).ok();
 }
+
+fn src_hit(slug: &str, title: &str, source: &str) -> Hit {
+    let mut h = hit(slug, title);
+    h.source = source.into();
+    h
+}
+
+#[test]
+fn rank_norm_and_exact() {
+    assert_eq!(rank::norm("  Black-Hole!! "), "black hole");
+    let r = Ranker::new("how vaccines", HashMap::new());
+    assert!(!r.exact("Vaccine"));
+    let r = Ranker::new("vaccines", HashMap::new());
+    assert!(r.exact("Vaccine"));
+    assert!(r.exact("Vaccines (intro)"));
+    assert!(!r.exact("Vaccine hesitancy"));
+    assert!(Ranker::new("DNA", HashMap::new()).exact("DNA"));
+    assert!(!Ranker::plain().exact("anything"));
+}
+
+#[test]
+fn rank_source_weights() {
+    assert_eq!(rank::source_weight("wikipedia"), 1.0);
+    assert!(rank::source_weight("openalex") < 1.0);
+    assert!(rank::source_weight("patent") < rank::source_weight("arxiv"));
+    assert!(rank::source_weight("oeis") < rank::source_weight("s2orc"));
+}
+
+#[test]
+fn rank_popularity_lifts_linked_article() {
+    // equal fused scores; the linked-to article wins
+    let indeg = HashMap::from([("vaccine".to_string(), 20_000u32)]);
+    let r = Ranker::new("how do vaccines work", indeg);
+    let out = r.order(
+        vec![(hit("vaccine-trial", "Vaccine trial"), 0.02), (hit("vaccine", "Vaccine"), 0.02)],
+        None,
+    );
+    assert_eq!(slugs(&out)[0], "vaccine");
+}
+
+#[test]
+fn rank_demotes_navigation_unless_asked() {
+    let r = Ranker::new("mercury", HashMap::new());
+    let d = hit("mercury-d", "Mercury (disambiguation)");
+    let l = hit("list-m", "List of mercury compounds");
+    let p = hit("mercury-planet", "Mercury (planet)");
+    assert!(r.prior(&d) < r.prior(&p));
+    assert!(r.prior(&l) < r.prior(&p));
+    let r = Ranker::new("list of mercury compounds", HashMap::new());
+    assert!(r.prior(&l) > r.prior(&p));
+    let r = Ranker::new("mercury disambiguation", HashMap::new());
+    assert!(r.prior(&d) >= r.prior(&p));
+}
+
+#[test]
+fn rank_exact_title_beats_better_rrf() {
+    let r = Ranker::new("entropy", HashMap::new());
+    let out = r.order(
+        vec![(hit("entropy-info", "Entropy (information theory)"), 0.033), (hit("entropy", "Entropy"), 0.016)],
+        None,
+    );
+    assert_eq!(slugs(&out)[0], "entropy");
+}
+
+#[test]
+fn rank_caps_patents() {
+    let scored: Vec<(Hit, f32)> = (0..8)
+        .map(|i| (src_hit(&format!("p{i}"), &format!("P{i}"), "patent"), 1.0 - i as f32 * 0.01))
+        .chain((0..8).map(|i| (hit(&format!("w{i}"), &format!("W{i}")), 0.1 - i as f32 * 0.001)))
+        .collect();
+    let out = Ranker::new("transformer neural network", HashMap::new()).order(scored.clone(), None);
+    let top: Vec<_> = out.iter().take(10).filter(|h| h.source == "patent").collect();
+    assert_eq!(top.len(), 2);
+    assert_eq!(out.len(), 16);
+    // the patents that were pushed out come right after the window, in order
+    assert_eq!(out[10].slug, "p2");
+    let out = Ranker::new("transformer patent", HashMap::new()).order(scored, None);
+    assert_eq!(out.iter().take(10).filter(|h| h.source == "patent").count(), 8);
+}
+
+#[test]
+fn rank_plain_is_rrf() {
+    let r = Ranker::plain();
+    let out = r.order(
+        vec![(src_hit("p", "List of x (disambiguation)", "patent"), 0.5), (hit("w", "W"), 0.1)],
+        None,
+    );
+    assert_eq!(slugs(&out), vec!["p", "w"]);
+}
+
+#[test]
+fn rank_pinned_stays_first() {
+    let r = Ranker::new("q", HashMap::from([("b".to_string(), 1_000_000u32)]));
+    let out = r.order(vec![(hit("a", "A"), 0.01), (hit("b", "B"), 0.02)], Some("a"));
+    assert_eq!(slugs(&out), vec!["a", "b"]);
+}
