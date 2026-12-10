@@ -270,6 +270,8 @@ pub struct Lore {
 
 /// How deep a paged search goes: candidates per list, and fused results kept.
 pub const DEEP: usize = 200;
+/// The first results of a paged search, ranked exactly as `search(q, HEAD)`.
+pub const HEAD: usize = 30;
 /// Hamming candidates the vector pass rescores for a deep search.
 const DEEP_RESCORE: usize = 1000;
 const CACHE_CAP: usize = 64;
@@ -535,7 +537,8 @@ impl Lore {
     /// hits by reciprocal rank fusion. Falls back to FTS alone if semantic is
     /// off or the embeddings server is unreachable.
     pub fn search(&self, q: &str, limit: usize) -> Result<SearchResults> {
-        self.search_with(q, limit, 400)
+        let mut r = self.search_with(q, &[(limit, 400)])?;
+        Ok(r.pop().unwrap_or(SearchResults { hits: vec![], semantic: false }))
     }
 
     /// `limit` results of a search starting at `offset`, cut from one deep fused
@@ -546,7 +549,19 @@ impl Lore {
         let all = match cached {
             Some(r) => r,
             None => {
-                let r = Arc::new(self.search_with(q, DEEP, DEEP_RESCORE)?);
+                // the head keeps exactly the ranking a plain `search(q, HEAD)` gives (deeper
+                // pools let long-tail neighbours outscore head articles); the deep list
+                // only fills the pages after it
+                let mut lists = self.search_with(q, &[(HEAD, 400), (DEEP, DEEP_RESCORE)])?.into_iter();
+                let (mut head, deep) = (lists.next().unwrap(), lists.next().unwrap());
+                let mut seen: HashSet<String> = head.hits.iter().map(|h| h.slug.clone()).collect();
+                let mut titles: HashSet<String> = head.hits.iter().map(|h| h.title.to_lowercase()).collect();
+                head.hits.extend(
+                    deep.hits
+                        .into_iter()
+                        .filter(|h| seen.insert(h.slug.clone()) && titles.insert(h.title.to_lowercase())),
+                );
+                let r = Arc::new(head);
                 // an FTS-only fallback (embeddings down) is not kept, so the next try can fuse
                 if r.semantic || self.semantic.is_none() {
                     self.search_cache.lock().unwrap_or_else(|e| e.into_inner()).put(key, r.clone());
@@ -561,32 +576,42 @@ impl Lore {
         })
     }
 
-    fn search_with(&self, q: &str, limit: usize, rescore: usize) -> Result<SearchResults> {
-        let fts = self.with_db(|db| fts_search(db, q, limit))?;
-        let fts_only = |fts| Ok(SearchResults { hits: fts, semantic: false });
+    /// One fused list per `(limit, rescore)` depth, sharing one query embedding
+    /// and one keyword pass (the shallower FTS lists are prefixes of the deepest).
+    fn search_with(&self, q: &str, depths: &[(usize, usize)]) -> Result<Vec<SearchResults>> {
+        let deepest = depths.iter().map(|d| d.0).max().unwrap_or(0);
+        let fts = self.with_db(|db| fts_search(db, q, deepest))?;
+        let cut = |n: usize| fts.iter().take(n).cloned().collect::<Vec<_>>();
+        let fts_only = || Ok(depths.iter().map(|&(n, _)| SearchResults { hits: cut(n), semantic: false }).collect());
         let Some(sem) = &self.semantic else {
-            return fts_only(fts);
+            return fts_only();
         };
         let Some(index) = sem.current() else {
-            return fts_only(fts);
+            return fts_only();
         };
         let qv = match sem.embedder.embed_query(q) {
             Ok(v) => v,
             Err(e) => {
                 tracing::warn!("query embedding failed, FTS only: {e:#}");
-                return fts_only(fts);
+                return fts_only();
             }
         };
-        let ids: Vec<u32> = index.search(&qv, limit, rescore.max(limit)).into_iter().map(|(id, _)| id).collect();
-        let vec_hits = self.with_db(|db| hits_by_rowid(db, &ids))?;
         let pinned = fts
             .first()
             .filter(|h| h.slug == slugify(q))
             .map(|h| h.slug.clone());
-        Ok(SearchResults {
-            hits: fuse(fts, vec_hits, pinned.as_deref(), limit),
-            semantic: true,
-        })
+        depths
+            .iter()
+            .map(|&(limit, rescore)| {
+                let ids: Vec<u32> =
+                    index.search(&qv, limit, rescore.max(limit)).into_iter().map(|(id, _)| id).collect();
+                let vec_hits = self.with_db(|db| hits_by_rowid(db, &ids))?;
+                Ok(SearchResults {
+                    hits: fuse(cut(limit), vec_hits, pinned.as_deref(), limit),
+                    semantic: true,
+                })
+            })
+            .collect()
     }
 
     /// Fetch an article. With `level`, returns that reading level of the
