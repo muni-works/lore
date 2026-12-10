@@ -153,6 +153,14 @@ pub fn query_slug(q: &str) -> String {
     out.trim_end_matches('-').to_string()
 }
 
+/// The reader's id for a section heading: [`query_slug`] without apostrophes
+/// (the import dropped them from bodies, so `Jupiter's moons` reads `Jupiters moons`).
+/// Never empty. Shared by `images-build` and the web reader so image anchors line up.
+pub fn section_id(title: &str) -> String {
+    let s = query_slug(&title.replace(['\'', '’'], ""));
+    if s.is_empty() { "section".into() } else { s }
+}
+
 /// True for titles that are really identifiers (`W2033442379`, `7034926`,
 /// `2108.09675v1`): no spaces, and mostly digits. Bulk imports keyed by
 /// filename get these; the real title is usually the body's first line.

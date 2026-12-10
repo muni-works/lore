@@ -12,7 +12,7 @@ use axum::{
     routing::get,
     Router,
 };
-use lore_query::{atlas::Atlas, clean_title, slugify, ArticleView, Level, Lore};
+use lore_query::{atlas::Atlas, clean_title, ArticleView, ArticleImage, Level, Lore};
 use serde::{Deserialize, Serialize};
 use tower_http::{compression::CompressionLayer, trace::TraceLayer};
 
@@ -280,10 +280,119 @@ fn page(title: &str, total: u64, q: &str, home: bool, main: &str) -> Html<String
 
 /// Wikipedia raw bodies are plaintext with section titles as bare short lines.
 /// Promote those to `## ` headings so they render and appear in the TOC.
+#[cfg(test)]
 fn promote_bare_headings(body: &str) -> String {
+    wiki_markdown(body, &[])
+}
+
+/// A Wikipedia body as markdown: headings recovered with the page's section list
+/// from the dump (`sections`: (level, title) in page order; may be empty), then the
+/// bare-line heuristic for the rest. A body that already has `#` headings is kept.
+fn wiki_markdown(body: &str, sections: &[(u8, String)]) -> String {
     if body.lines().any(|l| l.starts_with('#')) {
         return body.to_string();
     }
+    if sections.is_empty() {
+        return promote_lines(body);
+    }
+    promote_lines(&fix_headings(body, sections))
+}
+
+/// Compare heading text the way the import left it: no apostrophes, single spaces.
+fn heading_norm(s: &str) -> String {
+    s.replace(['\'', '’'], "").split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// How far ahead of the last matched section a heading may be found
+/// (sections whose text the import dropped never show up).
+const SECTION_WINDOW: usize = 8;
+
+/// The import flattened headings into the text: one glued onto the start of the next
+/// paragraph (`History The business…`) or several run together (`Gravitational domain
+/// and influence Planetary rings`). Walk the dump's section list in order and peel
+/// known titles off the front of each paragraph, each as its own `#` heading at its
+/// level. A prefix only counts when followed by a space and a capital (or the end).
+fn fix_headings(body: &str, sections: &[(u8, String)]) -> String {
+    let titles: Vec<(u8, String)> = sections.iter().map(|(l, t)| (*l, heading_norm(t))).filter(|(_, t)| !t.is_empty()).collect();
+    let hashes = |l: u8| "#".repeat(l.clamp(2, 4) as usize);
+    let mut out = String::with_capacity(body.len() + 256);
+    let mut cur = 0usize;
+    for (pi, para) in body.split("\n\n").enumerate() {
+        if !out.is_empty() {
+            out.push_str("\n\n");
+        }
+        // the lead's first paragraph never starts with a heading
+        if pi == 0 {
+            out.push_str(para);
+            continue;
+        }
+        let mut rest: &str = para.trim();
+        let mut heads: Vec<String> = vec![];
+        loop {
+            let glued = |t: &str| {
+                strip_heading(rest, t).filter(|r| {
+                    r.is_empty() || r.chars().next().is_some_and(|c| c.is_uppercase() || c.is_ascii_digit())
+                })
+            };
+            let mut hit = (cur..titles.len().min(cur + SECTION_WINDOW)).find_map(|j| glued(&titles[j].1).map(|r| (j, r)));
+            // an exact bare heading further on still counts (the cursor may lag)
+            if hit.is_none() && heads.is_empty() {
+                hit = (cur..titles.len()).find_map(|j| strip_heading(rest, &titles[j].1).filter(|r| r.is_empty()).map(|r| (j, r)));
+            }
+            let Some((j, r)) = hit else { break };
+            heads.push(format!("{} {}", hashes(titles[j].0), titles[j].1));
+            rest = r;
+            cur = j + 1;
+            if rest.is_empty() {
+                break;
+            }
+        }
+        if heads.is_empty() {
+            out.push_str(para);
+            continue;
+        }
+        out.push_str(&heads.join("\n\n"));
+        if !rest.is_empty() {
+            out.push_str("\n\n");
+            out.push_str(rest);
+        }
+    }
+    out
+}
+
+/// If `text` starts with heading `title` (already [`heading_norm`]ed), the rest after
+/// it with leading whitespace trimmed. Apostrophes in `text` are skipped and any run
+/// of whitespace matches one space. The title must end at a word boundary.
+fn strip_heading<'a>(text: &'a str, title: &str) -> Option<&'a str> {
+    let mut it = text.char_indices().peekable();
+    for tc in title.chars() {
+        while it.peek().is_some_and(|(_, c)| *c == '\'' || *c == '’') {
+            it.next();
+        }
+        let (_, c) = it.next()?;
+        if tc == ' ' {
+            if !c.is_whitespace() {
+                return None;
+            }
+            while it.peek().is_some_and(|(_, c)| c.is_whitespace()) {
+                it.next();
+            }
+        } else if c != tc {
+            return None;
+        }
+    }
+    let at = it.peek().map_or(text.len(), |(i, _)| *i);
+    let r = &text[at..];
+    match r.chars().next() {
+        None => Some(r),
+        Some(c) if c.is_whitespace() => Some(r.trim_start()),
+        _ => None,
+    }
+}
+
+/// The bare-line heuristic: short capitalised lines alone between blank lines
+/// become `## ` headings. Lines already marked `#` are left as they are.
+fn promote_lines(body: &str) -> String {
     let lines: Vec<&str> = body.lines().collect();
     let mut out = String::with_capacity(body.len() + 64);
     for (i, l) in lines.iter().enumerate() {
@@ -369,7 +478,24 @@ impl Linker {
 
 /// Render a body to HTML plus its contents list. `links` (anchor, dst) are linked inline
 /// where their anchor text first appears; pass `&[]` for none.
+#[cfg(test)]
 fn render_body(md: &str, links: &[(String, String)]) -> (String, Vec<(u8, String, String)>) {
+    let (html, toc, _) = render_body_figs(md, links, &[]);
+    (html, toc)
+}
+
+/// An image to set into the text: before paragraph `para` of the section whose
+/// heading id is `section` ("" = the lead).
+struct Fig {
+    section: String,
+    para: u32,
+    html: String,
+}
+
+/// [`render_body`] plus figures placed at their section and paragraph. A paragraph
+/// index past the section's end puts the figure at the end of that section. Returns
+/// the indices of figures whose section is not in the text (for a gallery).
+fn render_body_figs(md: &str, links: &[(String, String)], figs: &[Fig]) -> (String, Vec<(u8, String, String)>, Vec<usize>) {
     use pulldown_cmark::{html, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 
     let events: Vec<Event> = Parser::new_ext(md, Options::all()).collect();
@@ -379,8 +505,30 @@ fn render_body(md: &str, links: &[(String, String)]) -> (String, Vec<(u8, String
     let mut toc = Vec::new();
     let mut out: Vec<Event> = Vec::with_capacity(events.len());
     let mut used = std::collections::HashSet::new();
+    let mut placed = vec![false; figs.len()];
+    let mut cur_sec = String::new();
+    let mut pcount = 0u32;
+    // inside a list, quote, table…: paragraphs there don't count
+    let mut nest = 0u32;
+    let place = |out: &mut Vec<Event>, placed: &mut Vec<bool>, sec: &str, upto: Option<u32>| {
+        for (k, f) in figs.iter().enumerate() {
+            if !placed[k] && f.section == sec && upto.is_none_or(|n| f.para <= n) {
+                placed[k] = true;
+                out.push(Event::Html(f.html.clone().into()));
+            }
+        }
+    };
     let mut i = 0;
     while i < events.len() {
+        match &events[i] {
+            Event::Start(Tag::List(_) | Tag::BlockQuote(_) | Tag::Table(_) | Tag::FootnoteDefinition(_) | Tag::HtmlBlock) => nest += 1,
+            Event::End(TagEnd::List(_) | TagEnd::BlockQuote(_) | TagEnd::Table | TagEnd::FootnoteDefinition | TagEnd::HtmlBlock) => nest = nest.saturating_sub(1),
+            Event::Start(Tag::Paragraph) if nest == 0 && !figs.is_empty() => {
+                place(&mut out, &mut placed, &cur_sec, Some(pcount));
+                pcount += 1;
+            }
+            _ => {}
+        }
         if let Event::Start(Tag::Heading { level, .. }) = &events[i] {
             // collect heading text
             let mut j = i + 1;
@@ -402,10 +550,7 @@ fn render_body(md: &str, links: &[(String, String)]) -> (String, Vec<(u8, String
                 HeadingLevel::H3 => 3,
                 _ => 4,
             };
-            let mut id = slugify(&text);
-            if id.is_empty() {
-                id = "section".into();
-            }
+            let mut id = lore_core::section_id(&text);
             let base = id.clone();
             let mut k = 2;
             while !used.insert(id.clone()) {
@@ -415,6 +560,10 @@ fn render_body(md: &str, links: &[(String, String)]) -> (String, Vec<(u8, String
             if lvl <= 3 {
                 toc.push((lvl, id.clone(), text.clone()));
             }
+            // what is left of the section before ends here
+            place(&mut out, &mut placed, &cur_sec, None);
+            cur_sec = id.clone();
+            pcount = 0;
             out.push(Event::Html(
                 format!(r#"<h{lvl} id="{id}">"#).into(),
             ));
@@ -451,9 +600,11 @@ fn render_body(md: &str, links: &[(String, String)]) -> (String, Vec<(u8, String
         }
         i += 1;
     }
+    place(&mut out, &mut placed, &cur_sec, None);
     let mut s = String::new();
     html::push_html(&mut s, out.into_iter());
-    (s, toc)
+    let unplaced = placed.iter().enumerate().filter(|(_, p)| !**p).map(|(k, _)| k).collect();
+    (s, toc, unplaced)
 }
 
 fn source_str(s: &lore_core::Source) -> String {
@@ -610,6 +761,10 @@ struct Extras {
     linked_total: usize,
     categories: Vec<String>,
     refs: Vec<lore_query::Citation>,
+    /// Article images from images.db (original page, any level), lead included.
+    images: Vec<ArticleImage>,
+    /// Section headings from the dump, to repair flattened headings; original level only.
+    sections: Vec<(u8, String)>,
 }
 
 /// Outgoing links considered for Related and checked for existence.
@@ -624,6 +779,12 @@ fn article_extras(s: &AppState, v: &ArticleView) -> Result<Extras> {
     let versions: std::collections::HashSet<&str> =
         v.levels.iter().map(|(_, sl)| sl.as_str()).chain([base, v.article.slug.as_str()]).collect();
 
+    if wiki {
+        x.images = s.images(base)?;
+        if v.current == Level::Original {
+            x.sections = s.sections(base)?;
+        }
+    }
     let (outs, sample) = if wiki && s.links_enabled() {
         x.image = s.page_meta(base)?.and_then(|m| m.image).map(|i| {
             i.trim_start_matches("File:").trim_start_matches("Image:").trim().to_string()
@@ -636,6 +797,11 @@ fn article_extras(s: &AppState, v: &ArticleView) -> Result<Extras> {
     } else {
         (vec![], vec![])
     };
+
+    // no lead image in page_meta: the first infobox image stands in
+    if x.image.is_none() {
+        x.image = x.images.iter().find(|i| i.kind == "infobox").map(|i| i.file.clone());
+    }
 
     // one batched lookup for every slug we may show
     let mut want: Vec<String> = outs.iter().map(|(_, d)| d.clone()).collect();
@@ -735,13 +901,56 @@ fn wm_thumb(name: &str, width: u32) -> String {
     format!("https://en.wikipedia.org/wiki/Special:FilePath/{}?width={width}", file_path_encode(name))
 }
 
-fn lead_image(name: &str) -> String {
+fn lead_image(name: &str, caption: &str) -> String {
     let file = file_path_encode(name);
     format!(
-        r#"<figure class="lead-img"><img src="{a}" srcset="{b} 2x" alt="" width="330" loading="lazy" decoding="async" referrerpolicy="no-referrer" onerror="this.closest('figure').remove()"><figcaption><a href="https://en.wikipedia.org/wiki/File:{file}" target="_blank" rel="noopener noreferrer">image: Wikimedia ↗</a></figcaption></figure>"#,
+        r#"<figure class="lead-img"><img class="lb" src="{a}" srcset="{b} 2x" alt="{cap}" width="330" loading="lazy" decoding="async" referrerpolicy="no-referrer" data-full="{full}" data-caption="{cap}" data-credit="{credit}" onerror="this.closest('figure').remove()"><figcaption><a href="{credit}" target="_blank" rel="noopener noreferrer">image: Wikimedia ↗</a></figcaption></figure>"#,
         a = esc(&wm_thumb(name, 330)),
         b = esc(&wm_thumb(name, 660)),
+        full = esc(&wm_thumb(name, 1280)),
+        cap = esc(caption),
+        credit = esc(&format!("https://en.wikipedia.org/wiki/File:{file}")),
     )
+}
+
+/// A file name compared the way MediaWiki does: first letter case-insensitive, `_` = space.
+fn file_key(name: &str) -> String {
+    let n = name.trim().trim_start_matches("File:").trim_start_matches("Image:").replace('_', " ");
+    let mut cs = n.chars();
+    cs.next().map(|f| f.to_uppercase().chain(cs).collect()).unwrap_or_default()
+}
+
+/// Most images set into one section's text; the rest go to the gallery.
+const INLINE_PER_SECTION: usize = 4;
+
+/// One article image: an inline figure (`gallery` false) or a gallery tile. The
+/// image opens the lightbox (app.js) at 1280px; the credit links the File: page.
+fn image_figure(img: &ArticleImage, gallery: bool) -> String {
+    let file = file_path_encode(&img.file);
+    let credit = format!("https://en.wikipedia.org/wiki/File:{file}");
+    let (w, class) = if gallery { (240, "gal-item") } else { (300, "fig") };
+    let cap = esc(&img.caption);
+    let capline = if gallery || img.caption.is_empty() {
+        String::new()
+    } else {
+        format!("<span class=\"fig-cap\">{cap}</span> ")
+    };
+    format!(
+        r#"<figure class="{class}"><img class="lb" src="{a}" srcset="{a} 1x, {b} 2x" alt="{cap}" width="{w}" loading="lazy" decoding="async" referrerpolicy="no-referrer" data-full="{full}" data-caption="{cap}" data-credit="{credit}" onerror="this.closest('figure').remove()"><figcaption>{capline}<a class="credit" href="{credit}" target="_blank" rel="noopener noreferrer" title="{t}">Wikimedia ↗</a></figcaption></figure>"#,
+        a = esc(&wm_thumb(&img.file, w)),
+        b = esc(&wm_thumb(&img.file, w * 2)),
+        full = esc(&wm_thumb(&img.file, 1280)),
+        credit = esc(&credit),
+        t = esc(&img.file),
+    )
+}
+
+fn render_gallery(imgs: &[&ArticleImage]) -> String {
+    if imgs.is_empty() {
+        return String::new();
+    }
+    let items: String = imgs.iter().map(|i| image_figure(i, true)).collect();
+    format!(r#"<section class="gallery"><h2 class="panel-h">Gallery · {}</h2><div class="gal-grid">{items}</div></section>"#, imgs.len())
 }
 
 /// Related, Linked from and Categories: in the rail on wide screens, after the article on narrow.
@@ -863,12 +1072,38 @@ fn render_article(v: &ArticleView, total: u64, map: &str, x: &Extras) -> Html<St
     prov.extend(a.domains.iter().take(2).map(|d| esc(d)));
     let prov = prov.join(" · ");
 
-    let md = if source.as_str() == "wikipedia" && v.current == Level::Original {
-        promote_bare_headings(&a.body)
+    let original_wiki = source.as_str() == "wikipedia" && v.current == Level::Original;
+    let md = if original_wiki {
+        wiki_markdown(&a.body, &x.sections)
     } else {
         a.body.clone()
     };
-    let (body_html, toc) = render_body(&md, &x.links);
+    // the lead image sits at the top; everything else inline (original text) or in the gallery
+    let lead_key = x.image.as_deref().map(file_key);
+    let rest: Vec<&ArticleImage> = x.images.iter().filter(|i| Some(file_key(&i.file)) != lead_key).collect();
+    let mut gallery: Vec<&ArticleImage> = vec![];
+    let mut inline: Vec<&ArticleImage> = vec![];
+    let mut per_sec: std::collections::HashMap<&str, usize> = Default::default();
+    for i in rest {
+        let n = per_sec.entry(i.section.as_str()).or_default();
+        if original_wiki && i.kind != "gallery" && *n < INLINE_PER_SECTION {
+            *n += 1;
+            inline.push(i);
+        } else {
+            gallery.push(i);
+        }
+    }
+    let figs: Vec<Fig> = inline
+        .iter()
+        .map(|i| Fig { section: i.section.clone(), para: i.para, html: image_figure(i, false) })
+        .collect();
+    let (body_html, toc, unplaced) = render_body_figs(&md, &x.links, &figs);
+    // a section the text doesn't have: gallery, in page order
+    let mut gal: Vec<&ArticleImage> = unplaced.iter().map(|&k| inline[k]).collect();
+    gal.extend(gallery);
+    let ord = |i: &ArticleImage| x.images.iter().position(|j| std::ptr::eq(j, i)).unwrap_or(0);
+    gal.sort_by_key(|i| ord(i));
+    let gallery_html = render_gallery(&gal);
 
     let rail = if toc.len() >= 2 {
         let items: String = toc
@@ -888,7 +1123,12 @@ fn render_article(v: &ArticleView, total: u64, map: &str, x: &Extras) -> Html<St
     // the rail holds only the contents, sticky; the rest sits under the text, in the page's own scroll
     let side = if rail.is_empty() { String::new() } else { format!(r#"<aside class="side">{rail}</aside>"#) };
     let panels = if panels.is_empty() { panels } else { format!(r#"<div class="around">{panels}</div>"#) };
-    let figure = x.image.as_deref().map(lead_image).unwrap_or_default();
+    let lead_cap = lead_key
+        .as_ref()
+        .and_then(|k| x.images.iter().find(|i| file_key(&i.file) == *k))
+        .map(|i| i.caption.as_str())
+        .unwrap_or("");
+    let figure = x.image.as_deref().map(|f| lead_image(f, lead_cap)).unwrap_or_default();
     let sources = render_sources(&x.refs);
 
     // the blended Related list replaces the plain one when there is one
@@ -917,6 +1157,7 @@ fn render_article(v: &ArticleView, total: u64, map: &str, x: &Extras) -> Html<St
 <h1 class="display">{title}</h1>
 <div class="byline">{switcher}<p class="meta">{prov}</p></div>
 {figure}<div class="prose">{body_html}</div>
+{gallery_html}
 {sources}
 {panels}
 {see_also}
@@ -1594,6 +1835,63 @@ mod tests {
     fn promotes_wiki_headings() {
         let md = promote_bare_headings("Intro text here.\n\nHistory\n\nBody.\n");
         assert!(md.contains("## History"));
+    }
+
+    fn secs(v: &[(u8, &str)]) -> Vec<(u8, String)> {
+        v.iter().map(|(l, t)| (*l, t.to_string())).collect()
+    }
+
+    #[test]
+    fn splits_heading_glued_to_paragraph() {
+        let body = "Partridge Wilson Engineering was a company.\n\nHistory The business of Partridge Wilson was formed in 1926.\n\nElectric road vehicles\n\nDevelopment\n\nIn 1934 it began.";
+        let md = wiki_markdown(body, &secs(&[(2, "History"), (2, "Electric road vehicles"), (3, "Development")]));
+        assert!(md.contains("\n\n## History\n\nThe business of Partridge Wilson"), "{md}");
+        assert!(md.contains("## Electric road vehicles\n\n### Development\n\nIn 1934"), "{md}");
+        // lowercase after the title: an ordinary sentence, left alone
+        let md = wiki_markdown("Lead.\n\nHistory of the firm is long.", &secs(&[(2, "History")]));
+        assert!(!md.contains("## History"), "{md}");
+    }
+
+    #[test]
+    fn splits_merged_headings_with_levels() {
+        let body = "Lead.\n\nRings and moons\n\nText.\n\nGravitational domain and influence Planetary rings\n\nJupiter has a faint ring.\n\nObservation and exploration history Pre-telescopic research The first records.";
+        let s = secs(&[
+            (2, "Rings and moons"),
+            (2, "Gravitational domain and influence"),
+            (3, "Planetary rings"),
+            (2, "Observation and exploration history"),
+            (3, "Pre-telescopic research"),
+        ]);
+        let md = wiki_markdown(body, &s);
+        assert!(md.contains("## Gravitational domain and influence\n\n### Planetary rings\n\nJupiter has"), "{md}");
+        assert!(md.contains("## Observation and exploration history\n\n### Pre-telescopic research\n\nThe first records."), "{md}");
+        let (_, toc) = render_body(&md, &[]);
+        let ids: Vec<&str> = toc.iter().map(|t| t.1.as_str()).collect();
+        assert_eq!(ids, ["rings-and-moons", "gravitational-domain-and-influence", "planetary-rings", "observation-and-exploration-history", "pre-telescopic-research"]);
+        assert_eq!(toc[2].0, 3);
+    }
+
+    #[test]
+    fn heading_match_ignores_apostrophes() {
+        let md = wiki_markdown("Lead.\n\nJupiters moons The moons.", &secs(&[(2, "Jupiters moons")]));
+        assert!(md.contains("## Jupiters moons\n\nThe moons."), "{md}");
+        let md = wiki_markdown("Lead.\n\nJupiter's moons\n\nThe moons.", &secs(&[(2, "Jupiters moons")]));
+        assert!(md.contains("## Jupiters moons"), "{md}");
+    }
+
+    #[test]
+    fn figures_placed_by_section_and_paragraph() {
+        let md = "Lead one.\n\nLead two.\n\n## History\n\nP0.\n\nP1.\n\n- a list\n\nP2.\n\n## End\n\nE0.\n";
+        let f = |s: &str, p: u32, h: &str| Fig { section: s.into(), para: p, html: h.into() };
+        let figs = vec![f("", 1, "<i>L</i>"), f("history", 2, "<i>H2</i>"), f("history", 9, "<i>H9</i>"), f("nowhere", 0, "<i>X</i>"), f("end", 0, "<i>E</i>")];
+        let (html, _, unplaced) = render_body_figs(md, &[], &figs);
+        let at = |s: &str| html.find(s).unwrap();
+        assert!(at("Lead one") < at("<i>L</i>") && at("<i>L</i>") < at("Lead two"));
+        assert!(at("P1.") < at("<i>H2</i>") && at("<i>H2</i>") < at("P2."), "{html}");
+        // out of range: end of its section, before the next heading
+        assert!(at("P2.") < at("<i>H9</i>") && at("<i>H9</i>") < at("id=\"end\""));
+        assert!(at("id=\"end\"") < at("<i>E</i>") && at("<i>E</i>") < at("E0."));
+        assert_eq!(unplaced, vec![3]);
     }
 
     #[test]

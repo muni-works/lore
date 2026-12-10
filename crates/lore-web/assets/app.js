@@ -1095,4 +1095,63 @@
       }, 4200);
     }
   }
+  // ---- article images: lightbox --------------------------------------------
+  // Any img.lb (lead, inline figures, gallery) opens a larger copy with its caption
+  // and credit. Esc closes, arrows step, swipe on touch. While open, the page's own
+  // keys are held back.
+  (() => {
+    const imgs = () => $$(".article img.lb");
+    if (!$(".article img.lb")) return;
+    let box = null, at = 0, x0 = null;
+    const close = () => { if (box) { box.hidden = true; document.documentElement.classList.remove("lb-open"); } };
+    const show = (i) => {
+      const list = imgs();
+      if (!list.length) return close();
+      at = (i + list.length) % list.length;
+      const im = list[at];
+      const big = box.querySelector(".lb-img");
+      big.src = im.dataset.full || im.currentSrc || im.src;
+      big.alt = im.alt || "";
+      box.querySelector(".lb-cap").textContent = im.dataset.caption || "";
+      box.querySelector(".lb-credit").href = im.dataset.credit || "#";
+      box.querySelector(".lb-n").textContent = list.length > 1 ? `${at + 1} / ${list.length}` : "";
+    };
+    const build = () => {
+      box = document.createElement("div");
+      box.className = "lb-box";
+      box.setAttribute("role", "dialog");
+      box.setAttribute("aria-modal", "true");
+      box.innerHTML = `<button class="lb-x" aria-label="Close">×</button><button class="lb-prev" aria-label="Previous">‹</button><button class="lb-next" aria-label="Next">›</button><figure><img class="lb-img" alt="" referrerpolicy="no-referrer"><figcaption><span class="lb-cap"></span> <a class="lb-credit" target="_blank" rel="noopener noreferrer">Wikimedia ↗</a> <span class="lb-n"></span></figcaption></figure>`;
+      document.body.appendChild(box);
+      box.addEventListener("click", (e) => {
+        if (e.target.closest(".lb-prev")) return show(at - 1);
+        if (e.target.closest(".lb-next")) return show(at + 1);
+        if (e.target.closest(".lb-credit")) return;
+        if (e.target.closest(".lb-x") || !e.target.closest(".lb-img")) close();
+      });
+      box.addEventListener("touchstart", (e) => { x0 = e.touches.length === 1 ? e.touches[0].clientX : null; }, { passive: true });
+      box.addEventListener("touchend", (e) => {
+        if (x0 === null) return;
+        const dx = e.changedTouches[0].clientX - x0;
+        x0 = null;
+        if (Math.abs(dx) > 40) show(at + (dx < 0 ? 1 : -1));
+      }, { passive: true });
+    };
+    document.addEventListener("click", (e) => {
+      const im = e.target.closest?.(".article img.lb");
+      if (!im) return;
+      e.preventDefault();
+      if (!box) build();
+      box.hidden = false;
+      document.documentElement.classList.add("lb-open");
+      show(imgs().indexOf(im));
+    });
+    addEventListener("keydown", (e) => {
+      if (!box || box.hidden) return;
+      e.stopImmediatePropagation();
+      if (e.key === "Escape") { e.preventDefault(); close(); }
+      else if (e.key === "ArrowLeft") { e.preventDefault(); show(at - 1); }
+      else if (e.key === "ArrowRight") { e.preventDefault(); show(at + 1); }
+    }, true);
+  })();
 })();

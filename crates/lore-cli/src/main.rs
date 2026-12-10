@@ -163,6 +163,23 @@ enum Command {
         #[arg(long)]
         limit_pages: Option<u64>,
     },
+    /// Extract article images (file links, galleries, infobox images) from the
+    /// Wikipedia dump into images.db (`images(slug, ord, file, caption, section,
+    /// para, kind)`). Reads lore.db read-only. Builds `<out>.tmp`, renames when complete.
+    ImagesBuild {
+        /// MediaWiki XML dump (.xml or .xml.bz2; bz2 is piped through lbzip2).
+        #[arg(long, default_value = "~/.gaia/corpus/enwiki-latest-pages-articles.xml.bz2")]
+        dump: String,
+        /// Output SQLite file.
+        #[arg(long, default_value = "data/images.db")]
+        out: String,
+        /// lbzip2 decompression threads.
+        #[arg(long, default_value = "12")]
+        threads: usize,
+        /// Stop after this many pages (dry run; output is left as <out>.tmp).
+        #[arg(long)]
+        limit_pages: Option<u64>,
+    },
     /// Extract Wikipedia redirects from the dump into aliases.db
     /// (`aliases(alias_slug, slug)`), resolved to lore slugs. Redirects only:
     /// much cheaper than links-build. Builds `<out>.tmp`, renames when complete.
@@ -355,6 +372,9 @@ fn main() -> anyhow::Result<()> {
         Command::LinksRank { links, out } => cmd_links_rank(&links, &out),
         Command::LinksBuild { dump, out, threads, limit_pages } => {
             cmd_links_build(&cli.db, &dump, &out, threads, limit_pages)
+        }
+        Command::ImagesBuild { dump, out, threads, limit_pages } => {
+            cmd_images_build(&cli.db, &dump, &out, threads, limit_pages)
         }
         Command::AliasesBuild { dump, out, threads, limit_pages } => {
             cmd_aliases_build(&cli.db, &dump, &out, threads, limit_pages)
@@ -1295,6 +1315,55 @@ fn cmd_links_build(db: &str, dump: &str, out: &str, threads: usize, limit_pages:
         Box::new(BufReader::with_capacity(8 << 20, std::fs::File::open(&dump)?))
     };
     let st = lore_collect::wikilinks::build_links(reader, &titles, &out, limit_pages)?;
+    let dec_ok = match child.as_mut() {
+        Some(c) => {
+            if limit_pages.is_some() {
+                let _ = c.kill();
+            }
+            c.wait().map(|s| s.success()).unwrap_or(false)
+        }
+        None => true,
+    };
+    eprintln!("{st:#?}");
+    eprintln!("runtime: {:.1} min", t0.elapsed().as_secs_f64() / 60.0);
+    let tmp = out.with_extension("db.tmp");
+    if limit_pages.is_some() {
+        eprintln!("dry run: left at {}", tmp.display());
+        return Ok(());
+    }
+    anyhow::ensure!(st.complete && dec_ok, "incomplete pass (complete={}, lbzip2 ok={dec_ok}); not installing", st.complete);
+    lore_collect::wikilinks::install(&out)?;
+    let size = std::fs::metadata(&out)?.len();
+    eprintln!("wrote {} ({:.1} MB)", out.display(), size as f64 / 1e6);
+    Ok(())
+}
+
+fn cmd_images_build(db: &str, dump: &str, out: &str, threads: usize, limit_pages: Option<u64>) -> anyhow::Result<()> {
+    use std::io::BufReader;
+    use std::process::{Command as Proc, Stdio};
+    let dump = match dump.strip_prefix("~/") {
+        Some(rest) => format!("{}/{rest}", std::env::var("HOME")?),
+        None => dump.to_string(),
+    };
+    let out = std::path::PathBuf::from(out);
+    let t0 = std::time::Instant::now();
+    eprintln!("loading wikipedia titles from {db} (read-only)");
+    let titles = lore_collect::wikilinks::load_titles(db)?;
+    eprintln!("  {} titles", titles.len());
+
+    let mut child = None;
+    let reader: Box<dyn std::io::BufRead> = if dump.ends_with(".bz2") {
+        let mut c = Proc::new("lbzip2")
+            .args(["-dc", "-n", &threads.to_string(), &dump])
+            .stdout(Stdio::piped())
+            .spawn()?;
+        let so = c.stdout.take().expect("piped stdout");
+        child = Some(c);
+        Box::new(BufReader::with_capacity(8 << 20, so))
+    } else {
+        Box::new(BufReader::with_capacity(8 << 20, std::fs::File::open(&dump)?))
+    };
+    let st = lore_collect::wikiimages::build_images(reader, &titles, &out, limit_pages)?;
     let dec_ok = match child.as_mut() {
         Some(c) => {
             if limit_pages.is_some() {
