@@ -20,7 +20,7 @@ whole map. Roughly six minutes for 2.6M vectors on 24 cores.
 
   python build.py --vec data/vec --db data/lore.db --out data/atlas
 """
-import argparse, collections, json, os, re, sqlite3, time
+import argparse, collections, json, os, re, sqlite3, sys, time
 import numpy as np
 
 ap = argparse.ArgumentParser()
@@ -109,3 +109,7 @@ put("atlas.json", json.dumps({
     "labels": [[n, *[round(float(x), 4) for x in c]] for n, c in labels],
     "source_names": names, "sources": {n: int((src == i).sum()) for i, n in enumerate(names)}}).encode())
 log("wrote", a.out)
+
+# smaller places, named for the map to show as it is zoomed
+import subprocess
+subprocess.run([sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "places.py"), "--atlas", a.out, "--db", a.db], check=True)
