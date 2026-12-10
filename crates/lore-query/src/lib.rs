@@ -21,6 +21,9 @@ use lore_embed::vecstore::VecIndex;
 use rusqlite::{params, OptionalExtension};
 use serde::Serialize;
 
+pub mod rank;
+pub use rank::Ranker;
+
 /// Connections in the default pool.
 pub const POOL: usize = 4;
 /// How many related items an article shows.
@@ -266,6 +269,51 @@ pub struct Lore {
     links_db: Option<Mutex<rusqlite::Connection>>,
     /// Wikipedia redirects as `alias slug -> lore slug` (`lore aliases-build`), if present.
     aliases_db: Option<Mutex<rusqlite::Connection>>,
+    /// Popularity prior (`lore links-rank`), if present.
+    rank_db: Option<Mutex<rusqlite::Connection>>,
+    /// Recent deep (fused) result lists, so later pages of a search are cheap.
+    search_cache: Mutex<SearchCache>,
+}
+
+/// How deep a paged search goes: candidates per list, and fused results kept.
+pub const DEEP: usize = 200;
+/// The first results of a paged search, ranked exactly as `search(q, HEAD)`.
+pub const HEAD: usize = 30;
+/// Hamming candidates the vector pass rescores for a deep search.
+const DEEP_RESCORE: usize = 1000;
+const CACHE_CAP: usize = 64;
+const CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// A small time-bounded LRU of fused result lists, keyed by normalized query.
+#[derive(Default)]
+struct SearchCache(std::collections::VecDeque<(String, std::time::Instant, Arc<SearchResults>)>);
+
+impl SearchCache {
+    fn get(&mut self, key: &str) -> Option<Arc<SearchResults>> {
+        let now = std::time::Instant::now();
+        self.0.retain(|(_, t, _)| now.duration_since(*t) < CACHE_TTL);
+        let i = self.0.iter().position(|(k, _, _)| k == key)?;
+        let e = self.0.remove(i)?;
+        let r = e.2.clone();
+        self.0.push_back(e);
+        Some(r)
+    }
+    fn put(&mut self, key: String, r: Arc<SearchResults>) {
+        self.0.retain(|(k, _, _)| *k != key);
+        if self.0.len() >= CACHE_CAP {
+            self.0.pop_front();
+        }
+        self.0.push_back((key, std::time::Instant::now(), r));
+    }
+}
+
+/// One page of a deep search.
+#[derive(Clone, Debug)]
+pub struct SearchPage {
+    pub hits: Vec<Hit>,
+    /// Results in the whole fused list (at most [`DEEP`]).
+    pub total: usize,
+    pub semantic: bool,
 }
 
 /// A citation recovered from the dump (`refs` in links.db).
@@ -295,6 +343,15 @@ pub struct PageMeta {
     pub infobox: bool,
 }
 
+/// Default `links.db` location: `LORE_LINKS_DB`, else next to `lore.db`.
+pub fn links_db_path(db_path: &str) -> PathBuf {
+    if let Ok(p) = std::env::var("LORE_LINKS_DB") {
+        return PathBuf::from(p);
+    }
+    Path::new(db_path).with_file_name("links.db")
+}
+
+/// Default `rank.db` location: `LORE_RANK_DB`, else next to `lore.db`.
 /// Default `aliases.db` location: `LORE_ALIASES_DB`, else next to `lore.db`.
 pub fn aliases_db_path(db_path: &str) -> PathBuf {
     if let Ok(p) = std::env::var("LORE_ALIASES_DB") {
@@ -303,12 +360,11 @@ pub fn aliases_db_path(db_path: &str) -> PathBuf {
     Path::new(db_path).with_file_name("aliases.db")
 }
 
-/// Default `links.db` location: `LORE_LINKS_DB`, else next to `lore.db`.
-pub fn links_db_path(db_path: &str) -> PathBuf {
-    if let Ok(p) = std::env::var("LORE_LINKS_DB") {
+pub fn rank_db_path(db_path: &str) -> PathBuf {
+    if let Ok(p) = std::env::var("LORE_RANK_DB") {
         return PathBuf::from(p);
     }
-    Path::new(db_path).with_file_name("links.db")
+    Path::new(db_path).with_file_name("rank.db")
 }
 
 impl Lore {
@@ -318,7 +374,7 @@ impl Lore {
         let pool = (0..POOL)
             .map(|_| LoreDb::open_readonly(path))
             .collect::<Result<Vec<_>>>()?;
-        let lore = Self::from_pool(pool, Semantic::from_env())?.with_links(&links_db_path(path))
+        let lore = Self::from_pool(pool, Semantic::from_env())?.with_links(&links_db_path(path)).with_rank(&rank_db_path(path))
             .with_aliases(&aliases_db_path(path));
         tracing::info!(
             parents = lore.levels.children.len(),
@@ -344,6 +400,8 @@ impl Lore {
             semantic,
             links_db: None,
             aliases_db: None,
+            search_cache: Mutex::default(),
+            rank_db: None,
         })
     }
 
@@ -362,6 +420,44 @@ impl Lore {
             Err(e) => tracing::warn!("links db {} unusable: {e}", path.display()),
         }
         self
+    }
+
+    /// Attach a `rank.db` (read-only). Missing → no popularity prior.
+    pub fn with_rank(mut self, path: &Path) -> Self {
+        if !path.exists() {
+            return self;
+        }
+        let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        match rusqlite::Connection::open_with_flags(path, flags) {
+            Ok(c) => {
+                tracing::info!("rank db: {}", path.display());
+                self.rank_db = Some(Mutex::new(c));
+            }
+            Err(e) => tracing::warn!("rank db {} unusable: {e}", path.display()),
+        }
+        self
+    }
+
+    /// In-link counts for `slugs` (absent → not in the map). One primary-key
+    /// lookup each; empty when there's no rank.db.
+    pub fn indeg<'a>(&self, slugs: impl IntoIterator<Item = &'a str>) -> HashMap<String, u32> {
+        let mut out = HashMap::new();
+        let Some(m) = &self.rank_db else { return out };
+        let c = m.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(mut stmt) = c.prepare_cached("SELECT n FROM indeg WHERE dst = ?1") else {
+            return out;
+        };
+        for s in slugs {
+            if let Ok(Some(n)) = stmt.query_row(params![s], |r| r.get::<_, i64>(0)).optional() {
+                out.insert(s.to_string(), n as u32);
+            }
+        }
+        out
+    }
+
+    fn ranker(&self, q: &str, lists: &[&[Hit]]) -> Ranker {
+        let slugs = lists.iter().flat_map(|l| l.iter().map(|h| h.slug.as_str()));
+        Ranker::new(q, self.indeg(slugs))
     }
 
     /// Attach an `aliases.db` (read-only). Missing or unreadable leaves aliases off.
@@ -572,32 +668,93 @@ impl Lore {
     /// hits by reciprocal rank fusion. Falls back to FTS alone if semantic is
     /// off or the embeddings server is unreachable.
     pub fn search(&self, q: &str, limit: usize) -> Result<SearchResults> {
+        let mut r = self.search_with(q, &[(limit, 400)])?;
+        Ok(r.pop().unwrap_or(SearchResults { hits: vec![], semantic: false }))
+    }
+
+    /// `limit` results of a search starting at `offset`, cut from one deep fused
+    /// list ([`DEEP`] per list) that is cached for a while, so paging is cheap.
+    pub fn search_page(&self, q: &str, offset: usize, limit: usize) -> Result<SearchPage> {
+        let key = q.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+        let cached = self.search_cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key);
+        let all = match cached {
+            Some(r) => r,
+            None => {
+                // the head keeps exactly the ranking a plain `search(q, HEAD)` gives (deeper
+                // pools let long-tail neighbours outscore head articles); the deep list
+                // only fills the pages after it
+                let mut lists = self.search_with(q, &[(HEAD, 400), (DEEP, DEEP_RESCORE)])?.into_iter();
+                let (mut head, deep) = (lists.next().unwrap(), lists.next().unwrap());
+                let mut seen: HashSet<String> = head.hits.iter().map(|h| h.slug.clone()).collect();
+                let mut titles: HashSet<String> = head.hits.iter().map(|h| h.title.to_lowercase()).collect();
+                head.hits.extend(
+                    deep.hits
+                        .into_iter()
+                        .filter(|h| seen.insert(h.slug.clone()) && titles.insert(h.title.to_lowercase())),
+                );
+                let r = Arc::new(head);
+                // an FTS-only fallback (embeddings down) is not kept, so the next try can fuse
+                if r.semantic || self.semantic.is_none() {
+                    self.search_cache.lock().unwrap_or_else(|e| e.into_inner()).put(key, r.clone());
+                }
+                r
+            }
+        };
+        Ok(SearchPage {
+            hits: all.hits.iter().skip(offset).take(limit).cloned().collect(),
+            total: all.hits.len(),
+            semantic: all.semantic,
+        })
+    }
+
+    /// One fused list per `(limit, rescore)` depth, sharing one query embedding
+    /// and one keyword pass (the shallower FTS lists are prefixes of the deepest).
+    fn search_with(&self, q: &str, depths: &[(usize, usize)]) -> Result<Vec<SearchResults>> {
+        let deepest = depths.iter().map(|d| d.0).max().unwrap_or(0);
         let cands = self.pin_candidates(q);
-        let fts = self.with_db(|db| fts_search_pinned(db, q, limit, &cands))?;
-        let fts_only = |fts| Ok(SearchResults { hits: fts, semantic: false });
+        let fts = self.with_db(|db| fts_search_pinned(db, q, deepest, &cands))?;
+        let cut = |n: usize| fts.iter().take(n).cloned().collect::<Vec<_>>();
+        let pinned = fts
+            .first()
+            .filter(|h| cands.contains(&h.slug))
+            .map(|h| h.slug.clone());
+        let fts_only = || {
+            Ok(depths
+                .iter()
+                .map(|&(n, _)| {
+                    let head = cut(n);
+                    let ranker = self.ranker(q, &[&head]);
+                    SearchResults { hits: fuse_ranked(&ranker, head, vec![], pinned.as_deref(), n), semantic: false }
+                })
+                .collect())
+        };
         let Some(sem) = &self.semantic else {
-            return fts_only(fts);
+            return fts_only();
         };
         let Some(index) = sem.current() else {
-            return fts_only(fts);
+            return fts_only();
         };
         let qv = match sem.embedder.embed_query(q) {
             Ok(v) => v,
             Err(e) => {
                 tracing::warn!("query embedding failed, FTS only: {e:#}");
-                return fts_only(fts);
+                return fts_only();
             }
         };
-        let ids: Vec<u32> = index.search(&qv, limit, 400).into_iter().map(|(id, _)| id).collect();
-        let vec_hits = self.with_db(|db| hits_by_rowid(db, &ids))?;
-        let pinned = fts
-            .first()
-            .filter(|h| cands.contains(&h.slug))
-            .map(|h| h.slug.clone());
-        Ok(SearchResults {
-            hits: fuse(fts, vec_hits, pinned.as_deref(), limit),
-            semantic: true,
-        })
+        depths
+            .iter()
+            .map(|&(limit, rescore)| {
+                let ids: Vec<u32> =
+                    index.search(&qv, limit, rescore.max(limit)).into_iter().map(|(id, _)| id).collect();
+                let vec_hits = self.with_db(|db| hits_by_rowid(db, &ids))?;
+                let head = cut(limit);
+                let ranker = self.ranker(q, &[&head, &vec_hits]);
+                Ok(SearchResults {
+                    hits: fuse_ranked(&ranker, head, vec_hits, pinned.as_deref(), limit),
+                    semantic: true,
+                })
+            })
+            .collect()
     }
 
     /// Fetch an article. With `level`, returns that reading level of the
@@ -816,6 +973,7 @@ pub fn singulars(slug: &str) -> Vec<String> {
     out
 }
 
+
 /// Strip trailing " (intro)" etc. from derived titles.
 pub fn clean_title(t: &str) -> &str {
     for suf in [" (compressed)", " (intro)", " (intermediate)", " (expert)"] {
@@ -904,7 +1062,8 @@ pub fn fts_search_pinned(db: &LoreDb, q: &str, limit: usize, pins: &[String]) ->
     let sql = "SELECT a.slug, a.title, a.source, a.domains,
                       snippet(articles_fts, 1, char(2), char(3), '…', 28)
                FROM articles_fts JOIN articles a ON a.rowid = articles_fts.rowid
-               WHERE articles_fts MATCH ?1 ORDER BY rank LIMIT ?2";
+               WHERE articles_fts MATCH ?1 AND rank MATCH 'bm25(8.0, 1.0)'
+               ORDER BY rank LIMIT ?2";
     for (query, n) in [(format!("{{title}} : {fq}"), 10), (fq.clone(), limit)] {
         if hits.len() >= limit {
             break;
@@ -955,10 +1114,15 @@ pub fn hits_by_rowid(db: &LoreDb, ids: &[u32]) -> Result<Vec<Hit>> {
     Ok(out)
 }
 
-/// Reciprocal rank fusion (k = 60) of FTS and vector hits. `pinned` (the
-/// exact-slug hit) stays first; the FTS row wins for duplicates (it has
-/// highlighted snippets); results are deduped by lowercase title.
+/// Reciprocal rank fusion (k = 60) of FTS and vector hits, no priors.
+/// `pinned` (the exact-slug hit) stays first; the FTS row wins for duplicates
+/// (it has highlighted snippets); results are deduped by lowercase title.
 pub fn fuse(fts: Vec<Hit>, vec_hits: Vec<Hit>, pinned: Option<&str>, limit: usize) -> Vec<Hit> {
+    fuse_ranked(&Ranker::plain(), fts, vec_hits, pinned, limit)
+}
+
+/// [`fuse`], with each fused score scaled by the [`Ranker`]'s priors.
+pub fn fuse_ranked(r: &Ranker, fts: Vec<Hit>, vec_hits: Vec<Hit>, pinned: Option<&str>, limit: usize) -> Vec<Hit> {
     const K: f32 = 60.0;
     let mut score: HashMap<String, f32> = HashMap::new();
     let mut rows: HashMap<String, Hit> = HashMap::new();
@@ -968,18 +1132,13 @@ pub fn fuse(fts: Vec<Hit>, vec_hits: Vec<Hit>, pinned: Option<&str>, limit: usiz
             rows.entry(h.slug.clone()).or_insert(h);
         }
     }
-    let mut order: Vec<(String, f32)> = score.into_iter().collect();
-    order.sort_by(|a, b| b.1.total_cmp(&a.1));
-    if let Some(p) = pinned {
-        if let Some(i) = order.iter().position(|(s, _)| s == p) {
-            let e = order.remove(i);
-            order.insert(0, e);
-        }
-    }
-    let mut titles = HashSet::new();
-    order
+    let scored: Vec<(Hit, f32)> = score
         .into_iter()
-        .filter_map(|(slug, _)| rows.remove(&slug))
+        .filter_map(|(slug, s)| rows.remove(&slug).map(|h| (h, s)))
+        .collect();
+    let mut titles = HashSet::new();
+    r.order(scored, pinned)
+        .into_iter()
         .filter(|h| titles.insert(h.title.to_lowercase()))
         .take(limit)
         .collect()
