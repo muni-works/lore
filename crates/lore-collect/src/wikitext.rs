@@ -125,8 +125,12 @@ impl Stripper {
                         Some((t, _)) => pipe_trick(t),
                         None => link.clone(),
                     };
-                    // Display text may carry bold/italic marks.
-                    let display = strip_quotes(&display_raw);
+                    // Display text may carry quotes, tags, templates.
+                    let display = if display_raw.contains(['\'', '<', '{', '&']) {
+                        strip_inline(&display_raw)
+                    } else {
+                        display_raw
+                    };
                     self.out.push_str(&display);
                     if emit_links {
                         let trail: String = chars.clone().take_while(|c| c.is_ascii_lowercase()).collect();
@@ -157,7 +161,7 @@ impl Stripper {
                         content.push(c);
                     }
                     if let Some((_url, text)) = content.split_once(' ') {
-                        self.out.push_str(&strip_quotes(text));
+                        self.out.push_str(&strip_inline(text));
                     }
                 }
                 '{' if chars.peek() == Some(&'{') => {
@@ -197,21 +201,20 @@ impl Stripper {
                     while chars.peek() == Some(&'=') {
                         chars.next();
                     }
-                    let mut header = String::new();
+                    // Whole line, minus the closing ='s; the title itself may hold
+                    // tags or templates with = in them.
+                    let mut line = String::new();
                     for c in chars.by_ref() {
-                        if c == '=' || c == '\n' {
+                        if c == '\n' {
                             break;
                         }
-                        header.push(c);
+                        line.push(c);
                     }
-                    while chars.peek() == Some(&'=') {
-                        chars.next();
-                    }
-                    let header = strip_quotes(header.trim());
+                    let header = strip_inline(line.trim_end().trim_end_matches('='));
                     if !header.is_empty() {
-                        self.out.push_str(&header);
-                        self.out.push('\n');
+                        self.out.push_str(header.trim());
                     }
+                    self.out.push('\n');
                 }
                 '_' if chars.clone().take(1).collect::<String>() == "_" => {
                     // Behaviour switches: __TOC__, __NOTOC__, ...
@@ -245,32 +248,6 @@ fn pipe_trick(t: &str) -> String {
         Some(i) => t[..i].to_string(),
         None => t.split(',').next().unwrap_or(t).to_string(),
     }
-}
-
-/// Remove `''`/`'''` runs, keeping lone apostrophes.
-fn strip_quotes(s: &str) -> String {
-    if !s.contains("''") {
-        return s.to_string();
-    }
-    let mut out = String::with_capacity(s.len());
-    let mut chars = s.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c != '\'' {
-            out.push(c);
-            continue;
-        }
-        let mut n = 1;
-        while chars.peek() == Some(&'\'') {
-            chars.next();
-            n += 1;
-        }
-        match n {
-            1 | 4 => out.push('\''),
-            n if n > 5 => (0..n - 5).for_each(|_| out.push('\'')),
-            _ => {}
-        }
-    }
-    out
 }
 
 fn skip_until_close(chars: &mut std::iter::Peekable<std::str::Chars>, name: &str) {
@@ -587,12 +564,14 @@ fn render_template(inner: &str) -> Option<String> {
         | "kbd" | "samp" | "abbr" | "abbrlink" | "keypress" | "lang-rtl" | "notatypo" | "proper name"
         | "not a typo" | "typo" | "sic" | "text" | "lit" | "literal translation" | "gloss" | "smallcaps"
         | "sc" | "small caps" | "allcaps" | "angle bracket" | "ill" | "interlanguage link" | "illm"
-        | "visible anchor" | "vanchor" | "anchor" | "highlight" | "mono" | "chem name" | "uline"
+        | "visible anchor" | "vanchor" | "highlight" | "mono" | "chem name" | "uline"
         | "underline" | "overline" | "strikethrough" | "s" | "del" | "bracket" | "qi"
         | "nihongo" | "nihongo2" | "zh" | "korean" | "transl" | "transliteration" | "ipa" | "unichar"
         | "script" | "lang-x" | "wikt-lang" | "plainlink" | "plain link" | "ship" | "sclass" | "sortname"
         | "hs" | "nts" | "ntsh" | "sort" | "sortkey" | "dts" | "flagcountry" | "flag" | "flagu"
         | "flagdeco" | "country" | "player" => generic(lname, &a),
+        "anchor" | "anchors" | "visible anchors" => None,
+        "coord" | "coor" | "coor d" | "location" => coord(&a),
         "lang" => a.p(1).map(s),
         "langx" => a.p(1).map(s),
         n if n.starts_with("lang-") => a.p(0).map(s),
@@ -858,6 +837,32 @@ fn val(a: &Args) -> Option<String> {
     Some(s)
 }
 
+/// {{coord|36|7|N|88|59|W}} -> "36°7′N 88°59′W"; {{coord|36.12|-88.98}} -> "36.12°N 88.98°W".
+fn coord(a: &Args) -> Option<String> {
+    let p: Vec<&str> = a.pos.iter().map(|s| s.trim()).filter(|s| !s.is_empty() && !s.contains(':')).collect();
+    let hemi = |s: &str| matches!(s, "N" | "S" | "E" | "W");
+    let marks = ["°", "′", "″"];
+    if let Some(ns) = p.iter().position(|s| matches!(*s, "N" | "S")) {
+        let ew = p[ns + 1..].iter().position(|s| matches!(*s, "E" | "W"))? + ns + 1;
+        let part = |xs: &[&str], h: &str| {
+            let mut s = String::new();
+            for (i, x) in xs.iter().enumerate().take(3) {
+                s.push_str(x);
+                s.push_str(marks[i]);
+            }
+            s.push_str(h);
+            s
+        };
+        return Some(format!("{} {}", part(&p[..ns], p[ns]), part(&p[ns + 1..ew], p[ew])));
+    }
+    let (lat, lon) = (p.first()?.parse::<f64>().ok()?, p.get(1)?.parse::<f64>().ok()?);
+    if p.iter().any(|s| hemi(s)) {
+        return None;
+    }
+    let f = |v: f64, pos: &str, neg: &str| format!("{}°{}", v.abs(), if v < 0.0 { neg } else { pos });
+    Some(format!("{} {}", f(lat, "N", "S"), f(lon, "E", "W")))
+}
+
 fn frac(a: &Args) -> Option<String> {
     match a.pos.len() {
         0 => None,
@@ -978,6 +983,12 @@ mod tests {
     }
 
     #[test]
+    fn coords() {
+        assert_eq!(t("located at {{coord|36|7|N|88|59|W|display=inline}}."), "located at 36°7′N 88°59′W.");
+        assert_eq!(t("{{coord|36.12|-88.98|type:city}}"), "36.12°N 88.98°W");
+    }
+
+    #[test]
     fn junk_templates_dropped() {
         assert_eq!(t("x{{cite web|url=http://a|title=T}} y"), "x y");
         assert_eq!(t("x{{sfn|Smith|2001|p=4}} y"), "x y");
@@ -1004,6 +1015,18 @@ mod tests {
         assert_eq!(t("if a < b then"), "if a < b then");
         assert_eq!(t("<nowiki>[[x]]</nowiki>"), "[[x]]");
         assert_eq!(t("__NOTOC__Text"), "Text");
+    }
+
+    #[test]
+    fn markup_inside_links_and_headers() {
+        assert_eq!(t("the coenzyme [[NADP+|NADP<sup>+</sup>]] to"), "the coenzyme NADP+ to");
+        assert_eq!(t("[[Great Hall|National<br>Great Hall]]"), "National Great Hall");
+        assert_eq!(t("[[Titanic|''RMS Titanic'']]"), "RMS Titanic");
+        assert_eq!(
+            t("intro\n=== Section 1: Power<span class=\"anchor\" id=\"S1\"></span> ===\nbody"),
+            "intro\nSection 1: Power\nbody"
+        );
+        assert_eq!(t("x\n== History{{anchor|Hist}} ==\ny"), "x\nHistory\ny");
     }
 
     #[test]
