@@ -115,8 +115,18 @@ def ask(k, avoid=(), tries=0):
     return clean(cache[h])
 def clean(s):
     s = re.sub(r"<think>.*?</think>", "", s, flags=re.S).strip().splitlines()[0] if s.strip() else ""
-    s = re.sub(r"[^a-z0-9 .&'\-]", "", s.lower().replace("name:", "")).strip()
-    return " ".join(s.split()[:4])
+    s = re.sub(r"[_/+]", " ", s.lower().replace("name:", ""))   # aerospace_systems: a separator, not nothing
+    s = re.sub(r"[^a-z0-9 .&'\-]", "", s).strip()
+    return " ".join(unfuse(w) for w in s.split()[:4])
+def unfuse(w):
+    """"aerospacesystems": the model sometimes drops a space. Split a word it never used on its
+    own into two words it did use elsewhere."""
+    if w in VOCAB or len(w) < 8: return w
+    for i in range(3, len(w) - 2):
+        if w[:i] in VOCAB and w[i:] in VOCAB: return w[:i] + " " + w[i:]
+    return w
+VOCAB = collections.Counter(x for v in cache.values() for x in re.findall(r"[a-z]+", v.lower()))
+VOCAB = {x for x, n in VOCAB.items() if n >= 2}
 
 def name_level(lv):
     ks = [c[0] for c in by_level[lv]]
