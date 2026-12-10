@@ -117,7 +117,10 @@ h1, h2, h3, h4 { font-family: var(--sans); font-weight: 600; letter-spacing: -0.
 .atlas-label { font: 11.5px var(--mono); color: var(--mu); background: var(--bg); padding: 0 5px; white-space: nowrap; cursor: zoom-in; }
 .atlas-label:hover { color: var(--fg); }
 .atlas-label::before { content: ""; display: inline-block; width: 7px; height: 7px; margin-right: 6px; background: var(--sw); vertical-align: 0; }
-.atlas.zoomed .atlas-label.minor { display: inline; }
+.atlas-label { transition: opacity .18s linear; }
+.atlas-label.off { opacity: 0 !important; pointer-events: none; }
+.atlas-label.place { font-size: 11px; color: var(--fg); background: color-mix(in srgb, var(--bg) 78%, transparent); padding: 0 4px; }
+.atlas-label.place::before { display: none; }
 /* zoom, bottom right, above the footnote */
 .atlas-zoom { position: absolute; right: 24px; bottom: 44px; display: flex; gap: 6px; align-items: center; font: 12px var(--mono); color: var(--mu); }
 .atlas-zoom button { font: inherit; color: var(--mu); background: var(--bg); border: 1px solid var(--bm); padding: 2px 8px; cursor: pointer; min-width: 28px; }
@@ -206,7 +209,6 @@ h1, h2, h3, h4 { font-family: var(--sans); font-weight: 600; letter-spacing: -0.
 @media (max-width: 600px) {
   .home-atlas .display { top: 24px; font-size: 34px; padding: 0 16px; }
   .atlas-label { font-size: 10px; padding: 0 3px; }
-  .atlas-label.minor { display: none; }
   .atlas-zoom { right: 16px; bottom: 64px; } .atlas-foot { padding: 0 16px; }
   html { scroll-padding-top: 64px; }
   .top-in { padding: 9px 14px; gap: 10px; }

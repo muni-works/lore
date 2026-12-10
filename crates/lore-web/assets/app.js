@@ -223,11 +223,20 @@
     const el = (tag, cls, parent = atlas) => { const e = document.createElement(tag); e.className = cls; parent.append(e); return e; };
     const PAL = 8;
     let dirty = true;   // something changed that the next frame must show
+    // names on the map: the regions (coloured, always in the running), then smaller places that
+    // join in as the map is zoomed. each frame they are laid down most important first, and a
+    // name that would overlap one already down waits
+    const NREG = meta.labels.length;
     const labels = meta.labels.map(([name, x, y, z], i) => {
-      const e = el("span", "atlas-label" + (i >= 7 ? " minor" : "")); e.textContent = name;
+      const e = el("span", "atlas-label"); e.textContent = name;
       e.style.setProperty("--sw", `var(--atlas-${(i % PAL) + 1})`);
-      return { e, p: [x, y, z] };
+      return { e, p: [x, y, z], level: 0, rank: i };
     });
+    (meta.places || []).slice().sort((p, q) => p[4] - q[4] || q[5] - p[5]).forEach(([name, x, y, z, level], i) => {
+      const e = el("span", "atlas-label place"); e.textContent = name;
+      labels.push({ e, p: [x, y, z], level, rank: NREG + i });
+    });
+    let sized = false;   // label sizes, measured once they are on the page
     const flame = el("span", "atlas-flame"), tag = el("a", "atlas-tag"), peek = el("a", "atlas-peek");
     peek.hidden = true;
     const home = atlas.dataset.pos
@@ -246,6 +255,7 @@
     // ---- colour: every region its own muted tone; hovering a region's name lights it alone ----
     let focus = -1;
     labels.forEach((l, i) => {
+      if (i >= NREG) { l.e.addEventListener("click", (e) => { e.stopPropagation(); const [x, y] = local(e); zoomAt(x, y, 2.5); }); return; }
       l.e.addEventListener("pointerenter", () => { focus = i; dirty = true; });
       l.e.addEventListener("pointerleave", () => { if (focus === i) focus = -1; dirty = true; });
       l.e.addEventListener("click", (e) => { e.stopPropagation(); const [x, y] = local(e); zoomAt(x, y, 2.5); });
@@ -414,11 +424,20 @@
         for (const q of ends) sq(q[0], q[1], d + 2);
         sq(a[0], a[1], d + 4);
       }
-      for (const [i, l] of labels.entries()) {
+      if (!sized) { for (const l of labels) { l.w = l.e.offsetWidth + 6; l.h = l.e.offsetHeight + 4; } sized = true; }
+      // smaller places join as the map is zoomed: the next level at 2.2x, the finest at 6x
+      const deepest = z >= 6 ? 2 : z >= 2.2 ? 1 : 0, down = [];
+      for (const l of labels) {
+        let show = l.level <= deepest;
         const q = project(...l.p);
-        put(l.e, q[0], q[1], "-50%,-50%");
-        l.e.hidden = q[2] < -3;
-        l.e.style.opacity = focus >= 0 && focus !== i ? 0.35 : q[2] > 0.25 && !zoomed ? 0.35 : 1;
+        if (show) {
+          const x0 = q[0] - l.w / 2, y0 = q[1] - l.h / 2;
+          show = q[2] > -2.5 && x0 > 4 && y0 > 4 && x0 + l.w < w - 4 && y0 + l.h < h - 4
+            && !down.some((b) => x0 < b[2] && x0 + l.w > b[0] && y0 < b[3] && y0 + l.h > b[1]);
+          if (show) { down.push([x0, y0, x0 + l.w, y0 + l.h]); put(l.e, q[0], q[1], "-50%,-50%"); }
+        }
+        l.e.classList.toggle("off", !show);
+        if (show && l.level === 0) l.e.style.opacity = focus >= 0 && focus !== l.rank ? 0.35 : q[2] > 0.25 && !zoomed ? 0.35 : 1;
       }
       if (cur) {
         const q = project(...cur);

@@ -211,6 +211,10 @@ source, then places every other article by its nearest sampled neighbours. It co
 vectors present when it runs, so rebuild as `vec-build` progresses. The fit is unseeded:
 each rebuild rearranges the whole map.
 
+The build ends by naming smaller places (`scripts/atlas/places.py`, about a minute),
+which the map shows as it is zoomed. Run it alone to rename the places on an atlas
+without moving anything: `./venv/bin/python scripts/atlas/places.py --atlas data/atlas --db data/lore.db`.
+
 ## Storage
 
 Everything lives in one SQLite database. Download it and you have the entire corpus, knowledge graph, and embedding space.
