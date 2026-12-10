@@ -605,6 +605,20 @@ fn render_template(inner: &str) -> Option<String> {
         | "hs" | "nts" | "ntsh" | "sort" | "sortkey" | "dts" | "flagcountry" | "flag" | "flagu"
         | "flagdeco" | "country" | "player" => generic(lname, &a),
         "anchor" | "anchors" | "visible anchors" => None,
+        "annotated link" | "anl" | "tmath" | "slink" | "section link" | "lang2" => a.p(0).map(s),
+        "isbn" => a.p(0).map(|v| format!("ISBN {}", s(v))),
+        "oclc" => a.p(0).map(|v| format!("OCLC {}", s(v))),
+        "harvtxt" | "harvt" => a.p(0).map(|au| match a.p(1) {
+            Some(y) => format!("{} ({})", s(au), s(y)),
+            None => s(au),
+        }),
+        "color" | "colour" | "font color" => a.p(1).map(s),
+        "angbr" | "angle brackets" => a.p(0).map(|v| format!("⟨{}⟩", s(v))),
+        "spaces" => Some(" ".into()),
+        "bibleverse" | "bible verse" => {
+            let parts: Vec<String> = a.pos.iter().take(2).filter(|x| !x.is_empty()).map(|x| s(x)).collect();
+            (!parts.is_empty()).then(|| parts.join(" "))
+        }
         "coord" | "coor" | "coor d" | "location" => coord(&a),
         "lang" => a.p(1).map(s),
         "langx" => a.p(1).map(s),
@@ -1029,6 +1043,16 @@ mod tests {
     #[test]
     fn stray_table_rows() {
         assert_eq!(t("External links\n{{s-start}}\n|-\n!colspan=\"3\"|Titles\n|-\n{{s-end}}"), "External links");
+    }
+
+    #[test]
+    fn more_inline_templates() {
+        assert_eq!(t("* {{annotated link|Jupiter}}"), "- Jupiter");
+        assert_eq!(t("{{tmath|x^2}} grows"), "x^2 grows");
+        assert_eq!(t("as {{harvtxt|Smith|2001}} notes"), "as Smith (2001) notes");
+        assert_eq!(t("{{ISBN|978-0-00}}"), "ISBN 978-0-00");
+        assert_eq!(t("{{color|red|warm}}"), "warm");
+        assert_eq!(t("{{angbr|a}}"), "⟨a⟩");
     }
 
     #[test]
