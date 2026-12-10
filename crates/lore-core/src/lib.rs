@@ -138,6 +138,21 @@ impl Article {
     }
 }
 
+/// The slug a search query (or a redirect title) maps to: lowercase, runs of
+/// non-alphanumerics collapsed to one `-`. Unlike [`Article::slugify`] it keeps
+/// non-ASCII letters. Search's exact-slug pin and the alias table share it.
+pub fn query_slug(q: &str) -> String {
+    let mut out = String::new();
+    for c in q.trim().chars().flat_map(char::to_lowercase) {
+        if c.is_alphanumeric() {
+            out.push(c);
+        } else if !out.ends_with('-') && !out.is_empty() {
+            out.push('-');
+        }
+    }
+    out.trim_end_matches('-').to_string()
+}
+
 /// True for titles that are really identifiers (`W2033442379`, `7034926`,
 /// `2108.09675v1`): no spaces, and mostly digits. Bulk imports keyed by
 /// filename get these; the real title is usually the body's first line.

@@ -380,3 +380,65 @@ fn rank_specific_queries_fade_priors() {
     );
     assert_eq!(slugs(&out)[0], "p1");
 }
+
+#[test]
+fn singulars_cover_common_plurals() {
+    assert!(singulars("mitochondria").contains(&"mitochondrion".to_string()));
+    assert!(singulars("bacteria").contains(&"bacterium".to_string()));
+    assert!(singulars("fungi").contains(&"fungus".to_string()));
+    assert_eq!(singulars("stories")[0], "story");
+    assert!(singulars("black-holes").contains(&"black-hole".to_string()));
+    assert!(singulars("boxes").contains(&"box".to_string()));
+    // no -s stripping on -ss / -us / -is, nor on short words
+    assert!(!singulars("glass").contains(&"glas".to_string()));
+    assert!(!singulars("virus").contains(&"viru".to_string()));
+    assert!(!singulars("analysis").contains(&"analysi".to_string()));
+    assert!(singulars("dna").is_empty());
+}
+
+fn with_aliases(lore: Lore, rows: &[(&str, &str)]) -> (Lore, std::path::PathBuf) {
+    let dir = std::env::temp_dir().join(format!("lore-q-aliases-{}-{}", std::process::id(), rows.len()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let p = dir.join("aliases.db");
+    let _ = std::fs::remove_file(&p);
+    let c = rusqlite::Connection::open(&p).unwrap();
+    c.execute_batch("CREATE TABLE aliases (alias_slug TEXT PRIMARY KEY, slug TEXT NOT NULL)").unwrap();
+    for (a, s) in rows {
+        c.execute("INSERT INTO aliases VALUES (?1, ?2)", params![a, s]).unwrap();
+    }
+    drop(c);
+    (lore.with_aliases(&p), dir)
+}
+
+#[test]
+fn aliases_pin_redirects_and_plurals() {
+    let (lore, dir) = with_aliases(fixture(), &[("disorder", "entropy"), ("temperatures-x", "temperature")]);
+    assert_eq!(lore.alias("disorder").as_deref(), Some("entropy"));
+    assert_eq!(lore.alias("nope"), None);
+    // redirect: pinned first even though the FTS title match would differ
+    assert_eq!(lore.search("Disorder", 10).unwrap().hits[0].slug, "entropy");
+    // plural falls back to the singular article
+    assert_eq!(lore.search("temperatures", 10).unwrap().hits[0].slug, "temperature");
+    // a real slug always wins over its alias
+    assert_eq!(lore.pin_candidates("heat")[0], "heat");
+    assert_eq!(lore.canonical_slug("disorder").unwrap().as_deref(), Some("entropy"));
+    assert_eq!(lore.canonical_slug("heats").unwrap().as_deref(), Some("heat"));
+    assert_eq!(lore.canonical_slug("zzz").unwrap(), None);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn aliases_missing_file_or_table_is_noop() {
+    let lore = fixture().with_aliases(std::path::Path::new("/nonexistent/aliases.db"));
+    assert_eq!(lore.alias("disorder"), None);
+    let (lore, dir) = {
+        let dir = std::env::temp_dir().join(format!("lore-q-noalias-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("empty.db");
+        rusqlite::Connection::open(&p).unwrap().execute_batch("CREATE TABLE x (y)").unwrap();
+        (fixture().with_aliases(&p), dir)
+    };
+    assert_eq!(lore.alias("disorder"), None);
+    assert_eq!(lore.search("entropy", 10).unwrap().hits[0].slug, "entropy");
+    let _ = std::fs::remove_dir_all(&dir);
+}
