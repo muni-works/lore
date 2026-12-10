@@ -29,7 +29,7 @@ ap.add_argument("--key-file", default=os.path.expanduser("~/.config/broca/llm.ke
 ap.add_argument("--sample", type=int, default=400000, help="articles used to find cluster members")
 ap.add_argument("--near", type=int, default=16, help="titles nearest the centre shown per cluster")
 ap.add_argument("--spread", type=int, default=10, help="random member titles shown per cluster")
-ap.add_argument("--workers", type=int, default=2)
+ap.add_argument("--workers", type=int, default=4)
 ap.add_argument("--cache")
 a = ap.parse_args()
 t0 = time.time(); log = lambda *x: print(f"[{time.time()-t0:5.0f}s]", *x, file=sys.stderr, flush=True)
@@ -90,7 +90,7 @@ SYS = ("You name regions of a map of human knowledge, like section headings in a
        "Name the shared subject, not the document type: never use words like patent, article, paper, abstract, wikipedia, oeis, sequence of titles. "
        "Prefer a specific subject over a vague one like science or technology.")
 def ask(k, avoid=(), tries=0):
-    c = info[k]; scope = ["a broad region", "a mid-sized area", "a small neighbourhood"][c["level"]]
+    c = info[k]; scope = ["a broad region", "a mid-sized area", "a small neighbourhood", "a single street", "a single building"][min(c["level"], 4)]
     msg = [f"This is {scope} of the map. Sources: {', '.join(c['mix'])}."]
     if c["level"] == 0:
         kids = sorted(c["children"], key=lambda x: -info[x]["size"])

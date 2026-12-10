@@ -3,9 +3,9 @@
 
     python scripts/atlas/places.py --atlas DIR --db data/lore.db
 
-Clusters the placed articles on the map at two finer scales and names each cluster
+Clusters the placed articles on the map at several finer scales and names each cluster
 by its most distinctive words, like the regions. Writes them into DIR/atlas.json as
-"places": [[name, x, y, z, level, size], ...] (level 1 or 2), and bumps built_at so
+"places": [[name, x, y, z, level, size], ...] (level 1 and up), and bumps built_at so
 browsers fetch the new file. The layout itself is not touched.
 """
 import argparse, collections, json, os, re, sqlite3, sys, time
@@ -16,7 +16,7 @@ ap = argparse.ArgumentParser()
 ap.add_argument("--atlas", required=True)
 ap.add_argument("--db", required=True)
 ap.add_argument("--sample", type=int, default=300000, help="articles clustered")
-ap.add_argument("--levels", default="110,420", help="clusters at each finer level")
+ap.add_argument("--levels", default="110,420,1500,5000", help="clusters at each finer level")
 ap.add_argument("--docs", type=int, default=260, help="articles read to name a cluster")
 ap.add_argument("--llm-names", action="store_true", help="then rename regions and places with name.py (local LLM)")
 a = ap.parse_args()

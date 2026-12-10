@@ -20,7 +20,16 @@ struct Meta {
     #[serde(default)]
     titled: usize,
     built_at: u64,
+    #[serde(default)]
+    overview: usize,
+    #[serde(default)]
+    tiles: usize,
 }
+
+/// One detail tile: an octree cube (corner x, y, z and edge, in -1..=1) and its
+/// point count and offset, in points, into `tiles.bin`.
+#[derive(Deserialize, Clone, Copy)]
+pub struct Tile(pub f32, pub f32, pub f32, pub f32, pub usize, pub usize);
 
 pub struct Atlas {
     /// `atlas.json` as written, served to the page unchanged.
@@ -32,8 +41,27 @@ pub struct Atlas {
     pub titles: String,
     /// Build time, seconds; a cache key for `json` and `sample`.
     pub built_at: u64,
+    /// Optional (atlas v2): a bigger sample drawn first, any prefix of which is
+    /// a fair sample; same record layout as `sample`.
+    pub overview: Option<Vec<u8>>,
+    /// Optional (atlas v2): the octree tiles holding every point not in the overview.
+    pub tiles: Vec<Tile>,
+    /// `tiles.json` as written, served to the page unchanged.
+    pub tiles_json: String,
+    tiles_path: Option<std::path::PathBuf>,
     ids: Vec<u32>,
     xyz: Vec<u16>,
+}
+
+/// Columnar records (n rowids, n x 3 positions, n regions, n sources) cut to their first `m`.
+pub fn prefix(buf: &[u8], n: usize, m: usize) -> Vec<u8> {
+    let m = m.min(n);
+    let mut out = Vec::with_capacity(m * 12);
+    out.extend_from_slice(&buf[..m * 4]);
+    out.extend_from_slice(&buf[n * 4..n * 4 + m * 6]);
+    out.extend_from_slice(&buf[n * 10..n * 10 + m]);
+    out.extend_from_slice(&buf[n * 11..n * 11 + m]);
+    out
 }
 
 impl Atlas {
@@ -56,7 +84,36 @@ impl Atlas {
         let read = |name: &str| std::fs::read(dir.join(name)).with_context(|| name.to_string());
         let json = String::from_utf8(read("atlas.json")?).context("atlas.json")?;
         let titles = String::from_utf8(read("titles.txt")?).context("titles.txt")?;
-        Self::from_parts(json, &read("ids.u32")?, &read("xyz.u16")?, read("sample.bin")?, titles)
+        let mut a = Self::from_parts(json, &read("ids.u32")?, &read("xyz.u16")?, read("sample.bin")?, titles)?;
+        let meta: Meta = serde_json::from_str(&a.json)?;
+        if meta.overview > 0 {
+            let ov = read("overview.bin")?;
+            ensure!(ov.len() == meta.overview * 12, "overview.bin does not hold the stated points");
+            a.overview = Some(ov);
+        }
+        if meta.tiles > 0 {
+            let raw = String::from_utf8(read("tiles.json")?).context("tiles.json")?;
+            let tiles: Vec<Tile> = serde_json::from_str(&raw).context("tiles.json")?;
+            let total: usize = tiles.iter().map(|t| t.4).sum();
+            let path = dir.join("tiles.bin");
+            ensure!(tiles.len() == meta.tiles, "tiles.json does not hold the stated tiles");
+            ensure!(std::fs::metadata(&path)?.len() as usize == total * 12, "tiles.bin does not hold the tiles");
+            a.tiles = tiles;
+            a.tiles_json = raw;
+            a.tiles_path = Some(path);
+        }
+        Ok(a)
+    }
+
+    /// The points of detail tile `t`, in the overview's record layout.
+    pub fn tile(&self, t: usize) -> Result<Option<Vec<u8>>> {
+        use std::io::{Read, Seek, SeekFrom};
+        let (Some(path), Some(tile)) = (&self.tiles_path, self.tiles.get(t)) else { return Ok(None) };
+        let mut f = std::fs::File::open(path)?;
+        f.seek(SeekFrom::Start(tile.5 as u64 * 12))?;
+        let mut buf = vec![0; tile.4 * 12];
+        f.read_exact(&mut buf)?;
+        Ok(Some(buf))
     }
 
     pub fn from_parts(json: String, ids: &[u8], xyz: &[u8], sample: Vec<u8>, titles: String) -> Result<Self> {
@@ -68,7 +125,7 @@ impl Atlas {
         let ids: Vec<u32> = ids.chunks_exact(4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
         ensure!(ids.windows(2).all(|w| w[0] < w[1]), "ids not ascending");
         let xyz: Vec<u16> = xyz.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect();
-        Ok(Self { json, sample, titles, built_at: meta.built_at, ids, xyz })
+        Ok(Self { json, sample, titles, built_at: meta.built_at, overview: None, tiles: vec![], tiles_json: String::new(), tiles_path: None, ids, xyz })
     }
 
     pub fn len(&self) -> usize {
@@ -106,6 +163,21 @@ mod tests {
         assert_eq!(a.position(9), Some([1.0, -1.0, -1.0]));
         assert!(a.position(4).is_none());
         assert_eq!((a.len(), a.built_at), (2, 7));
+    }
+
+    #[test]
+    fn prefix_keeps_columns() {
+        // two records: ids 1, 2; positions (1,2,3), (4,5,6); regions 7, 8; sources 9, 10
+        let mut b = vec![];
+        for i in [1u32, 2] {
+            b.extend(i.to_le_bytes());
+        }
+        for v in [1u16, 2, 3, 4, 5, 6] {
+            b.extend(v.to_le_bytes());
+        }
+        b.extend([7, 8, 9, 10]);
+        assert_eq!(prefix(&b, 2, 1), [1, 0, 0, 0, 1, 0, 2, 0, 3, 0, 7, 9]);
+        assert_eq!(prefix(&b, 2, 5), b);
     }
 
     #[test]

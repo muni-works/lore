@@ -334,16 +334,26 @@
     const mode = o.mode || "landing", lit = mode !== "landing";
     let hits = [], nbrs = [], lnks = [], center = null;
     let meta, buf;
+    // atlas v2 has an overview (any prefix a fair sample; small screens take less) and detail
+    // tiles loaded as the map is zoomed; an older atlas has just the one sample
+    const small = matchMedia("(max-width: 899px), (pointer: coarse)").matches;
+    const v = "?v=" + atlas.dataset.built;
     try {
-      const v = "?v=" + atlas.dataset.built;
-      [meta, buf] = await Promise.all([
-        fetch("/api/atlas" + v).then((r) => r.json()),
-        fetch("/api/atlas/points" + v).then((r) => r.arrayBuffer()),
-      ]);
+      meta = await fetch("/api/atlas" + v).then((r) => r.json());
+      const url = meta.overview ? `/api/atlas/overview${v}&n=${small ? Math.min(meta.overview, 350000) : meta.overview}` : "/api/atlas/points" + v;
+      buf = await fetch(url).then((r) => r.arrayBuffer());
     } catch { atlas.hidden = true; return null; }
-    const m = meta.points, ids = new Uint32Array(buf, 0, m), raw = new Uint16Array(buf, m * 4, m * 3);
-    const REG = new Uint8Array(buf, m * 10, m);
-    const P = Float32Array.from(raw, (x) => x / 32767.5 - 1);
+    const m = buf.byteLength / 12;
+    // room after the overview for detail tiles: SLOTS slots of LEAF points each
+    const LEAF = meta.tiles ? meta.leaf || 40000 : 0, SLOTS = meta.tiles ? (small ? 12 : 48) : 0, cap = m + LEAF * SLOTS;
+    const ids = new Uint32Array(cap); ids.set(new Uint32Array(buf, 0, m));
+    const REG = new Uint8Array(cap); REG.set(new Uint8Array(buf, m * 10, m));
+    const P = new Float32Array(cap * 3); { const raw = new Uint16Array(buf, m * 4, m * 3); for (let i = 0; i < m * 3; i++) P[i] = raw[i] / 32767.5 - 1; }
+    buf = null;
+    // which slot holds which tile: {t, n, used}; and the index ranges of drawn points
+    const slots = Array.from({ length: SLOTS }, () => ({ t: -1, n: 0, used: 0 }));
+    let tiles = [], DETAIL = 2.2;
+    const ranges = () => { const r = [[0, m]]; if (z >= DETAIL) for (let s = 0; s < SLOTS; s++) if (slots[s].n) r.push([m + s * LEAF, m + s * LEAF + slots[s].n]); return r; };
     // the first `titled` points carry a title, fetched after the first paint, so previews need no request
     const T = meta.titled || 0, titles = [];
     if (T) fetch("/api/atlas/titles?v=" + atlas.dataset.built).then((r) => r.text()).then((t) => {
@@ -351,8 +361,9 @@
     }).catch(() => {});
     // the frame is sized once to the cloud's reach, so it never breathes as it turns
     let reach = 0;
-    { const r = new Float32Array(m); for (let i = 0, o = 0; i < m; i++, o += 3) r[i] = Math.hypot(P[o], P[o + 1], P[o + 2]); r.sort(); reach = r[Math.floor(m * 0.985)] || 1; }
-    const SX = new Float32Array(m), SY = new Float32Array(m), SZ = new Float32Array(m);
+    { const st = Math.max(1, Math.floor(m / 200000)), k = Math.floor(m / st), r = new Float32Array(k);
+      for (let i = 0; i < k; i++) { const o = i * st * 3; r[i] = Math.hypot(P[o], P[o + 1], P[o + 2]); } r.sort(); reach = r[Math.floor(k * 0.985)] || 1; }
+    const SX = new Float32Array(cap), SY = new Float32Array(cap), SZ = new Float32Array(cap);
     const cv = $("canvas", atlas);
     // the points are drawn by the GPU, which also places them; a plain canvas on top carries
     // the few things drawn by hand: the point under the pointer, its connections, the marker
@@ -510,15 +521,57 @@
     const attr = (name, data, n) => {
       const b = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, b); gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
       const l = gl.getAttribLocation(prog, name); gl.enableVertexAttribArray(l); gl.vertexAttribPointer(l, n, gl.FLOAT, false, 0, 0);
+      return b;
     };
-    attr("p", P, 3); attr("r", Float32Array.from(REG), 1);
+    const bP = attr("p", P, 3), bR = attr("r", Float32Array.from(REG), 1);
+    // ---- detail tiles: when zoomed in, the tiles near the view are fetched into free slots ----
+    if (meta.tiles) fetch("/api/atlas/tiles" + v).then((r) => r.json()).then((t) => { tiles = t; dirty = true; }).catch(() => {});
+    let inflight = 0, wantKey = "";
+    const loadTile = (t, s) => {
+      const sl = slots[s]; sl.t = t; sl.n = 0; inflight++;
+      fetch(`/api/atlas/tile${v}&t=${t}`).then((r) => r.arrayBuffer()).then((b) => {
+        if (sl.t !== t) return;
+        const n0 = b.byteLength / 12, n = Math.min(n0, LEAF), a = m + s * LEAF;
+        ids.set(new Uint32Array(b, 0, n), a);
+        const raw = new Uint16Array(b, n0 * 4, n0 * 3), q = new Float32Array(n * 3);
+        for (let i = 0; i < n * 3; i++) q[i] = raw[i] / 32767.5 - 1;
+        P.set(q, a * 3); const rg = new Uint8Array(b, n0 * 10, n); REG.set(rg, a);
+        gl.bindBuffer(gl.ARRAY_BUFFER, bP); gl.bufferSubData(gl.ARRAY_BUFFER, a * 12, q);
+        gl.bindBuffer(gl.ARRAY_BUFFER, bR); gl.bufferSubData(gl.ARRAY_BUFFER, a * 4, Float32Array.from(rg));
+        sl.n = n; projected = -1; dirty = true;
+      }).catch(() => { if (sl.t === t) sl.t = -1; }).finally(() => { inflight--; dirty = true; });
+    };
+    const wantTiles = () => {
+      if (!tiles.length || z < DETAIL) return;
+      const r = (1.15 * Math.min(w, h)) / (base * z), key = [tgt.map((x) => x.toFixed(3)), r.toFixed(3)].join();
+      if (key === wantKey && !inflight) return;
+      // tiles whose cube comes within r of the view's centre, nearest first
+      const near = [];
+      tiles.forEach(([x, y, zz, e], t) => {
+        let d = 0;
+        for (const [c, lo] of [[tgt[0], x], [tgt[1], y], [tgt[2], zz]]) { const q = Math.max(lo - c, 0, c - lo - e); d += q * q; }
+        if (d < r * r) near.push([d, t]);
+      });
+      near.sort((a, b) => a[0] - b[0]);
+      const want = new Set(near.slice(0, SLOTS).map((x) => x[1]));
+      wantKey = key;
+      const now = frames;
+      for (const sl of slots) if (want.has(sl.t)) { sl.used = now; want.delete(sl.t); }
+      for (const t of want) {
+        if (inflight >= 4) { wantKey = ""; break; }
+        // the free slot, or the one least recently wanted
+        let s = slots.findIndex((sl) => sl.t < 0);
+        if (s < 0) { s = 0; for (let i = 1; i < SLOTS; i++) if (slots[i].used < slots[s].used) s = i; if (slots[s].used === now) break; }
+        slots[s].used = now; loadTile(t, s);
+      }
+    };
     gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
     // the CPU knows where points are on screen only when it needs to: picking, the marker
     let projected = -1, frames = 0;
     const projectAll = () => {
       if (projected === frames) return; projected = frames;
       const hw = w / 2, hh = h / 2, S = base * z, t0 = tgt[0], t1 = tgt[1], t2 = tgt[2];
-      for (let i = 0, o = 0; i < m; i++, o += 3) {
+      for (const [i0, i1] of ranges()) for (let i = i0, o = i0 * 3; i < i1; i++, o += 3) {
         const x = P[o] - t0, y = P[o + 1] - t1, zz = P[o + 2] - t2;
         const X = x * cy + zz * sy, Z0 = -x * sy + zz * cy, Z = y * sx + Z0 * cx, k = 1 / (1 + Z * 0.25);
         SX[i] = hw + X * k * S; SY[i] = hh - (y * cx - Z0 * sx) * k * S; SZ[i] = Z;
@@ -572,9 +625,10 @@
       gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT);
       gl.uniform4f(U.rot, cy, sy, cx, sx); gl.uniform3f(U.tgt, tgt[0], tgt[1], tgt[2]);
       gl.uniform2f(U.view, w, h); gl.uniform1f(U.S, base * z); gl.uniform1f(U.size, d);
-      gl.uniform1f(U.focus, focus); gl.uniform2f(U.wgt, Math.min(0.9, 0.2 * boost), Math.min(0.95, 0.42 * boost));
+      gl.uniform1f(U.focus, focus); const dens = Math.min(1, Math.sqrt(200000 / m)); gl.uniform2f(U.wgt, Math.min(0.9, 0.2 * boost * dens), Math.min(0.95, 0.42 * boost * dens));
       gl.uniform3fv(U.pal, pal); gl.uniform3fv(U.mu, mu); gl.uniform1f(U.dim, lit ? 0.32 : 1);
-      gl.drawArrays(gl.POINTS, 0, m);
+      for (const [i0, i1] of ranges()) gl.drawArrays(gl.POINTS, i0, i1 - i0);
+      wantTiles();
 
       // by hand, on top: the marker's neighbourhood, the point under the pointer and its connections;
       // not amber: the marker is the only flame
@@ -633,8 +687,8 @@
         g.fillStyle = line; g.strokeStyle = line;
       }
       if (!sized) { for (const l of labels) { l.w = l.e.offsetWidth + 6; l.h = l.e.offsetHeight + 4; } sized = true; }
-      // smaller places join as the map is zoomed: the next level at 2.2x, the finest at 6x
-      const deepest = lit ? 9 : z >= 6 ? 2 : z >= 2.2 ? 1 : 0, down = [];
+      // smaller places join as the map is zoomed: a level deeper at 2.2x, 5x, 10x and 17x
+      const deepest = lit ? 9 : z >= 17 ? 4 : z >= 10 ? 3 : z >= 5 ? 2 : z >= 2.2 ? 1 : 0, down = [];
       htags.forEach((e, k) => {
         const t = hits[k];
         if (!e.w) { e.w = e.offsetWidth + 4; e.h = e.offsetHeight + 4; }
@@ -646,6 +700,8 @@
       });
       for (const l of labels) {
         let show = l.level <= deepest;
+        if (!show) { if (!l.off) { l.e.classList.add("off"); l.off = true; } continue; }
+        l.off = false;
         const q = project(...l.p);
         if (show) {
           const x0 = q[0] - l.w / 2, y0 = q[1] - l.h / 2;
@@ -723,7 +779,7 @@
       const [x, y] = local(e);
       const r = 14 + 2 * Math.min(6, Math.log2(z) * 1.2);
       let best = -1, bd = r * r;
-      for (let i = 0; i < m; i++) {               // any point can be picked; titles for most arrive with the preview
+      for (const [i0, i1] of ranges()) for (let i = i0; i < i1; i++) {   // any drawn point can be picked; titles for most arrive with the preview
         const dd = (SX[i] - x) ** 2 + (SY[i] - y) ** 2 + (SZ[i] > 0 ? 40 : 0);   // prefer the near side
         if (dd < bd) { bd = dd; best = i; }
       }

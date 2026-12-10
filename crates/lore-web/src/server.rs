@@ -149,6 +149,9 @@ pub async fn serve(db_path: String, port: u16) -> Result<()> {
         .route("/api/atlas", get(atlas_handler))
         .route("/api/atlas/points", get(atlas_points_handler))
         .route("/api/atlas/titles", get(atlas_titles_handler))
+        .route("/api/atlas/overview", get(atlas_overview_handler))
+        .route("/api/atlas/tile", get(atlas_tile_handler))
+        .route("/api/atlas/tiles", get(atlas_tiles_handler))
         .route("/api/atlas/locate", get(atlas_locate_handler))
         .route("/api/atlas/peek", get(atlas_peek_handler))
         .route("/api/peek/{slug}", get(link_peek_handler))
@@ -1518,6 +1521,49 @@ async fn atlas_points_handler(State(state): State<Arc<AppState>>) -> Response {
     match &state.atlas {
         Some(a) => atlas_file("application/octet-stream", a.sample.clone()),
         None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct OverviewQuery {
+    n: Option<usize>,
+}
+
+/// The overview (atlas v2), or its first `n` points: any prefix is a fair sample.
+async fn atlas_overview_handler(State(state): State<Arc<AppState>>, Query(q): Query<OverviewQuery>) -> Response {
+    let Some(ov) = state.atlas.as_ref().and_then(|a| a.overview.as_ref()) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let n = ov.len() / 12;
+    match q.n {
+        Some(m) if m < n => atlas_file("application/octet-stream", lore_query::atlas::prefix(ov, n, m)),
+        _ => atlas_file("application/octet-stream", ov.clone()),
+    }
+}
+
+async fn atlas_tiles_handler(State(state): State<Arc<AppState>>) -> Response {
+    match &state.atlas {
+        Some(a) if !a.tiles.is_empty() => atlas_file("application/json", a.tiles_json.clone()),
+        _ => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct TileQuery {
+    t: usize,
+}
+
+/// One detail tile's points (atlas v2), loaded by the map as it is zoomed.
+async fn atlas_tile_handler(State(state): State<Arc<AppState>>, Query(q): Query<TileQuery>) -> Response {
+    let got = blocking(&state, move |s| match &s.atlas {
+        Some(a) => a.tile(q.t),
+        None => Ok(None),
+    })
+    .await;
+    match got {
+        Ok(Some(b)) => atlas_file("application/octet-stream", b),
+        Ok(None) => StatusCode::NOT_FOUND.into_response(),
+        Err(e) => err500(e),
     }
 }
 
