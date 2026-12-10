@@ -256,7 +256,9 @@
       keep.forEach((l) => { l.e.className = "atlas-label ctx"; l.level = 0; atlas.append(l.e); });
     }
     // the top results named on the map, in the hits' colour
-    const htags = hits.slice(0, 8).map((t) => { const e = el("a", "atlas-tag hit-tag"); e.textContent = t.title; e.href = t.href; return e; });
+    const htags = hits.slice(0, 8).map((t) => { const e = el("a", "atlas-tag hit-tag"); e.textContent = t.title.length > 36 ? t.title.slice(0, 34).trimEnd() + "…" : t.title; e.href = t.href; e.title = t.title;
+      e.addEventListener("click", (ev) => ev.preventDefault());   // opened on release, so a drag from a tag still orbits
+      return e; });
     let sized = false;   // label sizes, measured once they are on the page
     const flame = el("span", "atlas-flame"), tag = el("a", "atlas-tag"), peek = el("a", "atlas-peek");
     peek.hidden = true;
@@ -583,19 +585,19 @@
     // click zooms in; by touch, a tap shows the preview and tapping the preview opens it
     const touches = new Map();
     let pinch = null, clickT = 0, lastClick = null;
-    const chrome = (t) => t === tag || t === htag || htags.includes(t) || t === closeBtn || peek.contains(t) || zoomBox.contains(t) || labels.some((l) => l.e === t);
+    const chrome = (t) => t === tag || t === htag || t === closeBtn || peek.contains(t) || zoomBox.contains(t) || labels.some((l) => l.e === t);
     atlas.addEventListener("contextmenu", (e) => { if (!chrome(e.target)) e.preventDefault(); });
     atlas.addEventListener("pointerdown", (e) => {
       if (chrome(e.target)) return;
       if (search && shut()) { atlas.classList.add("open"); document.body.classList.add("map-open"); return; }
       touches.set(e.pointerId, local(e));
-      atlas.setPointerCapture(e.pointerId);
+      try { atlas.setPointerCapture(e.pointerId); } catch {}
       if (touches.size === 2) {
         const [a, b] = [...touches.values()];
         pinch = { d: Math.hypot(a[0] - b[0], a[1] - b[1]), mx: (a[0] + b[0]) / 2, my: (a[1] + b[1]) / 2 };
         drag = null; unaim(); return;
       }
-      drag = { x: e.clientX, y: e.clientY, lx: e.clientX, ly: e.clientY, ry, rx, moved: false, pan: e.button === 2 || e.button === 1 || e.shiftKey };
+      drag = { tagged: htags.indexOf(e.target.closest?.(".hit-tag")), x: e.clientX, y: e.clientY, lx: e.clientX, ly: e.clientY, ry, rx, moved: false, pan: e.button === 2 || e.button === 1 || e.shiftKey };
     });
     atlas.addEventListener("pointermove", (e) => {
       if (touches.has(e.pointerId)) touches.set(e.pointerId, local(e));
@@ -610,7 +612,8 @@
       }
       if (!drag) {
         if (e.pointerType !== "mouse" || chrome(e.target) || (search && shut())) return;
-        const k = search ? hitAt(e) : -1;
+        const ti = htags.indexOf(e.target.closest?.(".hit-tag"));
+        const k = ti >= 0 ? ti : search ? hitAt(e) : -1;
         if (search) { lightHit(k); atlas.classList.toggle("aim", k >= 0); }
         if (k < 0) point(nearest(e), false); else if (aim >= 0) unaim();
         return;
@@ -630,6 +633,7 @@
       const was = drag; drag = null; atlas.classList.remove("turning", "panning");
       if (!was || was.moved || was.pan || e.type !== "pointerup") return;
       const [x, y] = local(e);
+      if (was.tagged >= 0) { location.href = hits[was.tagged].href; return; }
       const hk = search ? hitAt(e) : -1;
       if (hk >= 0 && e.pointerType === "mouse") { location.href = hits[hk].href; return; }
       if (hk >= 0) { unaim(); lightHit(hk); return; }   // by touch: name it first; the name opens it
