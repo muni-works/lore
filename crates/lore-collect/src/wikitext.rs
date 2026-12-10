@@ -20,7 +20,7 @@ pub fn strip_with_links(text: &str) -> (String, Vec<RawLink>) {
     let pre = flatten_tables_and_lists(text);
     let mut st = Stripper { out: String::with_capacity(pre.len()), links: Vec::new() };
     st.run(&pre, true);
-    let out = tidy(&st.out);
+    let out = promote_display_math(&tidy(&st.out));
     (out, st.links)
 }
 
@@ -436,6 +436,27 @@ fn cell_text(cell: &str) -> &str {
         }
     }
     cell
+}
+
+/// A line holding nothing but one `$…$` formula (Wikipedia's `:<math>…</math>`
+/// indented-equation idiom) is display math: rewrite it as `$$…$$`.
+fn promote_display_math(s: &str) -> String {
+    if !s.contains('$') {
+        return s.to_string();
+    }
+    s.split('\n')
+        .map(|l| {
+            let t = l.trim();
+            let inner = t.strip_prefix('$').and_then(|r| r.strip_suffix('$'));
+            match inner {
+                Some(i) if !i.is_empty() && !t.starts_with("$$") && !i.replace("\\$", "").contains('$') => {
+                    format!("$${i}$$")
+                }
+                _ => l.to_string(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Clean-up after stripping: entities, empty bracket shells, spaces before punctuation.
@@ -1081,8 +1102,17 @@ mod tests {
             t("is\n:<math display=\"block\">F = G \\frac{m_1 m_2}{r^2}</math>\nwhere {{mvar|G}} is"),
             "is\n\n$$F = G \\frac{m_1 m_2}{r^2}$$\n\nwhere G is"
         );
-        assert_eq!(t("<math>a &lt; b\n + c</math>"), "$a < b + c$");
-        assert_eq!(t("<math>\\text{\\$5}</math>"), "$\\text{\\\\$5}$");
+        assert_eq!(t("x <math>a &lt; b\n + c</math>"), "x $a < b + c$");
+        assert_eq!(t("x <math>\\text{\\$5}</math>"), "x $\\text{\\\\$5}$");
+    }
+
+    #[test]
+    fn indented_math_is_display() {
+        assert_eq!(
+            t("change:\n:<math>\\Gamma = -\\frac{dT}{dz}</math>\nwhere <math>\\Gamma</math> is"),
+            "change:\n$$\\Gamma = -\\frac{dT}{dz}$$\nwhere $\\Gamma$ is"
+        );
+        assert_eq!(t("costs $5"), "costs $5");
     }
 
     #[test]
