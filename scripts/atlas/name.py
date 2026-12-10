@@ -67,13 +67,20 @@ for lv in levels:                                                 # members: sam
         rest = np.setdiff1d(pick[mem], near)
         spread = rng.choice(rest, min(len(rest), a.spread), replace=False) if len(rest) else []
         srcs = collections.Counter(title(r)[0] for r in rng.choice(pick[mem], min(len(mem), 300), replace=False)) if len(mem) else {}
-        info[k] = dict(level=lv, ctr=ctr, titles=[title(r)[1] for r in list(near) + list(spread)],
+        info[k] = dict(level=lv, ctr=ctr, size=len(mem), mem=pick[mem], titles=[title(r)[1] for r in list(near) + list(spread)],
                        mix=[f"{s} {round(100 * n / max(1, sum(srcs.values())))}%" for s, n in srcs.most_common(4)], children=[])
 # hierarchy: each cluster's parent is the nearest centre one level up
 for lv in levels[1:]:
     up = by_level[levels[levels.index(lv) - 1]]; tree = cKDTree(np.stack([c[2] for c in up]))
     for k, _, ctr in by_level[lv]:
         info[k]["parent"] = up[int(tree.query(ctr)[1])][0]; info[info[k]["parent"]]["children"].append(k)
+# a region's centre says little about its breadth: show it titles drawn across its children, in proportion to their size
+for k, _, _ in by_level[levels[0]]:
+    kids = info[k]["children"]; tot = sum(info[x]["size"] for x in kids) or 1; ts = []
+    for x in sorted(kids, key=lambda x: -info[x]["size"]):
+        m = info[x]["mem"]; n = min(len(m), max(1, round(40 * info[x]["size"] / tot)))
+        ts += [title(r)[1] for r in rng.choice(m, n, replace=False)] if len(m) else []
+    if ts: info[k]["titles"] = ts[:45]                           # a region no place calls its parent keeps its centre titles
 log("clusters", {lv: len(by_level[lv]) for lv in levels})
 
 SYS = ("You name regions of a map of human knowledge, like section headings in an encyclopedia. "
@@ -84,7 +91,11 @@ SYS = ("You name regions of a map of human knowledge, like section headings in a
 def ask(k, avoid=(), tries=0):
     c = info[k]; scope = ["a broad region", "a mid-sized area", "a small neighbourhood"][c["level"]]
     msg = [f"This is {scope} of the map. Sources: {', '.join(c['mix'])}."]
-    if c["children"]: msg.append("It contains these smaller areas: " + "; ".join(sorted({info[x]["name"] for x in c["children"] if info[x].get("name")})[:24]) + ".")
+    if c["level"] == 0:
+        kids = sorted(c["children"], key=lambda x: -info[x]["size"])
+        msg.append("It contains these areas (share of the region): " + "; ".join(f"{info[x]['name']} {round(100 * info[x]['size'] / max(1, c['size']))}%" for x in kids) + ".")
+        msg.append("Give the broadest accurate umbrella name covering all of them, like a top-level encyclopedia section, e.g. mathematics, medicine, energy & environment, engineering, politics & society. Do not name just one of the areas.")
+    elif c["children"]: msg.append("It contains these smaller areas: " + "; ".join(sorted({info[x]["name"] for x in c["children"] if info[x].get("name")})[:24]) + ".")
     msg.append("Sample titles:\n" + "\n".join("- " + t for t in c["titles"]))
     if avoid: msg.append("These names are already taken by other areas, so do NOT use any of them; pick a different, more specific name: " + ", ".join(sorted(avoid)) + ".")
     msg.append("Reply with just the name.")
@@ -121,6 +132,12 @@ def name_level(lv):
             for group in clash:
                 redo = group[1:] if info[group[0]]["name"] else group  # the first keeps the name, the rest are re-asked
                 for k in redo: info[k]["name"] = ask(k, avoid={info[x]["name"] for x in sib if x != k and info[x]["name"]}, tries=_ + 1)
+        seen = collections.Counter(info[k]["name"] for k in sib)       # the model would not budge: fall back to its biggest free child name
+        for k in sib:
+            if seen[info[k]["name"]] < 2: continue
+            free = [info[x]["name"] for x in sorted(info[k]["children"], key=lambda x: -info[x]["size"]) if info[x]["name"] not in seen]
+            new = free[0] if free else ask(k, avoid=set(seen), tries=5)
+            seen[info[k]["name"]] -= 1; info[k]["name"] = new; seen[new] += 1
     json.dump(cache, open(cache_path + ".tmp", "w")); os.replace(cache_path + ".tmp", cache_path)
     log("level", lv, "named", len(ks))
 
@@ -146,8 +163,12 @@ if a.out:
 for i, l in enumerate(meta["labels"]): l[0] = info["r%d" % i]["name"]
 # a place whose name repeats a region or an ancestor adds nothing on the map: drop the duplicate, as places.py did
 taken = {l[0] for l in meta["labels"]}; kept = []
+JUNK = re.compile(r"disambiguation|^(list|lists|index|miscellaneous|various)\b")
+NAMES = re.compile(r"surname|given name|family name|^names$|personal names")
 for i, p in sorted(enumerate(meta.get("places", [])), key=lambda x: x[1][4]):
     n = info["p%d" % i]["name"]
+    if n and JUNK.search(n): continue                              # disambiguation and index pages are not a subject
+    if n and NAMES.search(n): n = "people by surname" if p[4] == 2 else ''
     if not n or n in taken: continue
     taken.add(n); kept.append([n, *p[1:]])
 meta["places"] = kept; meta["built_at"] = int(time.time())
