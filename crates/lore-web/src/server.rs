@@ -1014,7 +1014,14 @@ async fn article_handler(
     match res {
         // the page depends on the level cookie, so caches must not share it across readers
         Ok(Some((v, map))) => ([(header::VARY, "Cookie")], render_article(&v, total, &map)).into_response(),
-        Ok(None) => not_found(total, &slug),
+        Ok(None) => {
+            // a redirect title or plural (`/article/usa`, `/article/mitochondria`): send to the article
+            let s2 = slug.clone();
+            match blocking(&state, move |s| s.canonical_slug(&s2)).await {
+                Ok(Some(to)) => Redirect::permanent(&format!("/article/{to}")).into_response(),
+                _ => not_found(total, &slug),
+            }
+        }
         Err(e) => err500(e),
     }
 }

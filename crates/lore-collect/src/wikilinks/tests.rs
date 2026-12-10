@@ -240,3 +240,59 @@ fn recased_titles_match_by_slug_with_importer_rules() {
     );
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn aliases_follow_chains() {
+    let r: HashMap<String, String> = [
+        ("Mitochondria", "Mitochondrion"),
+        ("USA", "United States of America"),
+        ("United States of America", "United States"),
+        ("Loop A", "Loop B"),
+        ("Loop B", "Loop A"),
+        ("Gone", "Not In Lore"),
+    ]
+    .into_iter()
+    .map(|(a, b)| (a.to_string(), b.to_string()))
+    .collect();
+    let slugs: HashSet<&str> = ["mitochondrion", "united-states"].into_iter().collect();
+    assert_eq!(resolve_alias("Mitochondria", &r, &slugs), Some(("mitochondrion".into(), 1)));
+    assert_eq!(resolve_alias("USA", &r, &slugs), Some(("united-states".into(), 2)));
+    assert_eq!(resolve_alias("Loop A", &r, &slugs), None);
+    assert_eq!(resolve_alias("Gone", &r, &slugs), None);
+    assert_eq!(resolve_alias("Mitochondrion", &r, &slugs), None);
+}
+
+#[test]
+fn build_aliases_from_xml() {
+    let xml = r#"<mediawiki>
+<page><title>Mitochondria</title><ns>0</ns><redirect title="Mitochondrion" /><revision><text>#REDIRECT [[Mitochondrion]]</text></revision></page>
+<page><title>Mitochondrion</title><ns>0</ns><revision><text>An organelle.</text></revision></page>
+<page><title>WWII</title><ns>0</ns><redirect title="World War II" /><revision><text>x</text></revision></page>
+<page><title>Talk:WWII</title><ns>1</ns><redirect title="Talk:World War II" /><revision><text>x</text></revision></page>
+<page><title>Thermodinamics</title><ns>0</ns><redirect title="Thermodynamics#History" /><revision><text>x</text></revision></page>
+</mediawiki>"#;
+    let titles: HashMap<String, String> = [
+        ("Mitochondrion", "mitochondrion"),
+        ("World War II", "world-war-ii"),
+        ("Thermodynamics", "thermodynamics"),
+    ]
+    .into_iter()
+    .map(|(a, b)| (a.to_string(), b.to_string()))
+    .collect();
+    let dir = std::env::temp_dir().join(format!("lore-aliases-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let out = dir.join("aliases.db");
+    let st = build_aliases(xml.as_bytes(), &titles, &out, None).unwrap();
+    assert!(st.complete);
+    assert_eq!((st.redirects, st.resolved, st.aliases_kept), (3, 3, 3));
+    install(&out).unwrap();
+    let c = Connection::open(&out).unwrap();
+    let get = |k: &str| -> Option<String> {
+        c.query_row("SELECT slug FROM aliases WHERE alias_slug = ?1", [k], |r| r.get(0)).ok()
+    };
+    assert_eq!(get("mitochondria").as_deref(), Some("mitochondrion"));
+    assert_eq!(get("wwii").as_deref(), Some("world-war-ii"));
+    assert_eq!(get("thermodinamics").as_deref(), Some("thermodynamics"));
+    drop(c);
+    let _ = std::fs::remove_dir_all(&dir);
+}

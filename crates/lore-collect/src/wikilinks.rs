@@ -816,6 +816,195 @@ pub fn build_links(
     Ok(st)
 }
 
+/// Counters reported at the end of an aliases build.
+#[derive(Debug, Default, Clone)]
+pub struct AliasStats {
+    pub pages_scanned: u64,
+    pub redirects: u64,
+    /// Redirect chains that end at a lore article.
+    pub resolved: u64,
+    /// Of those, through more than one hop.
+    pub chained: u64,
+    /// Ends outside lore (target not imported, or a loop / over 5 hops).
+    pub unresolved: u64,
+    /// The alias slug is itself a lore article: the article wins, row skipped.
+    pub shadowed: u64,
+    /// Same alias slug from two redirects with different targets: first kept.
+    pub conflicts: u64,
+    pub aliases_kept: u64,
+    pub complete: bool,
+}
+
+/// Follow `title` through `redirects` (up to 5 hops) to a lore slug.
+/// Returns the slug and the hop count.
+pub fn resolve_alias(
+    title: &str,
+    redirects: &HashMap<String, String>,
+    slugs: &HashSet<&str>,
+) -> Option<(String, usize)> {
+    let mut cur = redirects.get(title)?;
+    for hop in 1..=5 {
+        let s = crate::clean::make_slug(cur, 80);
+        if !s.is_empty() && slugs.contains(s.as_str()) {
+            return Some((s, hop));
+        }
+        cur = redirects.get(cur)?;
+    }
+    None
+}
+
+/// Stream a MediaWiki XML dump for redirects only (no wikitext is kept) and
+/// write `aliases(alias_slug, slug)` to `<out>.tmp`: each main-namespace
+/// redirect, keyed by [`lore_core::query_slug`] of its title, resolved through
+/// chains to the lore slug it lands on. `titles` is [`load_titles`].
+pub fn build_aliases(
+    reader: impl BufRead,
+    titles: &HashMap<String, String>,
+    out: &Path,
+    limit_pages: Option<u64>,
+) -> Result<AliasStats> {
+    use quick_xml::events::Event;
+    use quick_xml::Reader;
+
+    let mut st = AliasStats::default();
+    let mut redirects: HashMap<String, String> = HashMap::new();
+    let mut xml = Reader::from_reader(reader);
+    let mut buf = Vec::with_capacity(1 << 16);
+    let (mut in_page, mut in_title, mut in_ns) = (false, false, false);
+    let (mut title, mut ns) = (String::new(), String::new());
+    let mut redirect: Option<String> = None;
+    let t0 = std::time::Instant::now();
+    loop {
+        match xml.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) => match e.name().as_ref() {
+                b"page" => {
+                    in_page = true;
+                    title.clear();
+                    ns.clear();
+                    redirect = None;
+                }
+                b"title" if in_page => in_title = true,
+                b"ns" if in_page => in_ns = true,
+                _ => {}
+            },
+            Ok(Event::Empty(e)) if in_page && e.name().as_ref() == b"redirect" => {
+                for a in e.attributes().flatten() {
+                    if a.key.as_ref() == b"title" {
+                        if let Ok(v) = a.unescape_value() {
+                            redirect = Some(v.into_owned());
+                        }
+                    }
+                }
+            }
+            Ok(Event::End(e)) => match e.name().as_ref() {
+                b"title" => in_title = false,
+                b"ns" => in_ns = false,
+                b"mediawiki" => st.complete = true,
+                b"page" if in_page => {
+                    in_page = false;
+                    st.pages_scanned += 1;
+                    if st.pages_scanned % 1_000_000 == 0 {
+                        eprintln!(
+                            "  {} pages | {} redirects | {:.0}/s",
+                            st.pages_scanned,
+                            st.redirects,
+                            st.pages_scanned as f64 / t0.elapsed().as_secs_f64(),
+                        );
+                    }
+                    if ns == "0" {
+                        if let Some(r) = redirect.take() {
+                            st.redirects += 1;
+                            let to = normalize_title(&r);
+                            if !to.is_empty() {
+                                redirects.insert(std::mem::take(&mut title), to);
+                            }
+                        }
+                    }
+                    if limit_pages.is_some_and(|m| st.pages_scanned >= m) {
+                        break;
+                    }
+                }
+                _ => {}
+            },
+            Ok(Event::Text(e)) => {
+                if in_title {
+                    if let Ok(t) = e.unescape() {
+                        title.push_str(&t);
+                    }
+                } else if in_ns {
+                    if let Ok(t) = e.unescape() {
+                        ns.push_str(&t);
+                    }
+                }
+            }
+            Ok(Event::Eof) => break,
+            Err(e) => tracing::warn!("XML parse error at {}: {e}", xml.error_position()),
+            _ => {}
+        }
+        buf.clear();
+    }
+
+    eprintln!("  resolving {} redirects", redirects.len());
+    let slugs: HashSet<&str> = titles.values().map(String::as_str).collect();
+    let mut rows: HashMap<String, String> = HashMap::new();
+    for from in redirects.keys() {
+        let Some((to, hops)) = resolve_alias(from, &redirects, &slugs) else {
+            st.unresolved += 1;
+            continue;
+        };
+        st.resolved += 1;
+        st.chained += (hops > 1) as u64;
+        let key = lore_core::query_slug(from);
+        if key.is_empty() || key == to {
+            continue;
+        }
+        if slugs.contains(key.as_str()) {
+            st.shadowed += 1;
+            continue;
+        }
+        match rows.get(&key) {
+            Some(prev) if *prev != to => st.conflicts += 1,
+            Some(_) => {}
+            None => {
+                rows.insert(key, to);
+            }
+        }
+    }
+
+    let tmp = out.with_extension("db.tmp");
+    let _ = std::fs::remove_file(&tmp);
+    let conn = Connection::open(&tmp).with_context(|| format!("open {}", tmp.display()))?;
+    conn.execute_batch(
+        "PRAGMA journal_mode = OFF; PRAGMA synchronous = OFF;
+         CREATE TABLE aliases (alias_slug TEXT PRIMARY KEY, slug TEXT NOT NULL) WITHOUT ROWID;
+         CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT) WITHOUT ROWID;
+         BEGIN;",
+    )?;
+    {
+        let mut sorted: Vec<_> = rows.into_iter().collect();
+        sorted.sort_unstable();
+        let mut ins = conn.prepare("INSERT INTO aliases VALUES (?1, ?2)")?;
+        for (k, v) in &sorted {
+            ins.execute(params![k, v])?;
+        }
+        st.aliases_kept = sorted.len() as u64;
+        let mut put = conn.prepare("INSERT INTO meta VALUES (?1, ?2)")?;
+        for (k, v) in [
+            ("pages_scanned", st.pages_scanned.to_string()),
+            ("redirects", st.redirects.to_string()),
+            ("resolved", st.resolved.to_string()),
+            ("aliases_kept", st.aliases_kept.to_string()),
+            ("complete", st.complete.to_string()),
+            ("built_at", chrono::Utc::now().to_rfc3339()),
+        ] {
+            put.execute(params![k, v])?;
+        }
+    }
+    conn.execute_batch("COMMIT")?;
+    drop(conn);
+    Ok(st)
+}
+
 /// Rename the finished temp file into place.
 pub fn install(out: &Path) -> Result<()> {
     std::fs::rename(out.with_extension("db.tmp"), out)?;
