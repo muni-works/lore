@@ -94,9 +94,13 @@ impl Hit {
     }
 }
 
-fn hybrid_search(s: &AppState, q: &str, limit: usize) -> Result<(Vec<Hit>, bool)> {
-    let r = s.search(q, limit)?;
-    Ok((r.hits.into_iter().map(Hit::from_query).collect(), r.semantic))
+/// Results per search page.
+const PER_PAGE: usize = 30;
+
+/// One page of a hybrid search: hits, the size of the whole (deep) list, semantic on.
+fn hybrid_search(s: &AppState, q: &str, offset: usize, limit: usize) -> Result<(Vec<Hit>, usize, bool)> {
+    let r = s.search_page(q, offset, limit)?;
+    Ok((r.hits.into_iter().map(Hit::from_query).collect(), r.total, r.semantic))
 }
 
 /// Start the reader on the given port, backed by the DB at `db_path` (opened read-only).
@@ -578,6 +582,25 @@ fn render_article(v: &ArticleView, total: u64, map: &str) -> Html<String> {
     page(&format!("{} — lore", v.display_title), total, "", false, &main)
 }
 
+/// Percent-encode a query-string value (spaces as `+`).
+fn url_encode(s: &str) -> String {
+    s.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
+            b' ' => "+".into(),
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
+/// Where a results page sits in the whole list.
+struct Paging {
+    /// 1-based.
+    page: usize,
+    /// Results in the whole list.
+    found: usize,
+}
+
 /// `levels[i]` is how many reading levels hit `i` has (0 when it has only the original).
 #[allow(clippy::too_many_arguments)]
 fn render_results(
@@ -590,6 +613,7 @@ fn render_results(
     total: u64,
     ms: u128,
     semantic: bool,
+    paging: Paging,
 ) -> Html<String> {
     let mode = if semantic { "keyword + semantic" } else { "keyword" };
     let secs = format!("{:.1} s", ms as f64 / 1000.0);
@@ -637,12 +661,28 @@ fn render_results(
             ),
             _ => String::new(),
         };
+        let first = (paging.page - 1) * PER_PAGE;
+        let shown = if paging.page == 1 && paging.found <= PER_PAGE {
+            format!("{} results", hits.len())
+        } else {
+            format!("{}–{} of {} results", first + 1, first + hits.len(), paging.found)
+        };
+        // a plain link to the next page; the script turns it into "load more" in place
+        let more = if first + hits.len() < paging.found {
+            format!(
+                r#"<p class="more"><a class="more-link ulink" href="/search?q={qe}&amp;page={next}" data-page="{next}" rel="next">more results</a></p>"#,
+                qe = url_encode(q),
+                next = paging.page + 1,
+            )
+        } else {
+            String::new()
+        };
         format!(
             r#"<main class="page results"><div class="col">
-<p class="meta">{n} results · {mode} · {secs}</p>
-<ol class="hits">{body}</ol>
+<p class="meta">{shown} · {mode} · {secs}</p>
+<ol class="hits" start="{start}">{body}</ol>{more}
 </div>{map}</main>"#,
-            n = hits.len(),
+            start = first + 1,
         )
     };
     page(&format!("{q} — lore search"), total, q, false, &main)
@@ -920,6 +960,18 @@ struct LevelQuery {
 struct SearchQuery {
     #[serde(default)]
     q: String,
+    /// 1-based page of [`PER_PAGE`] results (HTML and JSON).
+    page: Option<usize>,
+    /// Raw offset into the results (JSON); wins over `page`.
+    offset: Option<usize>,
+    /// Results per response (JSON), at most 100.
+    limit: Option<usize>,
+}
+
+impl SearchQuery {
+    fn page(&self) -> usize {
+        self.page.unwrap_or(1).max(1)
+    }
 }
 
 async fn search_page_handler(
@@ -931,15 +983,16 @@ async fn search_page_handler(
         return Redirect::to("/").into_response();
     }
     let total = state.total;
+    let page_no = params.page();
     let qq = q.clone();
     let t = std::time::Instant::now();
     let res = blocking(&state, move |s| {
-        let (hits, sem) = hybrid_search(s, &qq, 30)?;
+        let (hits, found, sem) = hybrid_search(s, &qq, (page_no - 1) * PER_PAGE, PER_PAGE)?;
         let ms = t.elapsed().as_millis();
         // where each hit sits on the map, when it has been placed
         let Some(atlas) = &s.atlas else {
             let n = hits.len();
-            return Ok((hits, sem, vec![None; n], vec![], ms));
+            return Ok((hits, found, sem, vec![None; n], vec![], ms));
         };
         let rows = hits.iter().map(|h| rowid_of(s, &h.slug)).collect::<Result<Vec<_>>>()?;
         let pos = rows.iter().map(|r| r.and_then(|r| atlas.position(r))).collect();
@@ -955,17 +1008,18 @@ async fn search_page_handler(
                 }
             }
         }
-        Ok((hits, sem, pos, near, ms))
+        Ok((hits, found, sem, pos, near, ms))
     })
     .await;
     match res {
-        Ok((hits, sem, pos, near, ms)) => {
+        Ok((hits, found, sem, pos, near, ms)) => {
             let levels: Vec<usize> = hits
                 .iter()
                 .map(|h| state.levels.versions(state.levels.base(&h.slug)).len())
                 .collect();
             let built = state.atlas.as_ref().map(|a| a.built_at);
-            render_results(&q, &hits, &levels, &pos, &near, built, total, ms, sem).into_response()
+            let paging = Paging { page: page_no, found };
+            render_results(&q, &hits, &levels, &pos, &near, built, total, ms, sem, paging).into_response()
         }
         Err(e) => err500(e),
     }
@@ -975,9 +1029,19 @@ async fn search_json_handler(
     State(state): State<Arc<AppState>>,
     Query(params): Query<SearchQuery>,
 ) -> Response {
+    // a plain `?q=` keeps the old shape (an array of the first page); asking for a
+    // page or offset gets `{hits, total, offset, has_more}`
+    let paged = params.page.is_some() || params.offset.is_some() || params.limit.is_some();
+    let limit = params.limit.unwrap_or(PER_PAGE).clamp(1, 100);
+    let offset = params.offset.unwrap_or((params.page() - 1) * limit);
     let q = params.q;
-    match blocking(&state, move |s| hybrid_search(s, &q, 30)).await {
-        Ok((hits, _)) => Json(hits).into_response(),
+    match blocking(&state, move |s| hybrid_search(s, &q, offset, limit)).await {
+        Ok((hits, _, _)) if !paged => Json(hits).into_response(),
+        Ok((hits, total, semantic)) => {
+            let has_more = offset + hits.len() < total;
+            Json(serde_json::json!({ "hits": hits, "total": total, "offset": offset, "has_more": has_more, "semantic": semantic }))
+                .into_response()
+        }
         Err(e) => err500(e),
     }
 }
