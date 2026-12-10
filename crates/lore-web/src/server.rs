@@ -12,9 +12,9 @@ use axum::{
     routing::get,
     Router,
 };
-use lore_query::{clean_title, slugify, ArticleView, Level, Lore};
+use lore_query::{atlas::Atlas, clean_title, slugify, ArticleView, Level, Lore};
 use serde::{Deserialize, Serialize};
-use tower_http::trace::TraceLayer;
+use tower_http::{compression::CompressionLayer, trace::TraceLayer};
 
 const CSS: &str = include_str!("../assets/style.css");
 const JS: &str = include_str!("../assets/app.js");
@@ -54,6 +54,12 @@ static ASSET_VERSION: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| 
 struct AppState {
     lore: Lore,
     home: crate::home::HomeIndex,
+    /// The map of the corpus, when one has been built (`LORE_ATLAS_DIR`).
+    atlas: Option<Atlas>,
+    /// Where today's article sits on the map, worked out once per article.
+    today_at: std::sync::Mutex<Option<(String, Option<[f32; 3]>)>>,
+    /// Set while a placement runs, so page views do not start more of them.
+    placing: std::sync::atomic::AtomicBool,
 }
 
 impl std::ops::Deref for AppState {
@@ -95,19 +101,20 @@ fn hybrid_search(s: &AppState, q: &str, limit: usize) -> Result<(Vec<Hit>, bool)
 
 /// Start the reader on the given port, backed by the DB at `db_path` (opened read-only).
 pub async fn serve(db_path: String, port: u16) -> Result<()> {
-    let (lore, home) = tokio::task::spawn_blocking(move || -> Result<_> {
+    let (lore, home, atlas) = tokio::task::spawn_blocking(move || -> Result<_> {
         let lore = Lore::open(&db_path)?;
         let home = lore.with_db(crate::home::HomeIndex::load)?;
-        Ok((lore, home))
+        Ok((lore, home, Atlas::from_env()))
     })
     .await??;
-    let state = Arc::new(AppState { lore, home });
+    let state = Arc::new(AppState { lore, home, atlas, today_at: Default::default(), placing: Default::default() });
     tracing::info!(
         parents = state.levels.children.len(),
         total = state.total,
         "loaded level index"
     );
     tracing::info!(enabled = state.semantic_enabled(), "semantic search");
+    place_today_soon(&state);
     if state.semantic_enabled() {
         let st = state.clone();
         tokio::spawn(async move {
@@ -130,11 +137,18 @@ pub async fn serve(db_path: String, port: u16) -> Result<()> {
         .route("/api/article/{slug}", get(article_json_handler))
         .route("/api/search", get(search_json_handler))
         .route("/api/stats", get(stats_handler))
+        .route("/api/atlas", get(atlas_handler))
+        .route("/api/atlas/points", get(atlas_points_handler))
+        .route("/api/atlas/titles", get(atlas_titles_handler))
+        .route("/api/atlas/locate", get(atlas_locate_handler))
+        .route("/api/atlas/peek", get(atlas_peek_handler))
+        .route("/atlas/open", get(atlas_open_handler))
         .route("/healthz", get(|| async { "ok" }))
         .route("/static/style.css", get(|| async { asset(CSS, "text/css; charset=utf-8") }))
         .route("/static/app.js", get(|| async { asset(JS, "text/javascript; charset=utf-8") }))
         .route("/favicon.svg", get(|| async { asset(FAVICON, "image/svg+xml") }))
         .route("/static/fonts/{name}", get(font_handler))
+        .layer(CompressionLayer::new())
         .layer(TraceLayer::new_for_http())
         .with_state(state);
 
@@ -561,11 +575,222 @@ fn preferred_level(headers: &HeaderMap) -> Option<Level> {
 async fn index_handler(State(state): State<Arc<AppState>>) -> Response {
     let total = state.total;
     let main = blocking(&state, move |s| {
-        s.with_db(|db| crate::home::render_main(db, &s.home, s.total))
+        let Some(atlas) = &s.atlas else {
+            return s.with_db(|db| crate::home::render_main(db, &s.home, s.total));
+        };
+        // The marker's position is worked out in the background (it can need the
+        // embedding server); until it is known the page shows no marker.
+        let today = s.with_db(|db| crate::home::today(db, &s.home))?.map(|t| {
+            let cached = s.today_at.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let at = cached.filter(|(slug, _)| *slug == t.slug).and_then(|(_, at)| at);
+            (t, at)
+        });
+        let view = crate::home::AtlasView { built_at: atlas.built_at, placed: atlas.len(), today };
+        Ok(crate::home::render_atlas_main(&view, s.total))
     })
     .await;
+    place_today_soon(&state);
     match main {
         Ok(main) => page("lore", total, "", true, &main).into_response(),
+        Err(e) => err500(e),
+    }
+}
+
+// ---- atlas ----------------------------------------------------------------
+
+fn rowid_of(s: &AppState, slug: &str) -> Result<Option<u32>> {
+    s.with_db(|db| {
+        let r: Option<i64> = rusqlite::OptionalExtension::optional(db.conn().query_row(
+            "SELECT rowid FROM articles WHERE slug = ?1",
+            [slug],
+            |r| r.get(0),
+        ))?;
+        Ok(r.map(|r| r as u32))
+    })
+}
+
+/// Where text lands on the map: the position of the placed article nearest
+/// it in meaning, with that article's rowid. Meaning only, no keyword search:
+/// a keyword pass over 10M bodies can take seconds and hold a connection.
+/// `Err` when the embedding server cannot be reached.
+fn locate(s: &AppState, atlas: &Atlas, q: &str) -> Result<Option<([f32; 3], u32)>> {
+    for id in s.nearest_by_meaning(q, 20)? {
+        if let Some(p) = atlas.position(id) {
+            return Ok(Some((p, id)));
+        }
+    }
+    Ok(None)
+}
+
+/// Today's article on the map: its own position when it is placed, otherwise
+/// that of the best placed hit of a search for its opening text. `Err` means
+/// "ask again later": a keyword-only answer is not a placement by meaning.
+fn place_today(s: &AppState, atlas: &Atlas, t: &crate::home::Today) -> Result<Option<[f32; 3]>> {
+    if let Some(p) = rowid_of(s, &t.slug)?.and_then(|r| atlas.position(r)) {
+        return Ok(Some(p));
+    }
+    // title and the start of the lead: enough meaning to place it, short enough that the
+    // keyword half of the search stays cheap
+    let gist: String = t.lead.chars().take(90).collect();
+    Ok(locate(s, atlas, &format!("{}. {gist}", t.title))?.map(|(p, _)| p))
+}
+
+/// Work out where today's article sits, off the request path, unless that is
+/// already known. A failure is not remembered, so a later page view tries again.
+fn place_today_soon(state: &Arc<AppState>) {
+    use std::sync::atomic::Ordering::SeqCst;
+    if state.atlas.is_none() || state.placing.swap(true, SeqCst) {
+        return;
+    }
+    let st = state.clone();
+    tokio::task::spawn_blocking(move || {
+        struct Done<'a>(&'a std::sync::atomic::AtomicBool);
+        impl Drop for Done<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let _done = Done(&st.placing);
+        let (Some(atlas), Ok(Some(t))) = (&st.atlas, st.with_db(|db| crate::home::today(db, &st.home))) else {
+            return;
+        };
+        let known = matches!(&*st.today_at.lock().unwrap_or_else(|e| e.into_inner()), Some((slug, _)) if *slug == t.slug);
+        if known {
+            return;
+        }
+        match place_today(&st, atlas, &t) {
+            Ok(at) => *st.today_at.lock().unwrap_or_else(|e| e.into_inner()) = Some((t.slug, at)),
+            Err(e) => tracing::warn!("today's article not placed yet: {e:#}"),
+        }
+    });
+}
+
+/// Atlas files are fetched with the build time in the address, so they can be cached for good.
+fn atlas_file(content_type: &'static str, body: impl IntoResponse) -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, content_type),
+            (header::CACHE_CONTROL, "public, max-age=31536000, immutable"),
+        ],
+        body,
+    )
+        .into_response()
+}
+
+async fn atlas_handler(State(state): State<Arc<AppState>>) -> Response {
+    match &state.atlas {
+        Some(a) => atlas_file("application/json", a.json.clone()),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+async fn atlas_titles_handler(State(state): State<Arc<AppState>>) -> Response {
+    match &state.atlas {
+        Some(a) => atlas_file("text/plain; charset=utf-8", a.titles.clone()),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+async fn atlas_points_handler(State(state): State<Arc<AppState>>) -> Response {
+    match &state.atlas {
+        Some(a) => atlas_file("application/octet-stream", a.sample.clone()),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+#[derive(Serialize)]
+struct Located {
+    p: [f32; 3],
+    slug: String,
+    title: String,
+}
+
+/// Where a search lands on the map: the position of its best hit that is
+/// placed. `null` when none of the top hits is.
+async fn atlas_locate_handler(
+    State(state): State<Arc<AppState>>,
+    Query(params): Query<SearchQuery>,
+) -> Response {
+    let q = params.q.trim().to_string();
+    if state.atlas.is_none() || q.is_empty() {
+        return Json(None::<Located>).into_response();
+    }
+    let found = blocking(&state, move |s| {
+        let Some(atlas) = &s.atlas else { return Ok(None) };
+        let Ok(Some((p, id))) = locate(s, atlas, &q) else { return Ok(None) };
+        let hit = s.with_db(|db| lore_query::hits_by_rowid(db, &[id]))?.into_iter().next();
+        Ok(hit.map(|h| Located { p, title: clean_title(&h.title).to_string(), slug: h.slug }))
+    })
+    .await;
+    match found {
+        Ok(l) => Json(l).into_response(),
+        Err(e) => err500(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct OpenQuery {
+    id: u32,
+}
+
+#[derive(Serialize)]
+struct Peek {
+    slug: String,
+    title: String,
+    source: String,
+    lead: String,
+    /// where its nearest articles in meaning sit on the map, nearest first
+    near: Vec<[f32; 3]>,
+}
+
+/// What a point on the map stands for, for the preview shown before a click.
+async fn atlas_peek_handler(State(state): State<Arc<AppState>>, Query(q): Query<OpenQuery>) -> Response {
+    let peek = blocking(&state, move |s| {
+        let slug: Option<String> = s.with_db(|db| {
+            Ok(rusqlite::OptionalExtension::optional(db.conn().query_row(
+                "SELECT slug FROM articles WHERE rowid = ?1",
+                [q.id],
+                |r| r.get(0),
+            ))?)
+        })?;
+        let Some(a) = slug.map(|slug| s.article(&slug)).transpose()?.flatten() else {
+            return Ok(None);
+        };
+        Ok(Some(Peek {
+            title: clean_title(&a.title).to_string(),
+            lead: crate::home::lead(&a.body, 170),
+            source: source_label(&source_str(&a.source)).to_lowercase(),
+            slug: a.slug,
+            near: match &s.atlas {
+                Some(atlas) => s.neighbours_of(q.id, 24).into_iter().filter_map(|id| atlas.position(id)).take(12).collect(),
+                None => vec![],
+            },
+        }))
+    })
+    .await;
+    match peek {
+        // a point always stands for the same article, so the preview can be kept
+        Ok(Some(p)) => ([(header::CACHE_CONTROL, "public, max-age=86400")], Json(p)).into_response(),
+        Ok(None) => StatusCode::NOT_FOUND.into_response(),
+        Err(e) => err500(e),
+    }
+}
+
+/// Open the article a point on the map stands for.
+async fn atlas_open_handler(State(state): State<Arc<AppState>>, Query(q): Query<OpenQuery>) -> Response {
+    let slug = blocking(&state, move |s| {
+        s.with_db(|db| {
+            Ok(rusqlite::OptionalExtension::optional(db.conn().query_row(
+                "SELECT slug FROM articles WHERE rowid = ?1",
+                [q.id],
+                |r| r.get::<_, String>(0),
+            ))?)
+        })
+    })
+    .await;
+    match slug {
+        Ok(Some(slug)) => Redirect::to(&format!("/article/{slug}")).into_response(),
+        Ok(None) => Redirect::to("/").into_response(),
         Err(e) => err500(e),
     }
 }

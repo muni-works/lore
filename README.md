@@ -193,6 +193,24 @@ claude mcp add --transport http lore http://127.0.0.1:8095/mcp
 The db is opened in the background after the handshake, so the first call
 may wait a few seconds while the level index loads.
 
+## Atlas
+
+The landing page can show the corpus as a map: every embedded article as a point in 3D,
+close in meaning means close together, with today's article marked. It is built offline
+from the vector store and read by `lore serve` when `LORE_ATLAS_DIR` is set; with no
+atlas the landing page falls back to the leveled-article demo.
+
+```bash
+python -m venv venv && ./venv/bin/pip install -r scripts/atlas/requirements.txt
+./venv/bin/python scripts/atlas/build.py --vec data/vec --db data/lore.db --out data/atlas
+LORE_ATLAS_DIR=data/atlas lore serve     # restart to pick up a rebuild
+```
+
+About four minutes for 2.6M vectors on 24 cores. It fits UMAP on a sample balanced by
+source, then places every other article by its nearest sampled neighbours. It covers the
+vectors present when it runs, so rebuild as `vec-build` progresses. The fit is unseeded:
+each rebuild rearranges the whole map.
+
 ## Storage
 
 Everything lives in one SQLite database. Download it and you have the entire corpus, knowledge graph, and embedding space.

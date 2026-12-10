@@ -184,6 +184,388 @@
     if (n < 0) scrollTo({ top: 0 }); else if (n < h.length) h[n].scrollIntoView();
   });
 
+  // ---- landing: the atlas --------------------------------------------------
+  // The corpus as a cloud of flat square points, coloured by region, filling the view.
+  // It works like a 3D viewer: drag orbits, scroll or pinch zooms toward the pointer,
+  // right-drag or shift-drag pans, double-click zooms in, Esc or reset goes home.
+  // Pointing at a point previews its article and draws lines to its nearest articles in
+  // meaning; the amber marker is today's article and follows the search box.
+  const atlas = $("#atlas");
+  if (atlas) (async () => {
+    let meta, buf;
+    try {
+      const v = "?v=" + atlas.dataset.built;
+      [meta, buf] = await Promise.all([
+        fetch("/api/atlas" + v).then((r) => r.json()),
+        fetch("/api/atlas/points" + v).then((r) => r.arrayBuffer()),
+      ]);
+    } catch { atlas.hidden = true; return; }
+    const m = meta.points, ids = new Uint32Array(buf, 0, m), raw = new Uint16Array(buf, m * 4, m * 3);
+    const REG = new Uint8Array(buf, m * 10, m);
+    const P = Float32Array.from(raw, (x) => x / 32767.5 - 1);
+    // the first `titled` points carry a title, fetched after the first paint, so previews need no request
+    const T = meta.titled || 0, titles = [];
+    if (T) fetch("/api/atlas/titles?v=" + atlas.dataset.built).then((r) => r.text()).then((t) => {
+      for (const line of t.split("\n")) { const k = line.indexOf("\t"); titles.push([line.slice(0, k), line.slice(k + 1)]); }
+    }).catch(() => {});
+    // the frame is sized once to the cloud's reach, so it never breathes as it turns
+    let reach = 0;
+    { const r = new Float32Array(m); for (let i = 0, o = 0; i < m; i++, o += 3) r[i] = Math.hypot(P[o], P[o + 1], P[o + 2]); r.sort(); reach = r[Math.floor(m * 0.985)] || 1; }
+    const SX = new Float32Array(m), SY = new Float32Array(m), SZ = new Float32Array(m);
+    const cv = $("#atlas-canvas");
+    // the points are drawn by the GPU, which also places them; a plain canvas on top carries
+    // the few things drawn by hand: the point under the pointer, its connections, the marker
+    const gl = cv.getContext("webgl", { antialias: false, premultipliedAlpha: true, alpha: true });
+    if (!gl) { atlas.hidden = true; return; }
+    const top = document.createElement("canvas"); top.className = "atlas-top"; cv.after(top);
+    const g = top.getContext("2d");
+    const still = matchMedia("(prefers-reduced-motion: reduce)").matches;
+    const el = (tag, cls, parent = atlas) => { const e = document.createElement(tag); e.className = cls; parent.append(e); return e; };
+    const PAL = 8;
+    let dirty = true;   // something changed that the next frame must show
+    const labels = meta.labels.map(([name, x, y, z], i) => {
+      const e = el("span", "atlas-label" + (i >= 7 ? " minor" : "")); e.textContent = name;
+      e.style.setProperty("--sw", `var(--atlas-${(i % PAL) + 1})`);
+      return { e, p: [x, y, z] };
+    });
+    const flame = el("span", "atlas-flame"), tag = el("a", "atlas-tag"), peek = el("a", "atlas-peek");
+    peek.hidden = true;
+    const home = atlas.dataset.pos
+      ? { p: atlas.dataset.pos.split(",").map(Number), title: atlas.dataset.title, href: "/article/" + atlas.dataset.slug }
+      : null;
+    let target = null, cur = null;
+    const mark = (t) => {
+      target = t; flame.hidden = tag.hidden = !t;
+      if (!t) { cur = null; return; }
+      tag.textContent = t.title; tag.href = t.href;
+      if (!cur || still) cur = t.p.slice();
+      dirty = true;
+    };
+    mark(home);
+
+    // ---- colour: every region its own muted tone; hovering a region's name lights it alone ----
+    let focus = -1;
+    labels.forEach((l, i) => {
+      l.e.addEventListener("pointerenter", () => { focus = i; dirty = true; });
+      l.e.addEventListener("pointerleave", () => { if (focus === i) focus = -1; dirty = true; });
+      l.e.addEventListener("click", (e) => { e.stopPropagation(); const [x, y] = local(e); zoomAt(x, y, 2.5); });
+    });
+    // each region its own muted tone; points are translucent, so where they pile up the ground
+    // reads denser. a focused region keeps its colour and the rest fade to a dim neutral
+    let line = "#fff", pal = new Float32Array(24), mu = [0.5, 0.5, 0.5];
+    const colours = () => {
+      const s = getComputedStyle(document.documentElement);
+      const rgb = (v) => { const n = parseInt(v.trim().slice(1), 16); return [(n >> 16) / 255, (n >> 8 & 255) / 255, (n & 255) / 255]; };
+      line = s.getPropertyValue("--fg").trim();
+      mu = rgb(s.getPropertyValue("--mu"));
+      for (let c = 0; c < PAL; c++) pal.set(rgb(s.getPropertyValue(`--atlas-${c + 1}`)), c * 3);
+    };
+    colours();
+    const recolour = () => { colours(); dirty = true; };
+    new MutationObserver(recolour).observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
+    matchMedia("(prefers-color-scheme: dark)").addEventListener("change", recolour);
+
+    // ---- the camera: it orbits a target point; zoom and the target ease toward where they're sent ----
+    let ry = 0.6, rx = -0.28, cy = 1, sy = 0, cx = 1, sx = 0, w = 0, h = 0, base = 1;
+    let z = 1, tz = 1;
+    const tgt = [0, 0, 0], tt = [0, 0, 0];
+    // a step across the screen (in map units) as a step through the map, at the target's depth
+    const toWorld = (du, dv) => {
+      const Z0 = -dv * sx;
+      return [du * cy - Z0 * sy, dv * cx, du * sy + Z0 * cy];
+    };
+    const move = (du, dv) => {
+      const d = toWorld(du, dv);
+      for (let j = 0; j < 3; j++) tt[j] = Math.max(-1.2, Math.min(1.2, tt[j] + d[j]));
+      if (still) tgt.splice(0, 3, ...tt);
+    };
+    const zoomAt = (x, y, f) => {
+      const nz = Math.max(1, Math.min(24, tz * f)), S = base * tz;
+      // keep the spot under the pointer where it is
+      const k = 1 - tz / nz;
+      tz = nz;
+      if (tz === 1) tt.fill(0); else move(((x - w / 2) / S) * k, (-(y - h / 2) / S) * k);
+      if (still) { z = tz; tgt.splice(0, 3, ...tt); }
+      unaim();
+    };
+    const reset = () => { tz = 1; tt.fill(0); if (still) { z = 1; tgt.fill(0); } };
+
+    // ---- the GPU side: positions and regions go up once; each frame only the camera changes ----
+    const shader = (type, src) => { const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s); return s; };
+    const prog = gl.createProgram();
+    gl.attachShader(prog, shader(gl.VERTEX_SHADER, `
+      attribute vec3 p; attribute float r;
+      uniform vec4 rot; uniform vec3 tgt; uniform vec2 view; uniform float S, size, focus;
+      uniform vec2 wgt; uniform vec3 pal[8]; uniform vec3 mu;
+      varying vec4 col;
+      void main() {
+        vec3 q = p - tgt;
+        float X = q.x * rot.x + q.z * rot.y, Z0 = -q.x * rot.y + q.z * rot.x;
+        float Y = q.y * rot.z - Z0 * rot.w, Z = q.y * rot.w + Z0 * rot.z, k = 1.0 / (1.0 + Z * 0.25);
+        vec2 s = floor(vec2(X, Y) * k * S) + 0.5 * mod(size, 2.0);   // whole pixels: square, crisp points
+        gl_Position = vec4(s / (view * 0.5), 0.0, 1.0);
+        gl_PointSize = size;
+        bool lit = focus < 0.0 || abs(r - focus) < 0.5;
+        int ri = int(mod(r, 8.0));
+        vec3 c = mu;
+        for (int i = 0; i < 8; i++) if (i == ri) c = pal[i];
+        float a = Z > 0.0 ? wgt.x : wgt.y;
+        if (!lit) { c = mu; a *= 0.3; }
+        col = vec4(c * a, a);
+      }`));
+    gl.attachShader(prog, shader(gl.FRAGMENT_SHADER, `precision mediump float; varying vec4 col; void main() { gl_FragColor = col; }`));
+    gl.linkProgram(prog); gl.useProgram(prog);
+    const U = {}; for (const n of ["rot", "tgt", "view", "S", "size", "focus", "wgt", "pal", "mu"]) U[n] = gl.getUniformLocation(prog, n);
+    const attr = (name, data, n) => {
+      const b = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, b); gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
+      const l = gl.getAttribLocation(prog, name); gl.enableVertexAttribArray(l); gl.vertexAttribPointer(l, n, gl.FLOAT, false, 0, 0);
+    };
+    attr("p", P, 3); attr("r", Float32Array.from(REG), 1);
+    gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+    // the CPU knows where points are on screen only when it needs to: picking, the marker
+    let projected = -1, frames = 0;
+    const projectAll = () => {
+      if (projected === frames) return; projected = frames;
+      const hw = w / 2, hh = h / 2, S = base * z, t0 = tgt[0], t1 = tgt[1], t2 = tgt[2];
+      for (let i = 0, o = 0; i < m; i++, o += 3) {
+        const x = P[o] - t0, y = P[o + 1] - t1, zz = P[o + 2] - t2;
+        const X = x * cy + zz * sy, Z0 = -x * sy + zz * cy, Z = y * sx + Z0 * cx, k = 1 / (1 + Z * 0.25);
+        SX[i] = hw + X * k * S; SY[i] = hh - (y * cx - Z0 * sx) * k * S; SZ[i] = Z;
+      }
+    };
+    // the points near the marker, found again only when the marker is sent somewhere new
+    let around = [], aroundOf = null;
+    const zoomBox = el("div", "atlas-zoom");
+    const btn = (parent, text, label, fn) => { const b = el("button", "", parent); b.type = "button"; b.textContent = text; b.setAttribute("aria-label", label); b.addEventListener("click", fn); return b; };
+    btn(zoomBox, "+", "Zoom in", () => zoomAt(w / 2, h / 2, 2));
+    btn(zoomBox, "−", "Zoom out", () => zoomAt(w / 2, h / 2, 0.5));
+    const resetBtn = btn(zoomBox, "reset", "Show the whole map", reset);
+
+    const project = (x, y, zz) => {
+      x -= tgt[0]; y -= tgt[1]; zz -= tgt[2];
+      const X = x * cy + zz * sy, Z0 = -x * sy + zz * cy, Y = y * cx - Z0 * sx, Z = y * sx + Z0 * cx, k = 1 / (1 + Z * 0.25), S = base * z;
+      return [w / 2 + X * k * S, h / 2 - Y * k * S, Z];
+    };
+    const put = (e, x, y, shift) => { e.style.transform = `translate(${Math.round(x)}px,${Math.round(y)}px) translate(${shift})`; };
+    let last = 0, drag = null, seen = true, near = null;
+    const frame = (now) => {
+      requestAnimationFrame(frame);
+      if (!seen || document.hidden) return;
+      const moving = Math.abs(tz - z) > 0.002 * tz || tt.some((v, j) => Math.abs(v - tgt[j]) > 0.0005 / tz);
+      const zoomed = tz > 1.001;
+      // hold still while a point is being read, a region is focused, or the map is zoomed
+      const turning = !still && !drag && aim < 0 && focus < 0 && !zoomed;
+      const gliding = cur && target && Math.abs(cur[0] - target.p[0]) + Math.abs(cur[1] - target.p[1]) + Math.abs(cur[2] - target.p[2]) > 1e-4;
+      const nw = atlas.clientWidth, nh = atlas.clientHeight;
+      // a still map is not drawn again until something changes
+      if (!drag && !pinch && !moving && !turning && !gliding && !dirty && nw === w && nh === h) return;
+      // the slow turn needs no more than 30 frames a second; dragging and zooming get every frame
+      if (!drag && !pinch && !moving && !dirty && now - last < 32) return;
+      dirty = false; frames++;
+      const dt = Math.min(100, now - last); last = now;
+      if (nw !== w || nh !== h) {
+        w = nw; h = nh; cv.width = top.width = w; cv.height = top.height = h;   // one canvas pixel per CSS pixel
+        gl.viewport(0, 0, w, h);
+        // fill the height; the near side swells with perspective, so leave it room
+        base = Math.min(w * 0.5, h * 0.58) / reach;
+      }
+      if (moving) { const e = 0.25; z += (tz - z) * e; for (let j = 0; j < 3; j++) tgt[j] += (tt[j] - tgt[j]) * e; }
+      else { z = tz; tgt.splice(0, 3, ...tt); }
+      atlas.classList.toggle("zoomed", zoomed); resetBtn.hidden = !zoomed;
+      if (turning) ry += dt * 0.00013;
+      cy = Math.cos(ry); sy = Math.sin(ry); cx = Math.cos(rx); sx = Math.sin(rx);
+      if (gliding) for (let j = 0; j < 3; j++) cur[j] += (target.p[j] - cur[j]) * 0.12;
+
+      // points grow as the map is zoomed, so they stay big enough to point at; spread apart,
+      // each weighs more, so the ground keeps its colour
+      const d = Math.min(6, 1 + Math.floor(Math.log2(z) * 1.2)), boost = Math.min(2.2, Math.sqrt(z));
+      gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT);
+      gl.uniform4f(U.rot, cy, sy, cx, sx); gl.uniform3f(U.tgt, tgt[0], tgt[1], tgt[2]);
+      gl.uniform2f(U.view, w, h); gl.uniform1f(U.S, base * z); gl.uniform1f(U.size, d);
+      gl.uniform1f(U.focus, focus); gl.uniform2f(U.wgt, Math.min(0.9, 0.2 * boost), Math.min(0.95, 0.42 * boost));
+      gl.uniform3fv(U.pal, pal); gl.uniform3fv(U.mu, mu);
+      gl.drawArrays(gl.POINTS, 0, m);
+
+      // by hand, on top: the marker's neighbourhood, the point under the pointer and its connections;
+      // not amber: the marker is the only flame
+      g.clearRect(0, 0, w, h);
+      g.fillStyle = line; g.strokeStyle = line; g.lineWidth = 1;
+      const sq = (x, y, s) => g.fillRect(Math.round(x) - (s >> 1), Math.round(y) - (s >> 1), s, s);
+      if (cur && target) {
+        if (aroundOf !== target) {
+          aroundOf = target; around = [];
+          for (let i = 0, o = 0; i < m; i++, o += 3) {
+            const a = P[o] - target.p[0], b = P[o + 1] - target.p[1], c = P[o + 2] - target.p[2];
+            if (a * a + b * b + c * c < 0.018) around.push(i);
+          }
+        }
+        const dx = cur[0] - target.p[0], dy = cur[1] - target.p[1], dz = cur[2] - target.p[2];
+        for (const i of around) { const o = i * 3, q = project(P[o] + dx, P[o + 1] + dy, P[o + 2] + dz); sq(q[0], q[1], d); }
+      }
+      if (aim >= 0) {
+        const o = aim * 3, a = project(P[o], P[o + 1], P[o + 2]);
+        SX[aim] = a[0]; SY[aim] = a[1];
+        const ends = near ? near.map((p) => project(...p)) : [];
+        ends.forEach((q, j) => {
+          g.globalAlpha = 0.55 - j * 0.03;
+          g.beginPath(); g.moveTo(a[0] + 0.5, a[1] + 0.5); g.lineTo(q[0] + 0.5, q[1] + 0.5); g.stroke();
+        });
+        g.globalAlpha = 1;
+        for (const q of ends) sq(q[0], q[1], d + 2);
+        sq(a[0], a[1], d + 4);
+      }
+      for (const [i, l] of labels.entries()) {
+        const q = project(...l.p);
+        put(l.e, q[0], q[1], "-50%,-50%");
+        l.e.hidden = q[2] < -3;
+        l.e.style.opacity = focus >= 0 && focus !== i ? 0.35 : q[2] > 0.25 && !zoomed ? 0.35 : 1;
+      }
+      if (cur) {
+        const q = project(...cur);
+        put(flame, q[0], q[1], "-50%,-50%");
+        put(tag, q[0], q[1], q[0] > w * 0.6 ? "calc(-100% - 10px),-50%" : "10px,-50%");
+      }
+    };
+    new IntersectionObserver((es) => { seen = es[0].isIntersecting; }).observe(atlas);
+    requestAnimationFrame(frame);
+
+    // ---- pointing at points: a preview of the article before the click ----
+    let aim = -1, peekCtl = null;
+    const peeks = new Map();
+    const local = (e) => { const r = atlas.getBoundingClientRect(); return [e.clientX - r.left, e.clientY - r.top]; };
+    const nearest = (e) => {
+      projectAll();
+      const [x, y] = local(e);
+      const r = 14 + 2 * Math.min(6, Math.log2(z) * 1.2);
+      let best = -1, bd = r * r;
+      for (let i = 0; i < m; i++) {               // any point can be picked; titles for most arrive with the preview
+        const dd = (SX[i] - x) ** 2 + (SY[i] - y) ** 2 + (SZ[i] > 0 ? 40 : 0);   // prefer the near side
+        if (dd < bd) { bd = dd; best = i; }
+      }
+      return best;
+    };
+    const unaim = () => { dirty = true; aim = -1; near = null; if (peekCtl) peekCtl.abort(); peek.hidden = true; atlas.classList.remove("aim"); };
+    const node = (t, text) => { const e = document.createElement(t); e.textContent = text; return e; };
+    const show = (i, tap) => {
+      const [src, title] = titles[i] || ["", "…"], p = peeks.get(ids[i]);
+      peek.replaceChildren(node("b", p ? p.title : title), node("i", p ? p.source : src));
+      if (p && p.lead) peek.append(node("span", p.lead));
+      near = p && p.near && p.near.length ? p.near : null; dirty = true;
+      peek.href = "/atlas/open?id=" + ids[i]; peek.classList.toggle("tap", tap); peek.hidden = false;
+      // beside the point, flipped to stay inside the map
+      const pw = peek.offsetWidth, ph = peek.offsetHeight;
+      const x = SX[i] + 16 + pw > w ? SX[i] - 16 - pw : SX[i] + 16, y = Math.min(h - ph - 8, Math.max(8, SY[i] - 14));
+      peek.style.transform = `translate(${Math.round(Math.max(8, x))}px,${Math.round(y)}px)`;
+    };
+    const point = (i, tap) => {
+      if (i === aim) return;
+      unaim();
+      if (i < 0 || (i < T && !titles[i])) return;
+      aim = i; dirty = true; atlas.classList.add("aim");
+      show(i, tap);                                 // title and source at once, from the loaded titles
+      const id = ids[i];
+      if (peeks.has(id)) return;
+      peekCtl = new AbortController();              // the opening line and the connections follow
+      fetch("/api/atlas/peek?id=" + id, { signal: peekCtl.signal })
+        .then((r) => (r.ok ? r.json() : null))
+        .then((p) => { if (!p) return; peeks.set(id, p); if (aim === i) show(i, tap); })
+        .catch(() => {});
+    };
+
+    // ---- pointers ----
+    // one pointer: drag orbits; right-drag, middle-drag or shift-drag pans; a press that does not
+    // move is a click. two pointers: pinch zooms around their midpoint and pans with it.
+    // with a mouse the preview follows the pointer, a click opens the article and a double
+    // click zooms in; by touch, a tap shows the preview and tapping the preview opens it
+    const touches = new Map();
+    let pinch = null, clickT = 0, lastClick = null;
+    const chrome = (t) => t === tag || peek.contains(t) || zoomBox.contains(t) || labels.some((l) => l.e === t);
+    atlas.addEventListener("contextmenu", (e) => { if (!chrome(e.target)) e.preventDefault(); });
+    atlas.addEventListener("pointerdown", (e) => {
+      if (chrome(e.target)) return;
+      touches.set(e.pointerId, local(e));
+      atlas.setPointerCapture(e.pointerId);
+      if (touches.size === 2) {
+        const [a, b] = [...touches.values()];
+        pinch = { d: Math.hypot(a[0] - b[0], a[1] - b[1]), mx: (a[0] + b[0]) / 2, my: (a[1] + b[1]) / 2 };
+        drag = null; unaim(); return;
+      }
+      drag = { x: e.clientX, y: e.clientY, lx: e.clientX, ly: e.clientY, ry, rx, moved: false, pan: e.button === 2 || e.button === 1 || e.shiftKey };
+    });
+    atlas.addEventListener("pointermove", (e) => {
+      if (touches.has(e.pointerId)) touches.set(e.pointerId, local(e));
+      if (pinch && touches.size === 2) {
+        const [a, b] = [...touches.values()];
+        const d = Math.hypot(a[0] - b[0], a[1] - b[1]), mx = (a[0] + b[0]) / 2, my = (a[1] + b[1]) / 2;
+        const S = base * tz;
+        move(-(mx - pinch.mx) / S, (my - pinch.my) / S);
+        if (pinch.d > 0) zoomAt(mx, my, d / pinch.d);
+        pinch = { d, mx, my }; z = tz; tgt.splice(0, 3, ...tt);   // fingers move the map directly, no easing
+        return;
+      }
+      if (!drag) { if (e.pointerType === "mouse" && !chrome(e.target)) point(nearest(e), false); return; }
+      const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
+      if (Math.abs(dx) + Math.abs(dy) > 5 && !drag.moved) { drag.moved = true; atlas.classList.add(drag.pan ? "panning" : "turning"); unaim(); }
+      if (!drag.moved) return;
+      if (drag.pan) {
+        const S = base * tz;
+        move(-(e.clientX - drag.lx) / S, (e.clientY - drag.ly) / S); tgt.splice(0, 3, ...tt);
+        drag.lx = e.clientX; drag.ly = e.clientY;
+      } else { ry = drag.ry + dx * 0.007; rx = Math.max(-1.5, Math.min(1.5, drag.rx + dy * 0.007)); }
+    });
+    const release = (e) => {
+      touches.delete(e.pointerId);
+      if (pinch) { if (touches.size < 2) pinch = null; drag = null; return; }
+      const was = drag; drag = null; atlas.classList.remove("turning", "panning");
+      if (!was || was.moved || was.pan || e.type !== "pointerup") return;
+      const [x, y] = local(e);
+      if (e.pointerType !== "mouse") { point(nearest(e), true); return; }
+      // a second click soon after, near the first, is a double click: zoom in there
+      if (lastClick && e.timeStamp - lastClick.t < 280 && Math.hypot(x - lastClick.x, y - lastClick.y) < 8) {
+        clearTimeout(clickT); lastClick = null; zoomAt(x, y, 2.5); return;
+      }
+      lastClick = { t: e.timeStamp, x, y };
+      const best = nearest(e);
+      clearTimeout(clickT);
+      if (best >= 0) clickT = setTimeout(() => { location.href = "/atlas/open?id=" + ids[best]; }, 280);
+    };
+    atlas.addEventListener("pointerup", release);
+    atlas.addEventListener("pointercancel", release);
+    atlas.addEventListener("pointerleave", (e) => { if (e.pointerType === "mouse") unaim(); });
+    // scroll zooms toward the pointer; a trackpad pinch arrives as ctrl+wheel (Safari: gesture events)
+    atlas.addEventListener("wheel", (e) => {
+      e.preventDefault();
+      const dy = e.deltaY * (e.deltaMode === 1 ? 33 : e.deltaMode === 2 ? 400 : 1);
+      const [x, y] = local(e); zoomAt(x, y, Math.exp(-dy * (e.ctrlKey ? 0.01 : 0.0018)));
+    }, { passive: false });
+    let gs = 1;
+    atlas.addEventListener("gesturestart", (e) => { e.preventDefault(); gs = 1; });
+    atlas.addEventListener("gesturechange", (e) => {
+      e.preventDefault(); const [x, y] = local(e); zoomAt(x, y, e.scale / gs); gs = e.scale;
+    });
+    document.addEventListener("keydown", (e) => {
+      if (e.key !== "Escape" || tz <= 1.001) return;
+      if (/input|textarea/i.test(document.activeElement?.tagName || "")) return;
+      reset();
+    });
+
+    // the marker follows the search box: where would this query land?
+    let lt = 0, ctl = null;
+    input.addEventListener("input", () => {
+      clearTimeout(lt); if (ctl) ctl.abort();
+      const text = input.value.trim();
+      if (text.length < 3) { mark(home); return; }
+      lt = setTimeout(async () => {
+        ctl = new AbortController();
+        try {
+          const f = await (await fetch("/api/atlas/locate?q=" + encodeURIComponent(text), { signal: ctl.signal })).json();
+          if (input.value.trim() !== text) return;
+          mark(f ? { p: f.p, title: text, href: "/search?q=" + encodeURIComponent(text) } : null);
+        } catch {}
+      }, 600);
+    });
+  })();
+
   // ---- landing: one leveled article, shown at each level in turn ----------
   const demo = $("#demo");
   if (demo) {

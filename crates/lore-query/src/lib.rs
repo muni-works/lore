@@ -455,6 +455,30 @@ impl Lore {
         Ok(hits.into_iter().map(|h| (h.slug, h.title)).collect())
     }
 
+    /// Rowids of the articles nearest `text` in meaning, best first. Vectors only,
+    /// no keyword pass. Empty when there is no vector store; `Err` when the
+    /// embeddings server cannot be reached.
+    pub fn nearest_by_meaning(&self, text: &str, k: usize) -> Result<Vec<u32>> {
+        let Some(sem) = &self.semantic else { return Ok(vec![]) };
+        let Some(index) = sem.current() else { return Ok(vec![]) };
+        let qv = sem.embedder.embed_query(text)?;
+        Ok(index.search(&qv, k, 400).into_iter().map(|(id, _)| id).collect())
+    }
+
+    /// Rowids of the articles nearest an article already in the vector store, best
+    /// first, itself left out. Empty when it has no vector yet.
+    pub fn neighbours_of(&self, rowid: u32, k: usize) -> Vec<u32> {
+        let Some(sem) = &self.semantic else { return vec![] };
+        let Some(index) = sem.current() else { return vec![] };
+        let Some(i) = index.position(rowid) else { return vec![] };
+        let mut v = index.vector(i);
+        let n = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+        if n > 0.0 {
+            v.iter_mut().for_each(|x| *x /= n);
+        }
+        index.search(&v, k + 1, 400).into_iter().map(|(id, _)| id).filter(|&id| id != rowid).take(k).collect()
+    }
+
     /// A random article slug, preferring ones with some substance.
     pub fn random(&self) -> Result<Option<String>> {
         let max = self.total;
@@ -707,6 +731,8 @@ fn rand_u64() -> u64 {
     );
     h.finish()
 }
+
+pub mod atlas;
 
 #[cfg(test)]
 mod tests;

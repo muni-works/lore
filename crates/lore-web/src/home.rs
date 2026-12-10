@@ -1,5 +1,6 @@
-//! Landing page: a statement, one real leveled article shown at each reading
-//! level in turn, and one article of the day. Also the title suggestions the
+//! Landing page. With an atlas: a statement and the map of the corpus, today's
+//! article marked on it. Without one: a statement, one real leveled article
+//! shown at each reading level in turn, and one article of the day. Also the title suggestions the
 //! header search shows on every page.
 
 use anyhow::Result;
@@ -82,7 +83,7 @@ impl HomeIndex {
 }
 
 /// First paragraph of a markdown/plaintext body as plain text, cut at a word.
-fn lead(body: &str, max: usize) -> String {
+pub(crate) fn lead(body: &str, max: usize) -> String {
     let para = body
         .split("\n\n")
         .map(str::trim)
@@ -207,7 +208,71 @@ fn fmt_count(n: u64) -> String {
 }
 
 
-/// The `<main>` for the landing page.
+/// Today's article: the same pick for everyone, all day.
+pub struct Today {
+    pub slug: String,
+    pub title: String,
+    pub lead: String,
+}
+
+pub fn today(db: &lore_db::LoreDb, idx: &HomeIndex) -> Result<Option<Today>> {
+    let day = (chrono::Utc::now().timestamp() / 86_400) as u64;
+    let Some(slug) = idx.pick(day, 0) else { return Ok(None) };
+    Ok(title_body(db, slug)?.map(|(title, body)| Today {
+        slug: slug.to_string(),
+        title: lore_query::clean_title(&title).to_string(),
+        lead: lead(&body, 260),
+    }))
+}
+
+/// What the landing page needs to know about the atlas.
+pub struct AtlasView {
+    pub built_at: u64,
+    pub placed: usize,
+    /// Today's article and, when it can be put on the map, where.
+    pub today: Option<(Today, Option<[f32; 3]>)>,
+}
+
+/// The `<main>` for the landing page when there is an atlas: the statement,
+/// then the map edge to edge. The page script draws it; without scripts the
+/// line under it still links today's article.
+pub fn render_atlas_main(view: &AtlasView, total: u64) -> String {
+    let (marker, today_html) = match &view.today {
+        None => (String::new(), String::new()),
+        Some((t, pos)) => {
+            let marker = match pos {
+                Some([x, y, z]) => format!(
+                    r#" data-pos="{x:.4},{y:.4},{z:.4}" data-title="{}" data-slug="{}""#,
+                    esc(&t.title),
+                    esc(&t.slug)
+                ),
+                None => String::new(),
+            };
+            let link = format!(
+                r#"<span>{} <a href="/article/{}">{}</a></span>"#,
+                chrono::Utc::now().format("%-d %B"),
+                esc(&t.slug),
+                esc(&t.title)
+            );
+            (marker, link)
+        }
+    };
+    format!(
+        r#"<main class="home-atlas">
+<h1 class="display">Everything worth knowing.<br><span class="dim">At the level you need it.</span></h1>
+<noscript><style>.atlas {{ display: none; }}</style></noscript>
+<section class="atlas" id="atlas" data-built="{built}"{marker}>
+<canvas id="atlas-canvas" role="img" aria-label="Map of {placed} articles, placed by meaning"></canvas>
+</section>
+<p class="atlas-foot">{today_html}<span>{placed} of {total} articles mapped</span></p>
+</main>"#,
+        built = view.built_at,
+        placed = fmt_count(view.placed as u64),
+        total = fmt_count(total),
+    )
+}
+
+/// The `<main>` for the landing page when there is no atlas.
 pub fn render_main(db: &lore_db::LoreDb, idx: &HomeIndex, total: u64) -> Result<String> {
     let now = chrono::Utc::now();
     let day = (now.timestamp() / 86_400) as u64;
