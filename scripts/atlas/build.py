@@ -28,6 +28,7 @@ ap.add_argument("--vec", required=True); ap.add_argument("--db", required=True);
 ap.add_argument("--per-source", type=int, default=80000, help="most sample rows taken from one source")
 ap.add_argument("--points", type=int, default=200000, help="how many points the page draws")
 ap.add_argument("--titled", type=int, default=60000, help="how many of them carry a title for instant previews"); ap.add_argument("--regions", type=int, default=28)
+ap.add_argument("--llm-names", action="store_true", help="rename regions and places with name.py (local LLM)")
 a = ap.parse_args()
 t0 = time.time(); log = lambda *x: print(f"[{time.time()-t0:5.0f}s]", *x, flush=True)
 
@@ -112,4 +113,4 @@ log("wrote", a.out)
 
 # smaller places, named for the map to show as it is zoomed
 import subprocess
-subprocess.run([sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "places.py"), "--atlas", a.out, "--db", a.db], check=True)
+subprocess.run([sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "places.py"), "--atlas", a.out, "--db", a.db] + (["--llm-names"] if a.llm_names else []), check=True)

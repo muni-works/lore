@@ -267,6 +267,8 @@ pub struct Lore {
     semantic: Option<Semantic>,
     /// Wikilinks recovered from the dump (`lore links-build`), if present.
     links_db: Option<Mutex<rusqlite::Connection>>,
+    /// Wikipedia redirects as `alias slug -> lore slug` (`lore aliases-build`), if present.
+    aliases_db: Option<Mutex<rusqlite::Connection>>,
     /// Popularity prior (`lore links-rank`), if present.
     rank_db: Option<Mutex<rusqlite::Connection>>,
     /// Recent deep (fused) result lists, so later pages of a search are cheap.
@@ -350,6 +352,14 @@ pub fn links_db_path(db_path: &str) -> PathBuf {
 }
 
 /// Default `rank.db` location: `LORE_RANK_DB`, else next to `lore.db`.
+/// Default `aliases.db` location: `LORE_ALIASES_DB`, else next to `lore.db`.
+pub fn aliases_db_path(db_path: &str) -> PathBuf {
+    if let Ok(p) = std::env::var("LORE_ALIASES_DB") {
+        return PathBuf::from(p);
+    }
+    Path::new(db_path).with_file_name("aliases.db")
+}
+
 pub fn rank_db_path(db_path: &str) -> PathBuf {
     if let Ok(p) = std::env::var("LORE_RANK_DB") {
         return PathBuf::from(p);
@@ -364,7 +374,8 @@ impl Lore {
         let pool = (0..POOL)
             .map(|_| LoreDb::open_readonly(path))
             .collect::<Result<Vec<_>>>()?;
-        let lore = Self::from_pool(pool, Semantic::from_env())?.with_links(&links_db_path(path)).with_rank(&rank_db_path(path));
+        let lore = Self::from_pool(pool, Semantic::from_env())?.with_links(&links_db_path(path)).with_rank(&rank_db_path(path))
+            .with_aliases(&aliases_db_path(path));
         tracing::info!(
             parents = lore.levels.children.len(),
             total = lore.total,
@@ -388,6 +399,7 @@ impl Lore {
             total: total as u64,
             semantic,
             links_db: None,
+            aliases_db: None,
             search_cache: Mutex::default(),
             rank_db: None,
         })
@@ -446,6 +458,73 @@ impl Lore {
     fn ranker(&self, q: &str, lists: &[&[Hit]]) -> Ranker {
         let slugs = lists.iter().flat_map(|l| l.iter().map(|h| h.slug.as_str()));
         Ranker::new(q, self.indeg(slugs))
+    }
+
+    /// Attach an `aliases.db` (read-only). Missing or unreadable leaves aliases off.
+    pub fn with_aliases(mut self, path: &Path) -> Self {
+        if !path.exists() {
+            return self;
+        }
+        let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        match rusqlite::Connection::open_with_flags(path, flags) {
+            Ok(c) => {
+                tracing::info!("aliases db: {}", path.display());
+                self.aliases_db = Some(Mutex::new(c));
+            }
+            Err(e) => tracing::warn!("aliases db {} unusable: {e}", path.display()),
+        }
+        self
+    }
+
+    /// The lore slug a redirect slug points at (`usa` -> `united-states`).
+    /// No db, no table, or no row: `None`.
+    pub fn alias(&self, key: &str) -> Option<String> {
+        let c = self.aliases_db.as_ref()?;
+        let c = c.lock().unwrap_or_else(|e| e.into_inner());
+        c.prepare_cached("SELECT slug FROM aliases WHERE alias_slug = ?1")
+            .and_then(|mut st| st.query_row(params![key], |r| r.get(0)).optional())
+            .unwrap_or_else(|e| {
+                tracing::debug!("alias lookup failed: {e}");
+                None
+            })
+    }
+
+    /// Slugs to try, in order, for the exact-match pin of query `q`: its own
+    /// slug, the redirect it names, then singular forms and their redirects.
+    pub fn pin_candidates(&self, q: &str) -> Vec<String> {
+        let base = slugify(q);
+        if base.is_empty() {
+            return vec![];
+        }
+        let mut out = Vec::new();
+        for s in std::iter::once(base.clone()).chain(singulars(&base)) {
+            let a = self.alias(&s);
+            for c in std::iter::once(s).chain(a) {
+                if !out.contains(&c) {
+                    out.push(c);
+                }
+            }
+        }
+        out
+    }
+
+    /// For a slug with no article: the article a redirect or singular form
+    /// names, if one exists.
+    pub fn canonical_slug(&self, slug: &str) -> Result<Option<String>> {
+        let mut cands = self.pin_candidates(slug);
+        cands.retain(|c| c != slug);
+        self.with_db(|db| {
+            for c in cands {
+                let hit: Option<String> = db
+                    .conn()
+                    .query_row("SELECT slug FROM articles WHERE slug = ?1", params![c], |r| r.get(0))
+                    .optional()?;
+                if hit.is_some() {
+                    return Ok(hit);
+                }
+            }
+            Ok(None)
+        })
     }
 
     pub fn links_enabled(&self) -> bool {
@@ -705,11 +784,12 @@ impl Lore {
     /// and one keyword pass (the shallower FTS lists are prefixes of the deepest).
     fn search_with(&self, q: &str, depths: &[(usize, usize)]) -> Result<Vec<SearchResults>> {
         let deepest = depths.iter().map(|d| d.0).max().unwrap_or(0);
-        let fts = self.with_db(|db| fts_search(db, q, deepest))?;
+        let cands = self.pin_candidates(q);
+        let fts = self.with_db(|db| fts_search_pinned(db, q, deepest, &cands))?;
         let cut = |n: usize| fts.iter().take(n).cloned().collect::<Vec<_>>();
         let pinned = fts
             .first()
-            .filter(|h| h.slug == slugify(q))
+            .filter(|h| cands.contains(&h.slug))
             .map(|h| h.slug.clone());
         let fts_only = || {
             Ok(depths
@@ -920,16 +1000,52 @@ pub fn fts_query(q: &str) -> Option<String> {
 }
 
 pub fn slugify(q: &str) -> String {
-    let mut out = String::new();
-    for c in q.trim().chars().flat_map(char::to_lowercase) {
-        if c.is_alphanumeric() {
-            out.push(c);
-        } else if !out.ends_with('-') && !out.is_empty() {
-            out.push('-');
+    lore_core::query_slug(q)
+}
+
+/// Cheap singular forms of a slug's last word, most specific first:
+/// `mitochondria` → `mitochondrion`, `stories` → `story`, `boxes` → `box`,
+/// `cats` → `cat`. Not a stemmer: only candidates for an exact lookup.
+pub fn singulars(slug: &str) -> Vec<String> {
+    let (head, last) = match slug.rsplit_once('-') {
+        Some((h, l)) => (format!("{h}-"), l),
+        None => (String::new(), slug),
+    };
+    let mut out = Vec::new();
+    let mut push = |w: String| {
+        if w.len() >= 2 && w != last {
+            out.push(format!("{head}{w}"));
+        }
+    };
+    if last.len() < 4 || !last.is_ascii() {
+        return out;
+    }
+    if let Some(b) = last.strip_suffix("ia") {
+        push(format!("{b}ion")); // mitochondria, criteria-ish
+        push(format!("{b}ium")); // bacteria, media
+    }
+    if let Some(b) = last.strip_suffix('a') {
+        push(format!("{b}um")); // data, strata
+    }
+    if let Some(b) = last.strip_suffix('i') {
+        push(format!("{b}us")); // fungi, nuclei
+    }
+    if let Some(b) = last.strip_suffix("ies") {
+        push(format!("{b}y"));
+    }
+    if let Some(b) = last.strip_suffix("es") {
+        if b.ends_with(['s', 'x', 'z']) || b.ends_with("ch") || b.ends_with("sh") {
+            push(b.to_string());
         }
     }
-    out.trim_end_matches('-').to_string()
+    if let Some(b) = last.strip_suffix('s') {
+        if !b.ends_with('s') && !last.ends_with("us") && !last.ends_with("is") {
+            push(b.to_string());
+        }
+    }
+    out
 }
+
 
 /// Strip trailing " (intro)" etc. from derived titles.
 pub fn clean_title(t: &str) -> &str {
@@ -972,6 +1088,11 @@ fn parse_domains(s: &str) -> Vec<String> {
 /// Keyword search: exact slug first, then title matches, then body matches,
 /// deduped by slug and by (case-insensitive) title.
 pub fn fts_search(db: &LoreDb, q: &str, limit: usize) -> Result<Vec<Hit>> {
+    fts_search_pinned(db, q, limit, &[slugify(q)])
+}
+
+/// [`fts_search`], pinning the first of `pins` (slugs, in order) that exists.
+pub fn fts_search_pinned(db: &LoreDb, q: &str, limit: usize, pins: &[String]) -> Result<Vec<Hit>> {
     let Some(fq) = fts_query(q) else {
         return Ok(vec![]);
     };
@@ -980,22 +1101,29 @@ pub fn fts_search(db: &LoreDb, q: &str, limit: usize) -> Result<Vec<Hit>> {
     let mut seen = HashSet::new();
     let mut titles = HashSet::new();
 
-    // 1. exact slug match (instant, via primary key)
-    let exact = conn
-        .query_row(
-            "SELECT slug, title, source, domains, substr(body, 1, 240) FROM articles WHERE slug = ?1",
-            params![slugify(q)],
-            |r| {
-                Ok(Hit {
-                    slug: r.get(0)?,
-                    title: r.get(1)?,
-                    source: r.get(2)?,
-                    domains: parse_domains(&r.get::<_, String>(3)?),
-                    snippet: r.get::<_, String>(4)? + "…",
-                })
-            },
-        )
-        .optional()?;
+    // 1. exact slug match (instant, via primary key): the query's own slug,
+    // else a redirect or singular form of it
+    let mut exact = None;
+    for pin in pins {
+        exact = conn
+            .query_row(
+                "SELECT slug, title, source, domains, substr(body, 1, 240) FROM articles WHERE slug = ?1",
+                params![pin],
+                |r| {
+                    Ok(Hit {
+                        slug: r.get(0)?,
+                        title: r.get(1)?,
+                        source: r.get(2)?,
+                        domains: parse_domains(&r.get::<_, String>(3)?),
+                        snippet: r.get::<_, String>(4)? + "…",
+                    })
+                },
+            )
+            .optional()?;
+        if exact.is_some() {
+            break;
+        }
+    }
     if let Some(h) = exact {
         seen.insert(h.slug.clone());
         titles.insert(h.title.to_lowercase());

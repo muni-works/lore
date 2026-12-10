@@ -18,6 +18,7 @@ ap.add_argument("--db", required=True)
 ap.add_argument("--sample", type=int, default=300000, help="articles clustered")
 ap.add_argument("--levels", default="110,420", help="clusters at each finer level")
 ap.add_argument("--docs", type=int, default=260, help="articles read to name a cluster")
+ap.add_argument("--llm-names", action="store_true", help="then rename regions and places with name.py (local LLM)")
 a = ap.parse_args()
 log = lambda *x: print(f"[{time.strftime('%H:%M:%S')}]", *x, file=sys.stderr, flush=True)
 
@@ -70,3 +71,7 @@ tmp = os.path.join(a.atlas, "atlas.json.tmp")
 with open(tmp, "w") as f: json.dump(meta, f)
 os.replace(tmp, os.path.join(a.atlas, "atlas.json"))
 log("wrote", len(places), "places")
+
+if a.llm_names:                                                    # word-count names are placeholders; ask the LLM for real ones
+    import subprocess
+    subprocess.run([sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "name.py"), "--atlas", a.atlas, "--db", a.db], check=True)
