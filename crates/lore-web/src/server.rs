@@ -398,7 +398,89 @@ fn level_rank(l: Level) -> u8 {
     }
 }
 
-fn render_article(v: &ArticleView, total: u64) -> Html<String> {
+/// JSON for a `<script>` block: nothing in it can close the element.
+fn json_blob(v: &serde_json::Value) -> String {
+    v.to_string().replace("</", "<\\/")
+}
+
+/// A name for a dot: the title, or for records titled only by their id, their opening words.
+fn named(title: &str, slug: &str, body: &str) -> String {
+    if !title.eq_ignore_ascii_case(slug) {
+        return title.to_string();
+    }
+    let first = body.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or(title);
+    let first = first.trim_start_matches('#').trim();
+    match first.char_indices().nth(70) {
+        Some((i, _)) => format!("{}…", first[..i].trim_end()),
+        None => first.to_string(),
+    }
+}
+
+fn round3(p: [f32; 3]) -> [f64; 3] {
+    p.map(|x| (x as f64 * 10000.0).round() / 10000.0)
+}
+
+/// The map beside an article: the article itself, its nearest in meaning, and what it links
+/// to, as `[x, y, z, title, slug]`. Empty when there is no atlas or the article is not on it.
+fn article_map(s: &AppState, base: &str, title: &str) -> Result<String> {
+    let Some(atlas) = &s.atlas else { return Ok(String::new()) };
+    let Some(id) = rowid_of(s, base)? else { return Ok(String::new()) };
+    let Some(me) = atlas.position(id) else { return Ok(String::new()) };
+    let dot = |p: [f32; 3], t: &str, slug: &str| {
+        let [x, y, z] = round3(p);
+        serde_json::json!([x, y, z, clean_title(t), slug])
+    };
+    let near_ids = s.neighbours_of(id, 30);
+    let links = s.links(base)?;
+    let (near, links) = s.with_db(|db| {
+        let c = db.conn();
+        let mut by_id = c.prepare_cached("SELECT slug, title, substr(body, 1, 200) FROM articles WHERE rowid = ?1")?;
+        let mut near = vec![];
+        for r in near_ids.into_iter().filter(|r| *r != id) {
+            if near.len() >= 24 {
+                break;
+            }
+            let Some(p) = atlas.position(r) else { continue };
+            let row: Option<(String, String, String)> = rusqlite::OptionalExtension::optional(
+                by_id.query_row([r], |x| Ok((x.get(0)?, x.get(1)?, x.get(2)?))),
+            )?;
+            if let Some((slug, t, body)) = row {
+                near.push(dot(p, &named(&t, &slug, &body), &slug));
+            }
+        }
+        let mut by_slug = c.prepare_cached("SELECT rowid, title, substr(body, 1, 200) FROM articles WHERE slug = ?1")?;
+        let mut seen = std::collections::HashSet::new();
+        let mut out = vec![];
+        for (_, dst) in links.iter().take(600) {
+            if out.len() >= 100 || !seen.insert(dst.clone()) {
+                continue;
+            }
+            let row: Option<(i64, String, String)> = rusqlite::OptionalExtension::optional(
+                by_slug.query_row([dst], |x| Ok((x.get(0)?, x.get(1)?, x.get(2)?))),
+            )?;
+            if let Some((r, t, body)) = row {
+                if let Some(p) = atlas.position(r as u32) {
+                    out.push(dot(p, &named(&t, dst, &body), dst));
+                }
+            }
+        }
+        Ok((near, out))
+    })?;
+    let data = json_blob(&serde_json::json!({ "self": dot(me, title, base), "near": near, "links": links }));
+    Ok(format!(
+        r#"<section class="amap-wrap">
+<h2 class="amap-h">On the map <span><i class="k-near"></i>nearest in meaning <i class="k-link"></i>linked from here</span></h2>
+<noscript><style>.amap-wrap {{ display: none; }}</style></noscript>
+<div class="atlas amap" id="atlas" data-built="{built}" data-mode="article" hidden>
+<canvas role="img" aria-label="This article on the map, with its nearest articles and links"></canvas>
+<script type="application/json" class="atlas-data">{data}</script>
+</div>
+</section>"#,
+        built = atlas.built_at,
+    ))
+}
+
+fn render_article(v: &ArticleView, total: u64, map: &str) -> Html<String> {
     let a = &v.article;
     let source = source_str(&a.source);
 
@@ -484,6 +566,7 @@ fn render_article(v: &ArticleView, total: u64) -> Html<String> {
 <div class="byline">{switcher}<p class="meta">{prov}</p></div>
 <div class="prose">{body_html}</div>
 {see_also}
+{map}
 </article>
 {rail}
 </main>"#,
@@ -500,6 +583,7 @@ fn render_results(
     hits: &[Hit],
     levels: &[usize],
     pos: &[Option<[f32; 3]>],
+    near: &[[f32; 3]],
     built: Option<u64>,
     total: u64,
     ms: u128,
@@ -545,7 +629,9 @@ fn render_results(
 <noscript><style>.atlas {{ display: none; }}</style></noscript>
 <section class="atlas satlas" id="atlas" data-built="{built}" data-mode="search" hidden>
 <canvas id="atlas-canvas" role="img" aria-label="Map of the corpus with {placed} of these results marked"></canvas>
-</section>"#
+<script type="application/json" class="atlas-data">{data}</script>
+</section>"#,
+                data = json_blob(&serde_json::json!({ "near": near.iter().map(|p| round3(*p)).collect::<Vec<_>>() })),
             ),
             _ => String::new(),
         };
@@ -849,24 +935,35 @@ async fn search_page_handler(
         let (hits, sem) = hybrid_search(s, &qq, 30)?;
         let ms = t.elapsed().as_millis();
         // where each hit sits on the map, when it has been placed
-        let pos = match &s.atlas {
-            Some(atlas) => hits
-                .iter()
-                .map(|h| Ok(rowid_of(s, &h.slug)?.and_then(|r| atlas.position(r))))
-                .collect::<Result<Vec<_>>>()?,
-            None => vec![None; hits.len()],
+        let Some(atlas) = &s.atlas else {
+            let n = hits.len();
+            return Ok((hits, sem, vec![None; n], vec![], ms));
         };
-        Ok((hits, sem, pos, ms))
+        let rows = hits.iter().map(|h| rowid_of(s, &h.slug)).collect::<Result<Vec<_>>>()?;
+        let pos = rows.iter().map(|r| r.and_then(|r| atlas.position(r))).collect();
+        // the nearest in meaning to the top hits, faint on the map around them
+        let mut seen: std::collections::HashSet<u32> = rows.iter().flatten().copied().collect();
+        let mut near = vec![];
+        for r in rows.iter().flatten().take(5) {
+            for n in s.neighbours_of(*r, 40) {
+                if near.len() < 150 && seen.insert(n) {
+                    if let Some(p) = atlas.position(n) {
+                        near.push(p);
+                    }
+                }
+            }
+        }
+        Ok((hits, sem, pos, near, ms))
     })
     .await;
     match res {
-        Ok((hits, sem, pos, ms)) => {
+        Ok((hits, sem, pos, near, ms)) => {
             let levels: Vec<usize> = hits
                 .iter()
                 .map(|h| state.levels.versions(state.levels.base(&h.slug)).len())
                 .collect();
             let built = state.atlas.as_ref().map(|a| a.built_at);
-            render_results(&q, &hits, &levels, &pos, built, total, ms, sem).into_response()
+            render_results(&q, &hits, &levels, &pos, &near, built, total, ms, sem).into_response()
         }
         Err(e) => err500(e),
     }
@@ -900,19 +997,21 @@ async fn article_handler(
     }
     .filter(|l| *l != Level::Original);
     let res = blocking(&state, move |s| {
+        let mut v = None;
         if let Some(level) = pref {
             if s.levels.base(&s2) == s2 {
-                if let Some(v) = s.get_article(&s2, Some(level))? {
-                    return Ok(Some(v));
-                }
+                v = s.get_article(&s2, Some(level))?;
             }
         }
-        s.get_article(&s2, None)
+        let Some(v) = v.map_or_else(|| s.get_article(&s2, None), |v| Ok(Some(v)))? else { return Ok(None) };
+        // the map is extra: an article still opens if it cannot be placed
+        let map = article_map(s, &v.base, &v.display_title).unwrap_or_default();
+        Ok(Some((v, map)))
     })
     .await;
     match res {
         // the page depends on the level cookie, so caches must not share it across readers
-        Ok(Some(v)) => ([(header::VARY, "Cookie")], render_article(&v, total)).into_response(),
+        Ok(Some((v, map))) => ([(header::VARY, "Cookie")], render_article(&v, total, &map)).into_response(),
         Ok(None) => not_found(total, &slug),
         Err(e) => err500(e),
     }
