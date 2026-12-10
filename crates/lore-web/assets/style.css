@@ -238,9 +238,9 @@ h1, h2, h3, h4 { font-family: var(--sans); font-weight: 600; letter-spacing: -0.
   :is(.satlas, .amap) { order: -1; position: relative; top: auto; height: 112px; border: 0; border-bottom: 1px solid var(--bm); touch-action: auto; cursor: zoom-in; }
   :is(.satlas, .amap):not(.open) .atlas-label, :is(.satlas, .amap):not(.open) .atlas-zoom, :is(.satlas, .amap):not(.open) .atlas-tag, :is(.satlas, .amap):not(.open) .hit-tag, :is(.satlas, .amap):not(.open) .atlas-peek { display: none; }
   :is(.satlas, .amap):not(.open)::after { content: "tap to explore the map"; position: absolute; right: 10px; bottom: 8px; font: 11px var(--mono); color: var(--mu); background: var(--bg); padding: 1px 6px; pointer-events: none; }
-  :is(.satlas, .amap).open { position: fixed; z-index: 20; left: 0; right: 0; top: var(--top-h, 61px); bottom: 0; height: auto; background: var(--bg); touch-action: none; cursor: grab; }
-  :is(.satlas, .amap).open .satlas-close { display: block; position: absolute; z-index: 3; top: 12px; right: 12px; font: 12px var(--mono); color: var(--fg); background: var(--bg); border: 1px solid var(--bd); padding: 4px 10px; cursor: pointer; }
-  body.map-open { overflow: hidden; }
+  :is(.satlas, .amap).open { position: fixed; z-index: 100; inset: 0; width: 100vw; height: 100vh; height: 100dvh; margin: 0; border: 0; background: var(--bg); touch-action: none; cursor: grab; padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left); box-sizing: border-box; }
+  :is(.satlas, .amap).open .satlas-close { display: block; position: absolute; z-index: 5; top: calc(12px + env(safe-area-inset-top)); right: calc(12px + env(safe-area-inset-right)); font: 12px var(--mono); color: var(--fg); background: var(--bg); border: 1px solid var(--bd); padding: 4px 10px; cursor: pointer; }
+  body.map-open { position: fixed; left: 0; right: 0; overflow: hidden; }
 }
 .lede { font: 18px/1.7 var(--serif); color: var(--mu); margin: 14px 0 0; }
 

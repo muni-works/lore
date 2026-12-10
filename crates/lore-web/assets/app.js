@@ -134,6 +134,7 @@
     swap(exact(a), a.href);
   });
   addEventListener("popstate", (e) => {
+    if (document.body.classList.contains("map-open")) return;   // Back is closing an open map
     if ($(".article")) swap(e.state?.href || location.href, false); else location.reload();
   });
 
@@ -550,12 +551,31 @@
     // narrow screens: a compact map is a strip; a tap opens it full height
     const narrow = matchMedia("(max-width: 899px)");
     const ringed = () => atlas.classList.contains("ringed");
+    // the open map covers the whole screen; the page underneath is pinned where it was
+    let scrollY0 = 0;
+    const expand = () => {
+      scrollY0 = scrollY;
+      document.body.style.top = -scrollY0 + "px";
+      document.body.classList.add("map-open");
+      atlas.classList.add("open");
+      history.pushState({ ...(history.state || {}), mapOpen: true }, "");
+      dirty = true;
+    };
+    const collapse = () => {
+      atlas.classList.remove("open");
+      document.body.classList.remove("map-open");
+      document.body.style.top = "";
+      scrollTo(0, scrollY0);
+      unaim(); lightHit(null); fit();
+    };
     const shut = () => !!o.compact && narrow.matches && !atlas.classList.contains("open");
     let closeBtn = null;
     if (o.compact) {
       closeBtn = el("button", "satlas-close"); closeBtn.type = "button"; closeBtn.textContent = "close ×";
       closeBtn.setAttribute("aria-label", "Close the map");
-      closeBtn.addEventListener("click", (e) => { e.stopPropagation(); atlas.classList.remove("open"); document.body.classList.remove("map-open"); unaim(); lightHit(null); fit(); });
+      closeBtn.addEventListener("click", (e) => { e.stopPropagation(); if (history.state?.mapOpen) history.back(); else collapse(); });
+      // Back closes the open map too: opening pushes a history entry
+      addEventListener("popstate", () => { if (atlas.classList.contains("open")) collapse(); });
     }
     new IntersectionObserver((es) => { seen = es[0].isIntersecting; }).observe(atlas);
     requestAnimationFrame(frame);
@@ -618,7 +638,7 @@
     atlas.addEventListener("pointerdown", (e) => {
       engaged = true; hint.hidden = true;
       if (chrome(e.target)) return;
-      if (shut()) { atlas.classList.add("open"); document.body.classList.add("map-open"); return; }
+      if (shut()) { expand(); return; }
       if (ringed()) return;
       touches.set(e.pointerId, local(e));
       try { atlas.setPointerCapture(e.pointerId); } catch {}
