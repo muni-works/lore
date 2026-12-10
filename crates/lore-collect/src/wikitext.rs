@@ -120,7 +120,9 @@ impl Stripper {
                     if skipped {
                         continue;
                     }
-                    let display_raw = match link.rsplit_once('|') {
+                    // Target is before the first top-level '|'; display may itself hold
+                    // pipes inside templates ([[nth root|{{mvar|n}}th root]]).
+                    let display_raw = match split_link(&link) {
                         Some((_, d)) if !d.is_empty() => d.to_string(),
                         Some((t, _)) => pipe_trick(t),
                         None => link.clone(),
@@ -234,6 +236,20 @@ impl Stripper {
     }
 }
 
+fn split_link(link: &str) -> Option<(&str, &str)> {
+    let b = link.as_bytes();
+    let mut depth = 0i32;
+    for i in 0..b.len() {
+        match b[i] {
+            b'{' | b'[' => depth += 1,
+            b'}' | b']' => depth -= 1,
+            b'|' if depth <= 0 => return Some((&link[..i], &link[i + 1..])),
+            _ => {}
+        }
+    }
+    None
+}
+
 fn is_interwiki(lower: &str) -> bool {
     // Language interwikis like [[de:Foo]] and wiktionary/wikt prefixes.
     let Some((p, _)) = lower.split_once(':') else { return false };
@@ -327,6 +343,13 @@ fn flatten_tables_and_lists(text: &str) -> String {
                 out.push_str(t);
                 out.push('\n');
             }
+            continue;
+        }
+        // Table-row syntax outside a {| table (succession boxes open theirs in a template).
+        if t.starts_with("|-") || t.starts_with("|}") || t.starts_with("|+")
+            || (t.starts_with('!') && (t.contains("colspan") || t.contains("style=") || t.contains("rowspan")))
+        {
+            out.push('\n');
             continue;
         }
         // List and indent markers: "* foo" / "# foo" become markdown "- foo"
@@ -850,6 +873,10 @@ fn val(a: &Args) -> Option<String> {
 
 /// {{coord|36|7|N|88|59|W}} -> "36°7′N 88°59′W"; {{coord|36.12|-88.98}} -> "36.12°N 88.98°W".
 fn coord(a: &Args) -> Option<String> {
+    // Title-only coordinates sit in the page chrome, not the prose.
+    if a.get("display").is_some_and(|d| d.contains("title") && !d.contains("inline")) {
+        return None;
+    }
     let p: Vec<&str> = a.pos.iter().map(|s| s.trim()).filter(|s| !s.is_empty() && !s.contains(':')).collect();
     let hemi = |s: &str| matches!(s, "N" | "S" | "E" | "W");
     let marks = ["°", "′", "″"];
@@ -994,7 +1021,19 @@ mod tests {
     }
 
     #[test]
+    fn templates_inside_link_text() {
+        assert_eq!(t("the [[nth root|{{mvar|n}}th root]] of"), "the nth root of");
+        assert_eq!(t("called [[Halushky|{{transl|uk|halushky}}]], or"), "called halushky, or");
+    }
+
+    #[test]
+    fn stray_table_rows() {
+        assert_eq!(t("External links\n{{s-start}}\n|-\n!colspan=\"3\"|Titles\n|-\n{{s-end}}"), "External links");
+    }
+
+    #[test]
     fn coords() {
+        assert_eq!(t("{{coord|41.7593|-72.6736|display=title}}The Oak"), "The Oak");
         assert_eq!(t("located at {{coord|36|7|N|88|59|W|display=inline}}."), "located at 36°7′N 88°59′W.");
         assert_eq!(t("{{coord|36.12|-88.98|type:city}}"), "36.12°N 88.98°W");
     }
