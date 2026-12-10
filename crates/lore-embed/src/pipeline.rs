@@ -7,6 +7,62 @@ use crate::Embedder;
 /// Shorter = faster batches. Title + first paragraph is enough for semantic matching.
 const MAX_BODY_CHARS: usize = 500;
 
+/// Embedding input for an article: title, blank line, the first `max_chars` of
+/// body with LaTeX math (`$…$`, `$$…$$`) removed. Equations carry little
+/// meaning for a text embedder and would eat the char budget.
+pub fn embed_text(title: &str, body: &str, max_chars: usize) -> String {
+    let prose = strip_math(body);
+    let end = prose.floor_char_boundary(prose.len().min(max_chars));
+    format!("{title}\n\n{}", &prose[..end])
+}
+
+/// Remove `$…$` and `$$…$$` spans (an escaped `\$` is literal). Unclosed `$` is kept.
+pub fn strip_math(s: &str) -> String {
+    if !s.contains('$') {
+        return s.to_string();
+    }
+    let b = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    let mut last = 0;
+    while i < b.len() {
+        if b[i] == b'\\' {
+            i += 2;
+            continue;
+        }
+        if b[i] == b'$' {
+            let delim = if b.get(i + 1) == Some(&b'$') { 2 } else { 1 };
+            let start = i + delim;
+            let mut j = start;
+            let mut close = None;
+            while j < b.len() {
+                if b[j] == b'\\' {
+                    j += 2;
+                    continue;
+                }
+                if b[j] == b'\n' && delim == 1 {
+                    break;
+                }
+                if b[j] == b'$' && (delim == 1 || b.get(j + 1) == Some(&b'$')) {
+                    close = Some(j);
+                    break;
+                }
+                j += 1;
+            }
+            if let Some(c) = close.filter(|&c| c > start) {
+                out.push_str(&s[last..i]);
+                i = c + delim;
+                last = i;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out.push_str(&s[last.min(s.len())..]);
+    // Collapse the gaps left behind.
+    out.split('\n').map(|l| l.split_whitespace().collect::<Vec<_>>().join(" ")).collect::<Vec<_>>().join("\n")
+}
+
 /// Number of articles per embedding batch (sent to embedder in one request).
 const EMBED_BATCH: usize = 256;
 
@@ -55,11 +111,7 @@ pub fn embed_missing_filtered(
         for chunk in batch.chunks(EMBED_BATCH) {
             let texts: Vec<String> = chunk
                 .iter()
-                .map(|(_, title, body)| {
-                    let end = body.len().min(MAX_BODY_CHARS);
-                    let end = body.floor_char_boundary(end);
-                    format!("{title}\n\n{}", &body[..end])
-                })
+                .map(|(_, title, body)| embed_text(title, body, MAX_BODY_CHARS))
                 .collect();
 
             let embeddings = match embedder.embed_batch(&texts) {
@@ -107,4 +159,17 @@ pub fn embed_missing_filtered(
         count as f64 / elapsed.max(0.001)
     );
     Ok(count)
+}
+
+#[cfg(test)]
+mod math_tests {
+    use super::*;
+
+    #[test]
+    fn strips_math() {
+        assert_eq!(strip_math("energy $E = mc^2$, where E is"), "energy , where E is");
+        assert_eq!(strip_math("is\n\n$$F = ma$$\n\nwhere"), "is\n\n\n\nwhere");
+        assert_eq!(strip_math("costs $5 and more"), "costs $5 and more");
+        assert_eq!(embed_text("T", "a $x$ b", 100), "T\n\na b");
+    }
 }

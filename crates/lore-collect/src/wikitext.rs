@@ -7,6 +7,7 @@
 //!   runs are markup,
 //! - renders common inline templates instead of dropping them (`{{convert}}`,
 //!   `{{val}}`, `{{lang}}`, `{{nowrap}}`, `{{circa}}`, birth/death dates, ...),
+//! - keeps `<math>` LaTeX as markdown math (`$…$`, `$$…$$` for display=block),
 //! - drops `<ref>` contents and whole `<!-- -->` comments,
 //! - flattens tables to their cell text, turns `*`/`#` lists into `- ` bullets,
 //! - decodes common HTML entities and tidies the `()` / `( , )` shells that
@@ -92,8 +93,26 @@ impl Stripper {
                         continue;
                     }
                     if name == "math" && !self_closing {
+                        // Keep LaTeX as markdown math: `$…$` inline, `$$…$$` as its own
+                        // block for display="block". lore-web renders it with KaTeX;
+                        // embedding input drops it (lore-embed).
                         let inner = take_until_close(&mut chars, "math");
-                        self.out.push_str(inner.trim());
+                        let tex = decode_entities(inner.trim())
+                            .split_whitespace()
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                            .replace('$', "\\$");
+                        if !tex.is_empty() {
+                            if lower.contains("display=\"block\"") || lower.contains("display=block") || lower.contains("display='block'") {
+                                self.out.push_str("\n\n$$");
+                                self.out.push_str(&tex);
+                                self.out.push_str("$$\n\n");
+                            } else {
+                                self.out.push('$');
+                                self.out.push_str(&tex);
+                                self.out.push('$');
+                            }
+                        }
                         continue;
                     }
                     // Any other tag (sub, sup, small, span, div, ...): drop the tag, keep contents.
@@ -1056,6 +1075,17 @@ mod tests {
     }
 
     #[test]
+    fn math_kept_as_latex() {
+        assert_eq!(t("energy <math>E = mc^2</math>, where"), "energy $E = mc^2$, where");
+        assert_eq!(
+            t("is\n:<math display=\"block\">F = G \\frac{m_1 m_2}{r^2}</math>\nwhere {{mvar|G}} is"),
+            "is\n\n$$F = G \\frac{m_1 m_2}{r^2}$$\n\nwhere G is"
+        );
+        assert_eq!(t("<math>a &lt; b\n + c</math>"), "$a < b + c$");
+        assert_eq!(t("<math>\\text{\\$5}</math>"), "$\\text{\\\\$5}$");
+    }
+
+    #[test]
     fn coords() {
         assert_eq!(t("{{coord|41.7593|-72.6736|display=title}}The Oak"), "The Oak");
         assert_eq!(t("located at {{coord|36|7|N|88|59|W|display=inline}}."), "located at 36°7′N 88°59′W.");
@@ -1107,7 +1137,7 @@ mod tests {
     fn odd_case_tags_dont_panic() {
         assert_eq!(t("a<ref>KÅẞ x</REF> b"), "a b");
         assert_eq!(t("a<ref>KÅẞ never closed"), "a");
-        assert_eq!(t("<math>x^2</Math> y"), "x^2 y");
+        assert_eq!(t("<math>x^2</Math> y"), "$x^2$ y");
     }
 
     #[test]

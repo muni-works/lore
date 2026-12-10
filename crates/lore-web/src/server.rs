@@ -38,6 +38,34 @@ const FONTS: &[(&str, &[u8])] = &[
 ];
 const FONTS_LICENSE: &str = include_str!("../assets/fonts/OFL.txt");
 
+// KaTeX 0.16.45 (MIT), self-hosted; app.js loads it only on pages with math.
+const KATEX_JS: &str = include_str!("../assets/katex/katex.min.js");
+const KATEX_CSS: &str = include_str!("../assets/katex/katex.min.css");
+const KATEX_LICENSE: &str = include_str!("../assets/katex/LICENSE.txt");
+const KATEX_FONTS: &[(&str, &[u8])] = &[
+    ("KaTeX_AMS-Regular.woff2", include_bytes!("../assets/katex/fonts/KaTeX_AMS-Regular.woff2")),
+    ("KaTeX_Caligraphic-Bold.woff2", include_bytes!("../assets/katex/fonts/KaTeX_Caligraphic-Bold.woff2")),
+    ("KaTeX_Caligraphic-Regular.woff2", include_bytes!("../assets/katex/fonts/KaTeX_Caligraphic-Regular.woff2")),
+    ("KaTeX_Fraktur-Bold.woff2", include_bytes!("../assets/katex/fonts/KaTeX_Fraktur-Bold.woff2")),
+    ("KaTeX_Fraktur-Regular.woff2", include_bytes!("../assets/katex/fonts/KaTeX_Fraktur-Regular.woff2")),
+    ("KaTeX_Main-BoldItalic.woff2", include_bytes!("../assets/katex/fonts/KaTeX_Main-BoldItalic.woff2")),
+    ("KaTeX_Main-Bold.woff2", include_bytes!("../assets/katex/fonts/KaTeX_Main-Bold.woff2")),
+    ("KaTeX_Main-Italic.woff2", include_bytes!("../assets/katex/fonts/KaTeX_Main-Italic.woff2")),
+    ("KaTeX_Main-Regular.woff2", include_bytes!("../assets/katex/fonts/KaTeX_Main-Regular.woff2")),
+    ("KaTeX_Math-BoldItalic.woff2", include_bytes!("../assets/katex/fonts/KaTeX_Math-BoldItalic.woff2")),
+    ("KaTeX_Math-Italic.woff2", include_bytes!("../assets/katex/fonts/KaTeX_Math-Italic.woff2")),
+    ("KaTeX_SansSerif-Bold.woff2", include_bytes!("../assets/katex/fonts/KaTeX_SansSerif-Bold.woff2")),
+    ("KaTeX_SansSerif-Italic.woff2", include_bytes!("../assets/katex/fonts/KaTeX_SansSerif-Italic.woff2")),
+    ("KaTeX_SansSerif-Regular.woff2", include_bytes!("../assets/katex/fonts/KaTeX_SansSerif-Regular.woff2")),
+    ("KaTeX_Script-Regular.woff2", include_bytes!("../assets/katex/fonts/KaTeX_Script-Regular.woff2")),
+    ("KaTeX_Size1-Regular.woff2", include_bytes!("../assets/katex/fonts/KaTeX_Size1-Regular.woff2")),
+    ("KaTeX_Size2-Regular.woff2", include_bytes!("../assets/katex/fonts/KaTeX_Size2-Regular.woff2")),
+    ("KaTeX_Size3-Regular.woff2", include_bytes!("../assets/katex/fonts/KaTeX_Size3-Regular.woff2")),
+    ("KaTeX_Size4-Regular.woff2", include_bytes!("../assets/katex/fonts/KaTeX_Size4-Regular.woff2")),
+    ("KaTeX_Typewriter-Regular.woff2", include_bytes!("../assets/katex/fonts/KaTeX_Typewriter-Regular.woff2")),
+];
+
+
 /// Changes whenever the stylesheet or script does, so a deploy never pairs new HTML
 /// with a cached old asset.
 static ASSET_VERSION: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
@@ -159,6 +187,7 @@ pub async fn serve(db_path: String, port: u16) -> Result<()> {
         .route("/static/app.js", get(|| async { asset(JS, "text/javascript; charset=utf-8") }))
         .route("/favicon.svg", get(|| async { asset(FAVICON, "image/svg+xml") }))
         .route("/static/fonts/{name}", get(font_handler))
+        .route("/static/katex/{*path}", get(katex_handler))
         .layer(CompressionLayer::new())
         .layer(TraceLayer::new_for_http())
         .with_state(state);
@@ -167,6 +196,22 @@ pub async fn serve(db_path: String, port: u16) -> Result<()> {
     tracing::info!("lore-web listening on http://0.0.0.0:{port}");
     axum::serve(listener, app).await?;
     Ok(())
+}
+
+async fn katex_handler(Path(path): Path<String>) -> Response {
+    let immutable = |ctype: &'static str, body: &'static [u8]| {
+        ([(header::CONTENT_TYPE, ctype), (header::CACHE_CONTROL, "public, max-age=31536000, immutable")], body)
+            .into_response()
+    };
+    match path.as_str() {
+        "katex.min.js" => immutable("text/javascript; charset=utf-8", KATEX_JS.as_bytes()),
+        "katex.min.css" => immutable("text/css; charset=utf-8", KATEX_CSS.as_bytes()),
+        "LICENSE.txt" => asset(KATEX_LICENSE, "text/plain; charset=utf-8"),
+        p => match p.strip_prefix("fonts/").and_then(|n| KATEX_FONTS.iter().find(|(f, _)| *f == n)) {
+            Some((_, bytes)) => immutable("font/woff2", bytes),
+            None => StatusCode::NOT_FOUND.into_response(),
+        },
+    }
 }
 
 async fn font_handler(Path(name): Path<String>) -> Response {
@@ -1912,6 +1957,15 @@ async fn stats_handler(State(state): State<Arc<AppState>>) -> Response {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn math_renders_as_katex_spans() {
+        let md = "Mass and energy: $E = mc^2$, where c is light speed.\n\n$$F = G \\frac{m_1 m_2}{r^2}$$\n\nwhere G is constant. It costs $5 and $10.";
+        let (html, _) = render_body(md, &[("Energy".into(), "energy".into())]);
+        assert!(html.contains(r#"<span class="math math-inline">E = mc^2</span>"#), "{html}");
+        assert!(html.contains(r#"<span class="math math-display">F = G \frac{m_1 m_2}{r^2}</span>"#), "{html}");
+        assert!(html.contains("$5 and $10"), "{html}");
+    }
+
     use super::*;
 
     #[test]
