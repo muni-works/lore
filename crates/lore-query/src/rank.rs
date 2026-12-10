@@ -13,7 +13,7 @@
 //!
 //! then caps patents in the top 10 unless the query mentions patents.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::{clean_title, Hit};
 
@@ -86,6 +86,16 @@ fn nav_kind(title: &str) -> Option<&'static str> {
     }
 }
 
+/// Whether an article opening reads like a disambiguation page whose title has no
+/// "(disambiguation)" suffix: "Python may refer to:", "Battery most often refers to:",
+/// "AI commonly refers to artificial intelligence … may also refer to:".
+pub fn is_disambiguation_text(head: &str) -> bool {
+    let h: String = head.chars().take(300).collect::<String>().to_lowercase();
+    ["may refer to", "may also refer to", "commonly refers to", "often refers to", "usually refers to"]
+        .iter()
+        .any(|p| h.contains(p))
+}
+
 /// Per-query ranking context.
 pub struct Ranker {
     q: String,
@@ -95,6 +105,8 @@ pub struct Ranker {
     /// False → plain RRF (no priors), as before.
     priors: bool,
     spec: f32,
+    /// slugs whose body reads as a disambiguation page (see [`is_disambiguation_text`]).
+    nav: HashSet<String>,
 }
 
 impl Ranker {
@@ -103,12 +115,18 @@ impl Ranker {
         let words = q.split(' ').filter(|w| !w.is_empty()).map(String::from).collect();
         let words: Vec<String> = words;
         let spec = specificity(&words);
-        Self { q, words, indeg, priors: true, spec }
+        Self { q, words, indeg, priors: true, spec, nav: HashSet::new() }
     }
 
     /// No priors: plain reciprocal rank fusion.
     pub fn plain() -> Self {
-        Self { q: String::new(), words: vec![], indeg: HashMap::new(), priors: false, spec: 0.0 }
+        Self { q: String::new(), words: vec![], indeg: HashMap::new(), priors: false, spec: 0.0, nav: HashSet::new() }
+    }
+
+    /// Mark these slugs as disambiguation pages by their body.
+    pub fn with_nav(mut self, nav: HashSet<String>) -> Self {
+        self.nav = nav;
+        self
     }
 
     fn asks(&self, w: &[&str]) -> bool {
@@ -133,7 +151,8 @@ impl Ranker {
         let w = source_weight(&h.source);
         let w = w + (1.0 - w) * self.spec;
         let mut m = w * (1.0 + POP * (1.0 - self.spec) * n.ln_1p());
-        if self.exact(&h.title) {
+        // a disambiguation page titled just "Mercury" is not the exact answer to "mercury"
+        if self.exact(&h.title) && !self.nav.contains(&h.slug) {
             m *= EXACT;
         }
         let asked = |k: &str| match k {
@@ -144,7 +163,8 @@ impl Ranker {
             "timeline" => self.asks(&["timeline", "glossary", "history"]),
             _ => false,
         };
-        if let Some(k) = nav_kind(&h.title) {
+        let kind = nav_kind(&h.title).or_else(|| self.nav.contains(&h.slug).then_some("disambiguation"));
+        if let Some(k) = kind {
             if !asked(k) {
                 m *= NAV;
             }

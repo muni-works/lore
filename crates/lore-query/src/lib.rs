@@ -282,6 +282,8 @@ pub const HEAD: usize = 30;
 /// Hamming candidates the vector pass rescores for a deep search.
 const DEEP_RESCORE: usize = 1000;
 const CACHE_CAP: usize = 64;
+/// How deep into each list to check article bodies for disambiguation pages.
+const NAV_CHECK: usize = 10;
 const CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(600);
 
 /// A small time-bounded LRU of fused result lists, keyed by normalized query.
@@ -457,7 +459,26 @@ impl Lore {
 
     fn ranker(&self, q: &str, lists: &[&[Hit]]) -> Ranker {
         let slugs = lists.iter().flat_map(|l| l.iter().map(|h| h.slug.as_str()));
-        Ranker::new(q, self.indeg(slugs))
+        let nav = self.disambiguation_pages(lists.iter().flat_map(|l| l.iter().take(NAV_CHECK).map(|h| h.slug.as_str())));
+        Ranker::new(q, self.indeg(slugs)).with_nav(nav)
+    }
+
+    /// Of these slugs, the ones whose opening reads like a disambiguation page.
+    /// Primary-key lookups of the first few hundred bytes; errors count as "no".
+    fn disambiguation_pages<'a>(&self, slugs: impl Iterator<Item = &'a str>) -> HashSet<String> {
+        let slugs: Vec<&str> = slugs.collect();
+        self.with_db(|db| {
+            let mut stmt = db.conn().prepare_cached("SELECT substr(body, 1, 300) FROM articles WHERE slug = ?1")?;
+            let mut out = HashSet::new();
+            for s in slugs {
+                let head: Option<String> = stmt.query_row(params![s], |r| r.get(0)).optional()?;
+                if head.is_some_and(|h| rank::is_disambiguation_text(&h)) {
+                    out.insert(s.to_string());
+                }
+            }
+            Ok(out)
+        })
+        .unwrap_or_default()
     }
 
     /// Attach an `aliases.db` (read-only). Missing or unreadable leaves aliases off.
@@ -811,10 +832,13 @@ impl Lore {
         let cands = self.pin_candidates(q);
         let fts = self.with_db(|db| fts_search_pinned(db, q, deepest, &cands))?;
         let cut = |n: usize| fts.iter().take(n).cloned().collect::<Vec<_>>();
+        // an exact-title match that is really a disambiguation page ("Python may refer
+        // to:") is not pinned; the ranker's NAV prior then lets the real topics through
         let pinned = fts
             .first()
             .filter(|h| cands.contains(&h.slug))
-            .map(|h| h.slug.clone());
+            .map(|h| h.slug.clone())
+            .filter(|p| self.disambiguation_pages(std::iter::once(p.as_str())).is_empty());
         let fts_only = || {
             Ok(depths
                 .iter()

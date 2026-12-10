@@ -473,3 +473,22 @@ fn keyword_form_strips_question_scaffolding() {
     assert_eq!(keyword_form("what is the"), "what is the");
     assert_eq!(keyword_form("black hole"), "black hole");
 }
+
+#[test]
+fn disambiguation_text_detected_by_opening() {
+    use crate::rank::is_disambiguation_text as d;
+    assert!(d("Python may refer to:  Snakes Pythonidae, a family"));
+    assert!(d("Battery most often refers to:  Electric battery, a device"));
+    assert!(d("AI commonly refers to artificial intelligence, which is intelligence demonstrated by machines.  Ai, ai, or AI may also refer to:"));
+    assert!(!d("In economics, inflation is an increase in the average price of goods"));
+    assert!(!d(".uk is the Internet country code top-level domain (ccTLD) for the United Kingdom."));
+}
+
+#[test]
+fn body_disambiguation_gets_nav_prior() {
+    let r = Ranker::new("python", HashMap::new());
+    let d = hit("python", "Python");
+    let base = r.prior(&d);
+    let r = Ranker::new("python", HashMap::new()).with_nav(["python".to_string()].into_iter().collect());
+    assert!(r.prior(&d) < base);
+}
