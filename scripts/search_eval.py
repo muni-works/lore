@@ -54,6 +54,7 @@ def aggregate(rows):
     agg = {"mrr10" if k == "rr10" else k: sum(r[k] for r in rows) / n for k in KEYS}
     agg["n"] = len(rows)
     agg["top1"] = sum(1 for r in rows if r["rank"] == 1) / n
+    agg["errors"] = sum(1 for r in rows if r.get("error"))
     return agg
 
 
@@ -73,11 +74,15 @@ def cmd_run(a):
     extra = dict(kv.split("=", 1) for kv in a.param)
     rows = []
     for g in gold:
-        try:
-            ranked, dt = fetch(a.base, g["q"], extra, a.timeout)
-            err = None
-        except Exception as e:  # keep going, score as a miss
-            ranked, dt, err = [], 0.0, str(e)
+        ranked, dt, err = [], 0.0, None
+        for attempt in range(a.retries + 1):
+            try:
+                ranked, dt = fetch(a.base, g["q"], extra, a.timeout)
+                err = None
+                break
+            except Exception as e:  # retry, then score as a miss
+                err = str(e)
+                time.sleep(1)
         m = metrics(ranked, g["rel"])
         rows.append({"q": g["q"], "cat": g.get("cat"), **m, "top5": ranked[:5],
                      "ms": round(dt * 1000), **({"error": err} if err else {})})
@@ -156,6 +161,7 @@ def main():
     r.add_argument("--param", action="append", default=[], help="extra query param k=v")
     r.add_argument("--vec-dir", help="vec index dir; records vector count in the output")
     r.add_argument("--timeout", type=float, default=30)
+    r.add_argument("--retries", type=int, default=2)
     r.add_argument("--quiet", action="store_true")
     c = sub.add_parser("compare")
     c.add_argument("a")
