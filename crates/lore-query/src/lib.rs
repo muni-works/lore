@@ -264,6 +264,47 @@ pub struct Lore {
     semantic: Option<Semantic>,
     /// Wikilinks recovered from the dump (`lore links-build`), if present.
     links_db: Option<Mutex<rusqlite::Connection>>,
+    /// Recent deep (fused) result lists, so later pages of a search are cheap.
+    search_cache: Mutex<SearchCache>,
+}
+
+/// How deep a paged search goes: candidates per list, and fused results kept.
+pub const DEEP: usize = 200;
+/// Hamming candidates the vector pass rescores for a deep search.
+const DEEP_RESCORE: usize = 1000;
+const CACHE_CAP: usize = 64;
+const CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// A small time-bounded LRU of fused result lists, keyed by normalized query.
+#[derive(Default)]
+struct SearchCache(std::collections::VecDeque<(String, std::time::Instant, Arc<SearchResults>)>);
+
+impl SearchCache {
+    fn get(&mut self, key: &str) -> Option<Arc<SearchResults>> {
+        let now = std::time::Instant::now();
+        self.0.retain(|(_, t, _)| now.duration_since(*t) < CACHE_TTL);
+        let i = self.0.iter().position(|(k, _, _)| k == key)?;
+        let e = self.0.remove(i)?;
+        let r = e.2.clone();
+        self.0.push_back(e);
+        Some(r)
+    }
+    fn put(&mut self, key: String, r: Arc<SearchResults>) {
+        self.0.retain(|(k, _, _)| *k != key);
+        if self.0.len() >= CACHE_CAP {
+            self.0.pop_front();
+        }
+        self.0.push_back((key, std::time::Instant::now(), r));
+    }
+}
+
+/// One page of a deep search.
+#[derive(Clone, Debug)]
+pub struct SearchPage {
+    pub hits: Vec<Hit>,
+    /// Results in the whole fused list (at most [`DEEP`]).
+    pub total: usize,
+    pub semantic: bool,
 }
 
 /// A citation recovered from the dump (`refs` in links.db).
@@ -332,6 +373,7 @@ impl Lore {
             total: total as u64,
             semantic,
             links_db: None,
+            search_cache: Mutex::default(),
         })
     }
 
@@ -493,6 +535,33 @@ impl Lore {
     /// hits by reciprocal rank fusion. Falls back to FTS alone if semantic is
     /// off or the embeddings server is unreachable.
     pub fn search(&self, q: &str, limit: usize) -> Result<SearchResults> {
+        self.search_with(q, limit, 400)
+    }
+
+    /// `limit` results of a search starting at `offset`, cut from one deep fused
+    /// list ([`DEEP`] per list) that is cached for a while, so paging is cheap.
+    pub fn search_page(&self, q: &str, offset: usize, limit: usize) -> Result<SearchPage> {
+        let key = q.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+        let cached = self.search_cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key);
+        let all = match cached {
+            Some(r) => r,
+            None => {
+                let r = Arc::new(self.search_with(q, DEEP, DEEP_RESCORE)?);
+                // an FTS-only fallback (embeddings down) is not kept, so the next try can fuse
+                if r.semantic || self.semantic.is_none() {
+                    self.search_cache.lock().unwrap_or_else(|e| e.into_inner()).put(key, r.clone());
+                }
+                r
+            }
+        };
+        Ok(SearchPage {
+            hits: all.hits.iter().skip(offset).take(limit).cloned().collect(),
+            total: all.hits.len(),
+            semantic: all.semantic,
+        })
+    }
+
+    fn search_with(&self, q: &str, limit: usize, rescore: usize) -> Result<SearchResults> {
         let fts = self.with_db(|db| fts_search(db, q, limit))?;
         let fts_only = |fts| Ok(SearchResults { hits: fts, semantic: false });
         let Some(sem) = &self.semantic else {
@@ -508,7 +577,7 @@ impl Lore {
                 return fts_only(fts);
             }
         };
-        let ids: Vec<u32> = index.search(&qv, limit, 400).into_iter().map(|(id, _)| id).collect();
+        let ids: Vec<u32> = index.search(&qv, limit, rescore.max(limit)).into_iter().map(|(id, _)| id).collect();
         let vec_hits = self.with_db(|db| hits_by_rowid(db, &ids))?;
         let pinned = fts
             .first()

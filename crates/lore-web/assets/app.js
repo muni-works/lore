@@ -848,6 +848,28 @@
     return { draw };
   };
 
+  // ---- search results: "more results" appends the next page in place ----
+  // Without the script the link is a plain ?page=N address.
+  document.addEventListener("click", async (e) => {
+    const a = e.target.closest?.(".more-link");
+    if (!a || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+    const list = $(".results .hits");
+    if (!list) return;
+    e.preventDefault();
+    if (a.dataset.busy === "1") return;
+    a.dataset.busy = "1"; a.textContent = "loading…";
+    try {
+      const doc = new DOMParser().parseFromString(await (await fetch(a.href)).text(), "text/html");
+      const added = $$(".results .hits > .hit", doc);
+      list.append(...added.map((li) => document.importNode(li, true)));
+      const next = $(".more-link", doc), meta = $(".results .meta"), nmeta = $(".results .meta", doc);
+      if (meta && nmeta) meta.textContent = `1–${list.children.length} of ${nmeta.textContent.replace(/^.*? of /, "")}`;
+      if (next) { a.href = next.href; a.dataset.page = next.dataset.page; a.textContent = "more results"; a.dataset.busy = ""; }
+      else a.closest(".more").hidden = true;
+      $("#atlas")?.dispatchEvent(new Event("hits-added"));
+    } catch { location.href = a.href; }
+  });
+
   // ---- the atlas on each page ----
   const atlasData = (root) => { try { return JSON.parse($("script.atlas-data", root)?.textContent || "{}"); } catch { return {}; } };
   const dotsOf = (list) => (list || []).map(([x, y, z, title, slug, cos]) => ({ p: [x, y, z], title, href: slug ? "/article/" + encodeURIComponent(slug) : "", cos }));
@@ -855,19 +877,26 @@
     const mode = root.dataset.mode || "landing";
     if (mode === "landing") { await createAtlas(root); return; }
     if (mode === "search") {
-      const rows = $$(".hit[data-pos]");
+      let rows = $$(".hit[data-pos]");
       if (!rows.length) return;
-      const hits = rows.map((row) => ({ p: row.dataset.pos.split(",").map(Number), href: $("a", row).href, title: $(".hit-title", row)?.textContent || "" }));
       const light = (k) => rows.forEach((r, j) => r.classList.toggle("lit", j === k));
       const api = await createAtlas(root, { mode, compact: true, onHover: light });
       if (!api) return;
       root.parentElement.classList.add("with-map");
-      api.setHits(hits); api.setNeighbours(dotsOf(atlasData(root).near)); api.fit();
-      rows.forEach((row, k) => {
-        row.addEventListener("mouseenter", () => api.focus(k));
-        row.addEventListener("mouseleave", () => api.focus(-1));
-        row.addEventListener("focusin", () => api.focus(k));
-      });
+      // rows (from the first page, or appended by "load more") become hits on the map
+      const sync = () => {
+        rows = $$(".hit[data-pos]");
+        api.setHits(rows.map((row) => ({ p: row.dataset.pos.split(",").map(Number), href: $("a", row).href, title: $(".hit-title", row)?.textContent || "" })));
+        rows.forEach((row) => {
+          if (row.dataset.wired) return;
+          row.dataset.wired = "1";
+          row.addEventListener("mouseenter", () => api.focus(rows.indexOf(row)));
+          row.addEventListener("mouseleave", () => api.focus(-1));
+          row.addEventListener("focusin", () => api.focus(rows.indexOf(row)));
+        });
+      };
+      sync(); api.setNeighbours(dotsOf(atlasData(root).near)); api.fit();
+      root.addEventListener("hits-added", sync);
       return;
     }
     if (mode === "article") {
