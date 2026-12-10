@@ -501,7 +501,7 @@ pub struct LinkStats {
     pub sources_matched: u64,
     /// Of those, matched by slug because the stored title differs (re-cased).
     pub sources_by_slug: u64,
-    /// Pages whose slug is in lore but that the importer's filters would have skipped.
+    /// Pages whose slug is in lore but too short to have been imported.
     pub sources_rejected: u64,
     /// Lore wikipedia titles never seen as a non-redirect dump page.
     pub sources_missing: u64,
@@ -588,7 +588,7 @@ pub fn build_links(
     let mut redirects: HashMap<String, String> = HashMap::new();
     // Match sources by slug, not title: many stored titles were re-cased after
     // import, but slugs never changed. Claim rule mirrors the importer: the
-    // first page whose slug is free wins, if it would have passed its filters.
+    // first page whose slug is free wins, if its body clears the 200-byte floor.
     let slugs: HashSet<&str> = titles.values().map(String::as_str).collect();
     let mut claimed: HashMap<String, String> = HashMap::new(); // dump title -> slug
     let mut claimed_slugs: HashSet<String> = HashSet::new();
@@ -672,8 +672,11 @@ pub fn build_links(
                             } else if want_text {
                                 let slug = page_slug.clone();
                                 let exact = titles.get(&title) == Some(&slug);
-                                let passes = exact || (crate::wikipedia::is_stem_article(&title, &text)
-                                    && crate::clean::clean_text(&crate::wikipedia::strip_wikitext(&text)).len() >= 200);
+                                // The import that actually ran kept non-STEM pages too (its
+                                // stripper also differs from the one in git), so only the
+                                // body-length floor is applied to slug-only matches.
+                                let passes = exact
+                                    || crate::clean::clean_text(&crate::wikipedia::strip_wikitext(&text)).len() >= 200;
                                 if !passes {
                                     st.sources_rejected += 1;
                                     continue;

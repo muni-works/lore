@@ -201,7 +201,7 @@ fn sections_tolerate_rule_lines() {
 
 #[test]
 fn recased_titles_match_by_slug_with_importer_rules() {
-    let filler = "Physics of engines and heat transfer. ".repeat(10);
+    let filler = "Engines and the transfer of heat between bodies. ".repeat(10);
     let dump = format!(r#"<mediawiki>
 <page><title>Heat Engine (thermo)</title><ns>0</ns><revision><text>short page with the same slug</text></revision></page>
 <page><title>Heat engine (thermo)</title><ns>0</ns><revision><text>{filler} See [[Carnot Cycle]].</text></revision></page>
@@ -220,7 +220,7 @@ fn recased_titles_match_by_slug_with_importer_rules() {
     std::fs::create_dir_all(&dir).unwrap();
     let out = dir.join("links.db");
     let st = build_links(dump.as_bytes(), &titles, &out, None).unwrap();
-    // The short page fails the importer's filters, so the real one claims the slug.
+    // The short page is under the importer's length floor, so the real one claims the slug.
     assert_eq!(st.sources_rejected, 1);
     assert_eq!((st.sources_matched, st.sources_by_slug), (2, 2));
     let c = Connection::open(out.with_extension("db.tmp")).unwrap();
