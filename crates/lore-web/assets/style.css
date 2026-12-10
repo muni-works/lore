@@ -104,34 +104,29 @@ h1, h2, h3, h4 { font-family: var(--sans); font-weight: 600; letter-spacing: -0.
 .demo-text { display: block; font: 17.5px/1.72 var(--serif); color: var(--mu); }
 .demo-head, .demo-text { transition: opacity .15s linear; }
 .demo.fading .demo-head, .demo.fading .demo-text { opacity: 0; }
-/* landing with an atlas: centred statement, then the corpus as a cloud of square points,
-   edge to edge. one amber marker; nothing else is coloured */
-.home-atlas { padding: 44px 0 56px; text-align: center; }
-.home-atlas .display { font-size: 52px; padding: 0 24px; }
-.atlas { position: relative; width: 100%; height: min(74vh, 820px); min-height: 400px; margin-top: 8px; overflow: hidden; cursor: grab; touch-action: pan-y; text-align: left; user-select: none; -webkit-user-select: none; }
+/* landing with an atlas: the corpus as a cloud of square points filling the screen under the
+   bar, edge to edge, coloured by region; the statement floats over its top, the footnote its foot */
+.home-atlas { position: relative; padding: 0; text-align: center; }
+.home-atlas .display { position: absolute; z-index: 2; top: 40px; left: 0; right: 0; margin: 0; font-size: 52px; padding: 0 24px; pointer-events: none; text-shadow: 0 0 18px var(--bg), 0 0 6px var(--bg); }
+.atlas { position: relative; width: 100%; height: calc(100svh - var(--top-h, 61px)); min-height: 420px; overflow: hidden; cursor: grab; touch-action: none; text-align: left; user-select: none; -webkit-user-select: none; }
 .atlas.turning { cursor: grabbing; }
+.atlas.panning { cursor: move; }
 .atlas canvas { display: block; width: 100%; height: 100%; }
 .atlas-label, .atlas-flame, .atlas-tag { position: absolute; left: 0; top: 0; will-change: transform; }
 .atlas-label { font: 11.5px var(--mono); color: var(--mu); background: var(--bg); padding: 0 5px; white-space: nowrap; cursor: zoom-in; }
 .atlas-label:hover { color: var(--fg); }
-.atlas.by-region .atlas-label::before, .atlas-legend span::before { content: ""; display: inline-block; width: 7px; height: 7px; margin-right: 6px; background: var(--sw); vertical-align: 0; }
-.atlas.zoomed { cursor: move; }
+.atlas-label::before { content: ""; display: inline-block; width: 7px; height: 7px; margin-right: 6px; background: var(--sw); vertical-align: 0; }
 .atlas.zoomed .atlas-label.minor { display: inline; }
-/* colour switch and source legend, bottom left; zoom, bottom right */
-.atlas-bar, .atlas-zoom { position: absolute; bottom: 10px; display: flex; gap: 6px; align-items: center; font: 12px var(--mono); color: var(--mu); }
-.atlas-bar { left: 24px; flex-direction: column; align-items: flex-start; gap: 6px; }
-.atlas-modes, .atlas-legend { display: flex; flex-wrap: wrap; gap: 4px 12px; align-items: center; }
-.atlas-zoom { right: 24px; }
-.atlas-bar button, .atlas-zoom button { font: inherit; color: var(--mu); background: var(--bg); border: 1px solid var(--bm); padding: 2px 8px; cursor: pointer; }
-.atlas-bar button { border: 0; padding: 2px 0; background: none; }
-.atlas-bar button[aria-pressed="true"] { color: var(--fg); text-decoration: underline; text-decoration-color: var(--bd); text-underline-offset: 3px; }
-.atlas-bar button:hover, .atlas-zoom button:hover { color: var(--fg); }
-.atlas-zoom button { min-width: 28px; }
-.atlas-bar button:focus-visible, .atlas-zoom button:focus-visible, .atlas-label:focus-visible { outline: 2px solid var(--ac); outline-offset: 2px; }
+/* zoom, bottom right, above the footnote */
+.atlas-zoom { position: absolute; right: 24px; bottom: 44px; display: flex; gap: 6px; align-items: center; font: 12px var(--mono); color: var(--mu); }
+.atlas-zoom button { font: inherit; color: var(--mu); background: var(--bg); border: 1px solid var(--bm); padding: 2px 8px; cursor: pointer; min-width: 28px; }
+.atlas-zoom button:hover { color: var(--fg); }
+.atlas-zoom button:focus-visible, .atlas-label:focus-visible { outline: 2px solid var(--ac); outline-offset: 2px; }
 .atlas-flame { width: 9px; height: 9px; background: var(--ac); pointer-events: none; }
 .atlas-tag { font: 12px var(--mono); background: var(--fg); color: var(--bg); padding: 1px 7px; white-space: nowrap; text-decoration: none; cursor: pointer; }
-.atlas-foot { display: flex; justify-content: space-between; gap: 6px 24px; flex-wrap: wrap; max-width: 1180px; margin: 16px auto 0; padding: 0 24px; font: 12.5px var(--mono); color: var(--mu); text-align: left; }
-.atlas-foot a { margin-left: 10px; color: var(--fg); text-decoration: underline; text-decoration-color: var(--bd); text-underline-offset: 3px; }
+.atlas-foot { position: absolute; z-index: 2; left: 0; right: 0; bottom: 14px; display: flex; justify-content: space-between; gap: 6px 24px; flex-wrap: wrap; margin: 0; padding: 0 24px; font: 12.5px var(--mono); color: var(--mu); text-align: left; pointer-events: none; }
+.atlas-foot span { background: var(--bg); padding: 1px 6px; margin: 0 -6px; }
+.atlas-foot a { margin-left: 10px; color: var(--fg); text-decoration: underline; text-decoration-color: var(--bd); text-underline-offset: 3px; pointer-events: auto; }
 .atlas-foot a:hover { text-decoration-color: var(--fg); }
 /* what a point stands for, shown before the click */
 .atlas-peek { position: absolute; left: 0; top: 0; width: 280px; max-width: calc(100% - 24px); padding: 10px 12px 11px; background: var(--sf); border: 1px solid var(--bd); color: var(--fg); text-align: left; text-decoration: none; pointer-events: none; }
@@ -208,12 +203,10 @@ h1, h2, h3, h4 { font-family: var(--sans); font-weight: 600; letter-spacing: -0.
   .rail { display: none; }
 }
 @media (max-width: 600px) {
-  .home-atlas { padding-top: 28px; }
-  .home-atlas .display { font-size: 38px; padding: 0 16px; }
-  .atlas { height: 62vh; }
+  .home-atlas .display { top: 24px; font-size: 34px; padding: 0 16px; }
   .atlas-label { font-size: 10px; padding: 0 3px; }
   .atlas-label.minor { display: none; }
-  .atlas-bar { left: 16px; } .atlas-zoom { right: 16px; }
+  .atlas-zoom { right: 16px; bottom: 64px; } .atlas-foot { padding: 0 16px; }
   html { scroll-padding-top: 64px; }
   .top-in { padding: 9px 14px; gap: 10px; }
   .wm { font-size: 20px; }

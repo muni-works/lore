@@ -465,6 +465,20 @@ impl Lore {
         Ok(index.search(&qv, k, 400).into_iter().map(|(id, _)| id).collect())
     }
 
+    /// Rowids of the articles nearest an article already in the vector store, best
+    /// first, itself left out. Empty when it has no vector yet.
+    pub fn neighbours_of(&self, rowid: u32, k: usize) -> Vec<u32> {
+        let Some(sem) = &self.semantic else { return vec![] };
+        let Some(index) = sem.current() else { return vec![] };
+        let Some(i) = index.position(rowid) else { return vec![] };
+        let mut v = index.vector(i);
+        let n = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+        if n > 0.0 {
+            v.iter_mut().for_each(|x| *x /= n);
+        }
+        index.search(&v, k + 1, 400).into_iter().map(|(id, _)| id).filter(|&id| id != rowid).take(k).collect()
+    }
+
     /// A random article slug, preferring ones with some substance.
     pub fn random(&self) -> Result<Option<String>> {
         let max = self.total;

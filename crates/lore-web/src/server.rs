@@ -739,6 +739,8 @@ struct Peek {
     title: String,
     source: String,
     lead: String,
+    /// where its nearest articles in meaning sit on the map, nearest first
+    near: Vec<[f32; 3]>,
 }
 
 /// What a point on the map stands for, for the preview shown before a click.
@@ -759,6 +761,10 @@ async fn atlas_peek_handler(State(state): State<Arc<AppState>>, Query(q): Query<
             lead: crate::home::lead(&a.body, 170),
             source: source_label(&source_str(&a.source)).to_lowercase(),
             slug: a.slug,
+            near: match &s.atlas {
+                Some(atlas) => s.neighbours_of(q.id, 24).into_iter().filter_map(|id| atlas.position(id)).take(12).collect(),
+                None => vec![],
+            },
         }))
     })
     .await;
