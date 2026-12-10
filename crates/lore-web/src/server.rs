@@ -94,6 +94,9 @@ impl Hit {
     }
 }
 
+/// Search hits that get a lead-image thumbnail.
+const THUMBS: usize = 6;
+
 /// Results per search page.
 const PER_PAGE: usize = 30;
 
@@ -146,6 +149,7 @@ pub async fn serve(db_path: String, port: u16) -> Result<()> {
         .route("/api/atlas/titles", get(atlas_titles_handler))
         .route("/api/atlas/locate", get(atlas_locate_handler))
         .route("/api/atlas/peek", get(atlas_peek_handler))
+        .route("/api/peek/{slug}", get(link_peek_handler))
         .route("/atlas/open", get(atlas_open_handler))
         .route("/healthz", get(|| async { "ok" }))
         .route("/static/style.css", get(|| async { asset(CSS, "text/css; charset=utf-8") }))
@@ -303,10 +307,74 @@ fn promote_bare_headings(body: &str) -> String {
 }
 
 /// Render markdown, assigning ids to h2/h3 and returning the TOC entries.
-fn render_body(md: &str) -> (String, Vec<(u8, String, String)>) {
+/// Wikipedia-style inline links: the first occurrence of each target in body text
+/// becomes a link, longest anchor first, whole words only.
+struct Linker {
+    ac: aho_corasick::AhoCorasick,
+    /// destination slug per pattern
+    dst: Vec<String>,
+    done: std::collections::HashSet<String>,
+}
+
+impl Linker {
+    /// `links` are `(anchor, dst)`; `None` when there is nothing to link.
+    fn new(links: &[(String, String)]) -> Option<Self> {
+        let mut seen = std::collections::HashSet::new();
+        let (mut pats, mut dst) = (vec![], vec![]);
+        for (a, d) in links {
+            let a = a.trim();
+            if a.chars().count() < 2 || !seen.insert(a) {
+                continue;
+            }
+            pats.push(a);
+            dst.push(d.clone());
+        }
+        if pats.is_empty() {
+            return None;
+        }
+        let ac = aho_corasick::AhoCorasick::builder()
+            .match_kind(aho_corasick::MatchKind::LeftmostLongest)
+            .build(&pats)
+            .ok()?;
+        Some(Linker { ac, dst, done: Default::default() })
+    }
+
+    fn link<'a>(&mut self, text: &str, out: &mut Vec<pulldown_cmark::Event<'a>>) {
+        use pulldown_cmark::Event;
+        let word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
+        let mut at = 0;
+        for m in self.ac.find_iter(text) {
+            let d = &self.dst[m.pattern().as_usize()];
+            if self.done.contains(d)
+                || word(text[..m.start()].chars().next_back())
+                || word(text[m.end()..].chars().next())
+            {
+                continue;
+            }
+            self.done.insert(d.clone());
+            if m.start() > at {
+                out.push(Event::Text(text[at..m.start()].to_string().into()));
+            }
+            out.push(Event::Html(format!(r#"<a class="wl" href="/article/{}">"#, esc(d)).into()));
+            out.push(Event::Text(text[m.start()..m.end()].to_string().into()));
+            out.push(Event::Html("</a>".into()));
+            at = m.end();
+        }
+        if at < text.len() {
+            out.push(Event::Text(text[at..].to_string().into()));
+        }
+    }
+}
+
+/// Render a body to HTML plus its contents list. `links` (anchor, dst) are linked inline
+/// where their anchor text first appears; pass `&[]` for none.
+fn render_body(md: &str, links: &[(String, String)]) -> (String, Vec<(u8, String, String)>) {
     use pulldown_cmark::{html, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 
     let events: Vec<Event> = Parser::new_ext(md, Options::all()).collect();
+    let mut linker = Linker::new(links);
+    // inside a link, image (alt text) or code block: leave the text alone
+    let mut skip = 0u32;
     let mut toc = Vec::new();
     let mut out: Vec<Event> = Vec::with_capacity(events.len());
     let mut used = std::collections::HashSet::new();
@@ -355,6 +423,25 @@ fn render_body(md: &str) -> (String, Vec<(u8, String, String)>) {
             out.push(Event::Html(format!("</h{lvl}>\n").into()));
             i = j + 1;
             continue;
+        }
+        // body text, merged across the parser's splits so an anchor can span them
+        if let (Event::Text(_), Some(l)) = (&events[i], linker.as_mut()) {
+            let mut text = String::new();
+            while let Some(Event::Text(t)) = events.get(i) {
+                text.push_str(t);
+                i += 1;
+            }
+            if skip > 0 {
+                out.push(Event::Text(text.into()));
+            } else {
+                l.link(&text, &mut out);
+            }
+            continue;
+        }
+        match &events[i] {
+            Event::Start(Tag::Link { .. } | Tag::Image { .. } | Tag::CodeBlock(_)) => skip += 1,
+            Event::End(TagEnd::Link | TagEnd::Image | TagEnd::CodeBlock) => skip = skip.saturating_sub(1),
+            _ => {}
         }
         // never pass raw HTML from corpus through
         match &events[i] {
@@ -486,7 +573,251 @@ fn article_map(s: &AppState, base: &str, title: &str) -> Result<String> {
     ))
 }
 
-fn render_article(v: &ArticleView, total: u64, map: &str) -> Html<String> {
+/// Why a related article is related, as the row says it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Why {
+    Mutual,
+    LinksHere,
+    LinkedFrom,
+    Meaning,
+}
+
+impl Why {
+    fn label(self) -> &'static str {
+        match self {
+            Why::Mutual => "link ↔",
+            Why::LinksHere => "← link",
+            Why::LinkedFrom => "link →",
+            Why::Meaning => "meaning",
+        }
+    }
+}
+
+/// Everything around an article from links.db, rank.db and the vectors. All optional:
+/// an article renders without any of it.
+#[derive(Default)]
+struct Extras {
+    /// Inline links `(anchor, dst)`, only targets that are stored; empty off the original text.
+    links: Vec<(String, String)>,
+    /// Lead image file name on Wikimedia.
+    image: Option<String>,
+    /// `(slug, title, why)`, best first.
+    related: Vec<(String, String, Why)>,
+    /// Top articles linking here by their own in-degree: `(slug, title)`.
+    linked_from: Vec<(String, String)>,
+    /// How many articles link here.
+    linked_total: usize,
+    categories: Vec<String>,
+    refs: Vec<lore_query::Citation>,
+}
+
+/// Outgoing links considered for Related and checked for existence.
+const LINKS_SCAN: usize = 1500;
+/// Backlinks sampled to pick the "Linked from" chips (hub pages have 100k+).
+const BACKLINK_SCAN: usize = 400;
+
+fn article_extras(s: &AppState, v: &ArticleView) -> Result<Extras> {
+    let base = v.base.as_str();
+    let mut x = Extras::default();
+    let wiki = source_str(&v.article.source) == "wikipedia";
+    let versions: std::collections::HashSet<&str> =
+        v.levels.iter().map(|(_, sl)| sl.as_str()).chain([base, v.article.slug.as_str()]).collect();
+
+    let (outs, sample) = if wiki && s.links_enabled() {
+        x.image = s.page_meta(base)?.and_then(|m| m.image).map(|i| {
+            i.trim_start_matches("File:").trim_start_matches("Image:").trim().to_string()
+        }).filter(|i| !i.is_empty());
+        x.categories = s.categories(base)?;
+        x.refs = s.refs(base)?;
+        let mut links = s.links(base)?;
+        links.truncate(LINKS_SCAN);
+        (links, s.backlink_sample(base, BACKLINK_SCAN)?)
+    } else {
+        (vec![], vec![])
+    };
+
+    // one batched lookup for every slug we may show
+    let mut want: Vec<String> = outs.iter().map(|(_, d)| d.clone()).collect();
+    want.extend(sample.iter().cloned());
+    want.sort();
+    want.dedup();
+    let known = s.titles(&want)?;
+
+    let indeg = s.indeg(sample.iter().map(String::as_str).chain([base]));
+    x.linked_total = indeg.get(base).map(|n| *n as usize).unwrap_or(sample.len());
+    let mut backs: Vec<&String> = sample.iter().filter(|sl| known.contains_key(*sl) && !versions.contains(sl.as_str())).collect();
+    backs.sort_by_key(|sl| std::cmp::Reverse(indeg.get(*sl).copied().unwrap_or(0)));
+    x.linked_from = backs.iter().take(10).map(|sl| ((*sl).clone(), known[*sl].1.clone())).collect();
+
+    if v.current == Level::Original {
+        // the article's own name links nowhere else, even where a later sentence used it so
+        let me_t = clean_title(&v.display_title).to_lowercase();
+        x.links = outs
+            .iter()
+            .filter(|(a, d)| !versions.contains(d.as_str()) && known.contains_key(d) && a.trim().to_lowercase() != me_t)
+            .cloned()
+            .collect();
+    }
+
+    // Related: semantic neighbours and link relations in one ranked list
+    let me = match known.get(base) {
+        Some((id, _)) => Some(*id),
+        None => rowid_of(s, base)?,
+    };
+    let mut cand: Vec<(String, String, u32)> = vec![];
+    let mut seen = std::collections::HashSet::new();
+    if let Some(id) = me {
+        let near = s.neighbours_of(id, 30);
+        let rows = s.with_db(|db| {
+            let mut st = db.conn().prepare_cached("SELECT slug, title FROM articles WHERE rowid = ?1")?;
+            let mut out = vec![];
+            for r in near {
+                let row: Option<(String, String)> =
+                    rusqlite::OptionalExtension::optional(st.query_row([r], |x| Ok((x.get(0)?, x.get(1)?))))?;
+                if let Some((sl, t)) = row {
+                    out.push((sl, t, r));
+                }
+            }
+            Ok(out)
+        })?;
+        cand.extend(rows);
+    }
+    let outset: std::collections::HashSet<&str> = outs.iter().take(150).map(|(_, d)| d.as_str()).collect();
+    for (_, d) in outs.iter().take(150) {
+        if let Some((id, t)) = known.get(d) {
+            cand.push((d.clone(), t.clone(), *id));
+        }
+    }
+    for sl in backs.iter().take(20) {
+        let (id, t) = &known[*sl];
+        cand.push(((*sl).clone(), t.clone(), *id));
+    }
+    cand.retain(|(sl, t, _)| !t.is_empty() && !versions.contains(sl.as_str()) && seen.insert(sl.clone()));
+    let inset = if wiki && s.links_enabled() {
+        s.which_link_to(base, &cand.iter().map(|c| c.0.clone()).collect::<Vec<_>>())?
+    } else {
+        Default::default()
+    };
+    let mut scored: Vec<(f32, String, String, Why)> = cand
+        .into_iter()
+        .map(|(sl, t, r)| {
+            let (o, i) = (outset.contains(sl.as_str()), inset.contains(&sl));
+            let cos = me.and_then(|id| s.cosine(id, r)).unwrap_or(0.0);
+            let score = cos + if o { 0.12 } else { 0.0 } + if i { 0.12 } else { 0.0 } + if o && i { 0.06 } else { 0.0 };
+            let why = match (o, i) {
+                (true, true) => Why::Mutual,
+                (false, true) => Why::LinksHere,
+                (true, false) => Why::LinkedFrom,
+                _ => Why::Meaning,
+            };
+            (score, sl, t, why)
+        })
+        .collect();
+    scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+    x.related = scored.into_iter().take(8).map(|(_, sl, t, w)| (sl, t, w)).collect();
+    Ok(x)
+}
+
+/// A Wikimedia file name as a URL path segment: spaces as `_`, the rest percent-encoded.
+fn file_path_encode(name: &str) -> String {
+    name.replace(' ', "_")
+        .bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'(' | b')' | b',' => (b as char).to_string(),
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
+/// A hotlinked Wikimedia thumbnail `width` px wide (works for Commons and enwiki-local files).
+fn wm_thumb(name: &str, width: u32) -> String {
+    format!("https://en.wikipedia.org/wiki/Special:FilePath/{}?width={width}", file_path_encode(name))
+}
+
+fn lead_image(name: &str) -> String {
+    let file = file_path_encode(name);
+    format!(
+        r#"<figure class="lead-img"><img src="{a}" srcset="{b} 2x" alt="" width="330" loading="lazy" decoding="async" referrerpolicy="no-referrer" onerror="this.closest('figure').remove()"><figcaption><a href="https://en.wikipedia.org/wiki/File:{file}" target="_blank" rel="noopener noreferrer">image: Wikimedia ↗</a></figcaption></figure>"#,
+        a = esc(&wm_thumb(name, 330)),
+        b = esc(&wm_thumb(name, 660)),
+    )
+}
+
+/// Related, Linked from and Categories: in the rail on wide screens, after the article on narrow.
+fn render_panels(x: &Extras) -> String {
+    let mut out = String::new();
+    if !x.related.is_empty() {
+        let rows: String = x
+            .related
+            .iter()
+            .map(|(sl, t, w)| {
+                format!(
+                    r#"<li><a href="/article/{}" class="wl-rel">{}</a><span class="why why-{}">{}</span></li>"#,
+                    esc(sl),
+                    esc(clean_title(t)),
+                    match w { Why::Mutual => "mutual", Why::LinksHere => "in", Why::LinkedFrom => "out", Why::Meaning => "meaning" },
+                    w.label()
+                )
+            })
+            .collect();
+        out.push_str(&format!(r#"<section class="panel related"><h2 class="panel-h">Related</h2><ul>{rows}</ul></section>"#));
+    }
+    if !x.linked_from.is_empty() {
+        let chips: String = x
+            .linked_from
+            .iter()
+            .map(|(sl, t)| format!(r#"<a class="chip" href="/article/{}">{}</a>"#, esc(sl), esc(clean_title(t))))
+            .collect();
+        let more = x.linked_total.saturating_sub(x.linked_from.len());
+        let more = if more > 0 { format!(r#"<span class="chip more">+{} more</span>"#, fmt_count(more as u64)) } else { String::new() };
+        out.push_str(&format!(
+            r#"<section class="panel"><h2 class="panel-h">Linked from · {}</h2><div class="chips">{chips}{more}</div></section>"#,
+            fmt_count(x.linked_total as u64)
+        ));
+    }
+    if !x.categories.is_empty() {
+        let chips: String = x
+            .categories
+            .iter()
+            .take(16)
+            .map(|c| format!(r#"<a class="chip" href="/search?q={}">{}</a>"#, url_encode(c), esc(c)))
+            .collect();
+        out.push_str(&format!(r#"<section class="panel"><h2 class="panel-h">Categories</h2><div class="chips">{chips}</div></section>"#));
+    }
+    out
+}
+
+/// The page's citations, numbered; the first few open, the rest folded.
+fn render_sources(refs: &[lore_query::Citation]) -> String {
+    if refs.is_empty() {
+        return String::new();
+    }
+    let item = |c: &lore_query::Citation| {
+        let url = c
+            .url
+            .as_deref()
+            .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
+            .map(|u| format!(r#" <a class="src-url" href="{}" target="_blank" rel="noopener noreferrer nofollow">{} ↗</a>"#, esc(u), esc(domain_of(u))))
+            .unwrap_or_default();
+        format!("<li>{}{url}</li>", esc(&c.text))
+    };
+    let head: String = refs.iter().take(8).map(item).collect();
+    let rest = if refs.len() > 8 {
+        let tail: String = refs[8..].iter().map(item).collect();
+        format!(r#"<details><summary>{} more</summary><ol start="9">{tail}</ol></details>"#, refs.len() - 8)
+    } else {
+        String::new()
+    };
+    format!(r#"<section class="sources"><h2 class="panel-h">Sources · {}</h2><ol>{head}</ol>{rest}</section>"#, refs.len())
+}
+
+fn domain_of(u: &str) -> &str {
+    let rest = u.split_once("://").map_or(u, |(_, r)| r);
+    let host = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    host.strip_prefix("www.").unwrap_or(host)
+}
+
+fn render_article(v: &ArticleView, total: u64, map: &str, x: &Extras) -> Html<String> {
     let a = &v.article;
     let source = source_str(&a.source);
 
@@ -529,7 +860,7 @@ fn render_article(v: &ArticleView, total: u64, map: &str) -> Html<String> {
     } else {
         a.body.clone()
     };
-    let (body_html, toc) = render_body(&md);
+    let (body_html, toc) = render_body(&md, &x.links);
 
     let rail = if toc.len() >= 2 {
         let items: String = toc
@@ -541,12 +872,21 @@ fn render_article(v: &ArticleView, total: u64, map: &str) -> Html<String> {
                 )
             })
             .collect();
-        format!(r#"<nav class="rail" aria-label="On this page"><ol>{items}</ol></nav>"#)
+        format!(r#"<nav class="rail" aria-label="On this page"><h2 class="panel-h">On this page</h2><ol>{items}</ol></nav>"#)
     } else {
         String::new()
     };
+    let panels = render_panels(x);
+    let side = if rail.is_empty() && panels.is_empty() {
+        String::new()
+    } else {
+        format!(r#"<aside class="side">{rail}{panels}</aside>"#)
+    };
+    let figure = x.image.as_deref().map(lead_image).unwrap_or_default();
+    let sources = render_sources(&x.refs);
 
-    let see_also = if v.related.items.is_empty() {
+    // the blended Related list replaces the plain one when there is one
+    let see_also = if v.related.items.is_empty() || !x.related.is_empty() {
         String::new()
     } else {
         let items: String = v
@@ -570,13 +910,14 @@ fn render_article(v: &ArticleView, total: u64, map: &str) -> Html<String> {
 <article class="article">
 <h1 class="display">{title}</h1>
 <div class="byline">{switcher}<p class="meta">{prov}</p></div>
-<div class="prose">{body_html}</div>
+{figure}<div class="prose">{body_html}</div>
+{sources}
 {see_also}
 {map}
 </article>
-{rail}
+{side}
 </main>"#,
-        norail = if rail.is_empty() { " no-rail" } else { "" },
+        norail = if side.is_empty() { " no-rail" } else { "" },
         title = esc(&v.display_title),
     );
     page(&format!("{} — lore", v.display_title), total, "", false, &main)
@@ -608,6 +949,7 @@ fn render_results(
     hits: &[Hit],
     levels: &[usize],
     pos: &[Option<[f32; 3]>],
+    thumbs: &[Option<String>],
     near: &[[f32; 3]],
     built: Option<u64>,
     total: u64,
@@ -630,7 +972,8 @@ fn render_results(
             .iter()
             .zip(levels)
             .zip(pos)
-            .map(|((h, n), p)| {
+            .enumerate()
+            .map(|(i, ((h, n), p))| {
                 let mut meta = format!(r#"<span class="chip">{}</span>"#, esc(&source_label(&h.source).to_lowercase()));
                 if *n > 1 {
                     meta.push_str(&format!("<span>{n} levels</span>"));
@@ -640,10 +983,14 @@ fn render_results(
                 }
                 let at = p.map_or(String::new(), |[x, y, z]| format!(r#" data-pos="{x:.4},{y:.4},{z:.4}""#));
                 format!(
-                    r#"<li class="hit"{at}><a href="/article/{slug}"><span class="hit-title">{title}</span><span class="hit-snip">{snip}</span><span class="hit-meta">{meta}</span></a></li>"#,
+                    r#"<li class="hit"{at}><a href="/article/{slug}">{thumb}<span class="hit-title">{title}</span><span class="hit-snip">{snip}</span><span class="hit-meta">{meta}</span></a></li>"#,
                     slug = esc(&h.slug),
                     title = esc(clean_title(&h.title)),
                     snip = h.snippet,
+                    thumb = thumbs.get(i).cloned().flatten().map_or(String::new(), |u| format!(
+                        r#"<img class="hit-thumb" src="{}" alt="" width="56" height="56" loading="lazy" decoding="async" referrerpolicy="no-referrer" onerror="this.remove()">"#,
+                        esc(&u)
+                    )),
                 )
             })
             .collect();
@@ -921,6 +1268,56 @@ async fn atlas_peek_handler(State(state): State<Arc<AppState>>, Query(q): Query<
     }
 }
 
+#[derive(Serialize)]
+struct LinkPeek {
+    slug: String,
+    title: String,
+    source: String,
+    lead: String,
+    /// how many articles link here, when rank.db knows
+    indeg: Option<u32>,
+    /// a small lead-image thumbnail URL
+    image: Option<String>,
+}
+
+/// What an inline link points at, for the hover card / tap sheet. Reads only the head of
+/// the body, so it stays cheap for long articles.
+async fn link_peek_handler(State(state): State<Arc<AppState>>, Path(slug): Path<String>) -> Response {
+    let peek = blocking(&state, move |s| {
+        let row: Option<(String, String, String, String)> = s.with_db(|db| {
+            Ok(rusqlite::OptionalExtension::optional(db.conn().query_row(
+                "SELECT slug, title, source, substr(body, 1, 2000) FROM articles WHERE slug = ?1",
+                [&slug],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            ))?)
+        })?;
+        let Some((slug, title, source, body)) = row else { return Ok(None) };
+        let base = s.levels.base(&slug).to_string();
+        let (indeg, image) = if source == "wikipedia" {
+            let image = s.page_meta(&base)?.and_then(|m| m.image).map(|i| {
+                wm_thumb(i.trim_start_matches("File:").trim_start_matches("Image:").trim(), 320)
+            });
+            (s.indeg([base.as_str()]).get(&base).copied(), image)
+        } else {
+            (None, None)
+        };
+        Ok(Some(LinkPeek {
+            title: clean_title(if title.is_empty() { &slug } else { &title }).to_string(),
+            lead: crate::home::lead(&body, 220),
+            source: source_label(&source).to_lowercase(),
+            slug,
+            indeg,
+            image,
+        }))
+    })
+    .await;
+    match peek {
+        Ok(Some(p)) => ([(header::CACHE_CONTROL, "public, max-age=86400")], Json(p)).into_response(),
+        Ok(None) => StatusCode::NOT_FOUND.into_response(),
+        Err(e) => err500(e),
+    }
+}
+
 /// Open the article a point on the map stands for.
 async fn atlas_open_handler(State(state): State<Arc<AppState>>, Query(q): Query<OpenQuery>) -> Response {
     let slug = blocking(&state, move |s| {
@@ -989,10 +1386,22 @@ async fn search_page_handler(
     let res = blocking(&state, move |s| {
         let (hits, found, sem) = hybrid_search(s, &qq, (page_no - 1) * PER_PAGE, PER_PAGE)?;
         let ms = t.elapsed().as_millis();
+        // lead-image thumbnails for the first few hits only: a few primary-key lookups
+        let thumbs: Vec<Option<String>> = hits
+            .iter()
+            .enumerate()
+            .map(|(i, h)| {
+                if i >= THUMBS || h.source != "wikipedia" {
+                    return None;
+                }
+                let img = s.page_meta(&h.slug).ok().flatten()?.image?;
+                Some(wm_thumb(img.trim_start_matches("File:").trim_start_matches("Image:").trim(), 112))
+            })
+            .collect();
         // where each hit sits on the map, when it has been placed
         let Some(atlas) = &s.atlas else {
             let n = hits.len();
-            return Ok((hits, found, sem, vec![None; n], vec![], ms));
+            return Ok((hits, found, sem, vec![None; n], vec![], ms, thumbs));
         };
         let rows = hits.iter().map(|h| rowid_of(s, &h.slug)).collect::<Result<Vec<_>>>()?;
         let pos = rows.iter().map(|r| r.and_then(|r| atlas.position(r))).collect();
@@ -1008,18 +1417,18 @@ async fn search_page_handler(
                 }
             }
         }
-        Ok((hits, found, sem, pos, near, ms))
+        Ok((hits, found, sem, pos, near, ms, thumbs))
     })
     .await;
     match res {
-        Ok((hits, found, sem, pos, near, ms)) => {
+        Ok((hits, found, sem, pos, near, ms, thumbs)) => {
             let levels: Vec<usize> = hits
                 .iter()
                 .map(|h| state.levels.versions(state.levels.base(&h.slug)).len())
                 .collect();
             let built = state.atlas.as_ref().map(|a| a.built_at);
             let paging = Paging { page: page_no, found };
-            render_results(&q, &hits, &levels, &pos, &near, built, total, ms, sem, paging).into_response()
+            render_results(&q, &hits, &levels, &pos, &thumbs, &near, built, total, ms, sem, paging).into_response()
         }
         Err(e) => err500(e),
     }
@@ -1072,12 +1481,16 @@ async fn article_handler(
         let Some(v) = v.map_or_else(|| s.get_article(&s2, None), |v| Ok(Some(v)))? else { return Ok(None) };
         // the map is extra: an article still opens if it cannot be placed
         let map = article_map(s, &v.base, &v.display_title).unwrap_or_default();
-        Ok(Some((v, map)))
+        let extras = article_extras(s, &v).unwrap_or_else(|e| {
+            tracing::warn!("article extras for {}: {e:#}", v.base);
+            Extras::default()
+        });
+        Ok(Some((v, map, extras)))
     })
     .await;
     match res {
         // the page depends on the level cookie, so caches must not share it across readers
-        Ok(Some((v, map))) => ([(header::VARY, "Cookie")], render_article(&v, total, &map)).into_response(),
+        Ok(Some((v, map, x))) => ([(header::VARY, "Cookie")], render_article(&v, total, &map, &x)).into_response(),
         Ok(None) => not_found(total, &slug),
         Err(e) => err500(e),
     }
@@ -1128,7 +1541,7 @@ mod tests {
 
     #[test]
     fn toc_ids_unique() {
-        let (_, toc) = render_body("intro\n\n## A\n\ntext\n\n## A\n");
+        let (_, toc) = render_body("intro\n\n## A\n\ntext\n\n## A\n", &[]);
         assert_eq!(toc[0].1, "a");
         assert_eq!(toc[1].1, "a-2");
     }
@@ -1152,9 +1565,56 @@ mod tests {
         assert!(page("t", 10, "", true, "").0.contains("autofocus"));
     }
 
+    fn l(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs.iter().map(|(a, d)| (a.to_string(), d.to_string())).collect()
+    }
+
+    #[test]
+    fn links_first_occurrence_per_target() {
+        let (h, _) = render_body("Heat and heat. Heat again; also Temperature.", &l(&[("Heat", "heat"), ("heat", "heat"), ("Temperature", "temperature")]));
+        assert_eq!(h.matches(r#"href="/article/heat""#).count(), 1);
+        assert!(h.contains(r#"<a class="wl" href="/article/heat">Heat</a> and heat"#));
+        assert!(h.contains(r#"<a class="wl" href="/article/temperature">Temperature</a>"#));
+    }
+
+    #[test]
+    fn links_longest_anchor_and_whole_words() {
+        let (h, _) = render_body("Astrophysics differs from second law of thermodynamics and physics.", &l(&[("physics", "physics"), ("thermodynamics", "thermodynamics"), ("second law of thermodynamics", "2nd")]));
+        assert!(h.contains(r#"<a class="wl" href="/article/2nd">second law of thermodynamics</a>"#));
+        assert!(!h.contains(r#"href="/article/thermodynamics""#));
+        // not inside "Astrophysics"
+        assert!(h.contains(r#"Astrophysics differs"#));
+        assert!(h.contains(r#"and <a class="wl" href="/article/physics">physics</a>"#));
+    }
+
+    #[test]
+    fn links_skip_headings_links_code_and_escape() {
+        let md = "intro\n\n## Heat\n\nSee [Heat](x) and `Heat` then AT&T <b> and Heat.\n\n```\nHeat\n```\n";
+        let (h, _) = render_body(md, &l(&[("Heat", "heat"), ("AT&T", "at-t"), ("<b>", "b")]));
+        assert!(h.contains(r#"<h2 id="heat">Heat</h2>"#));
+        assert_eq!(h.matches(r#"href="/article/heat""#).count(), 1);
+        assert!(h.contains(r#"and <a class="wl" href="/article/heat">Heat</a>."#));
+        assert!(h.contains(r#"<a class="wl" href="/article/at-t">AT&amp;T</a>"#));
+        assert!(!h.contains("<b>"));
+        assert!(h.contains("<code>Heat</code>"));
+    }
+
+    #[test]
+    fn no_links_without_list() {
+        let (h, _) = render_body("Heat flows.", &[]);
+        assert!(!h.contains("class=\"wl\""));
+    }
+
+    #[test]
+    fn file_paths_encode() {
+        assert_eq!(file_path_encode("Ice cube (1).jpg"), "Ice_cube_(1).jpg");
+        assert_eq!(file_path_encode("A+B é.png"), "A%2BB_%C3%A9.png");
+        assert_eq!(domain_of("https://www.example.org/a?b"), "example.org");
+    }
+
     #[test]
     fn raw_html_escaped() {
-        let (h, _) = render_body("<script>x</script>");
+        let (h, _) = render_body("<script>x</script>", &[]);
         assert!(!h.contains("<script>"));
     }
 }

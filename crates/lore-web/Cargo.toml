@@ -15,6 +15,7 @@ serde_json = { workspace = true }
 axum = "0.8"
 tower-http = { version = "0.6", features = ["trace", "compression-gzip"] }
 pulldown-cmark = "0.12"
+aho-corasick = "1"
 rusqlite = { workspace = true }
 lore-query = { workspace = true }
 chrono = { workspace = true }

@@ -380,3 +380,18 @@ fn rank_specific_queries_fade_priors() {
     );
     assert_eq!(slugs(&out)[0], "p1");
 }
+
+#[test]
+fn backlink_sample_and_which_link_to() {
+    let (l, dir) = links_fixture();
+    let mut s = l.backlink_sample("entropy-intro", 10).unwrap();
+    s.sort();
+    assert_eq!(s, vec!["heat".to_string(), "temperature".to_string()]);
+    assert!(!l.backlink_sample("entropy", 1).unwrap().is_empty());
+    let w = l.which_link_to("entropy", &["heat".into(), "nope".into()]).unwrap();
+    assert_eq!(w.into_iter().collect::<Vec<_>>(), vec!["heat".to_string()]);
+    let t = l.titles(&["heat".into(), "missing".into()]).unwrap();
+    assert_eq!(t.len(), 1);
+    assert_eq!(t["heat"].1, "Heat");
+    std::fs::remove_dir_all(dir).ok();
+}
