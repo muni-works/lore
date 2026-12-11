@@ -520,3 +520,17 @@ fn body_disambiguation_gets_nav_prior() {
     let r = Ranker::new("python", HashMap::new()).with_nav(["python".to_string()].into_iter().collect());
     assert!(r.prior(&d) < base);
 }
+
+#[test]
+fn textbook_hits_merge_under_lore() {
+    let h = |s: &str| Hit { slug: s.into(), title: s.into(), source: "x".into(), domains: vec![], snippet: String::new() };
+    let main: Vec<Hit> = (0..8).map(|i| h(&format!("w{i}"))).collect();
+    let books = vec![h("b0"), h("w1"), h("b1")];
+    let out = merge_textbook_hits(main.clone(), books, Some("w0"), 10);
+    let slugs: Vec<&str> = out.iter().map(|x| x.slug.as_str()).collect();
+    assert_eq!(slugs[0], "w0");
+    assert_eq!(slugs[1], "w1");
+    assert!(slugs.contains(&"b0") && slugs.iter().position(|s| *s == "b0").unwrap() > 1);
+    assert_eq!(out.len(), 10); // 8 + b0 + b1, w1 deduped
+    assert_eq!(merge_textbook_hits(main, vec![], None, 6).len(), 8);
+}
