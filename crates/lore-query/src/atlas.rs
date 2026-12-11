@@ -48,6 +48,8 @@ pub struct Atlas {
     pub tiles: Vec<Tile>,
     /// `tiles.json` as written, served to the page unchanged.
     pub tiles_json: String,
+    /// Optional: per tile, `[[index in tile, title], ...]` for its most linked-to points, as JSON.
+    pub tile_names: Vec<String>,
     tiles_path: Option<std::path::PathBuf>,
     ids: Vec<u32>,
     xyz: Vec<u16>,
@@ -115,6 +117,11 @@ impl Atlas {
             ensure!(std::fs::metadata(&path)?.len() as usize == total * 12, "tiles.bin does not hold the tiles");
             a.tiles = tiles;
             a.tiles_json = raw;
+            if let Ok(b) = std::fs::read(dir.join("tilenames.json")) {
+                let v: Vec<serde_json::Value> = serde_json::from_slice(&b).context("tilenames.json")?;
+                ensure!(v.len() == a.tiles.len(), "tilenames.json does not match the tiles");
+                a.tile_names = v.iter().map(|x| x.to_string()).collect();
+            }
             a.tiles_path = Some(path);
         }
         Ok(a)
@@ -140,7 +147,7 @@ impl Atlas {
         let ids: Vec<u32> = ids.chunks_exact(4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
         ensure!(ids.windows(2).all(|w| w[0] < w[1]), "ids not ascending");
         let xyz: Vec<u16> = xyz.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect();
-        Ok(Self { json, sample, titles, built_at: meta.built_at, overview: None, tiles: vec![], tiles_json: String::new(), tiles_path: None, ids, xyz })
+        Ok(Self { json, sample, titles, built_at: meta.built_at, overview: None, tiles: vec![], tiles_json: String::new(), tile_names: vec![], tiles_path: None, ids, xyz })
     }
 
     pub fn len(&self) -> usize {

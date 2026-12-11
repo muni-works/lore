@@ -152,6 +152,7 @@ pub async fn serve(db_path: String, port: u16) -> Result<()> {
         .route("/api/atlas/overview", get(atlas_overview_handler))
         .route("/api/atlas/tile", get(atlas_tile_handler))
         .route("/api/atlas/tiles", get(atlas_tiles_handler))
+        .route("/api/atlas/tile-names", get(atlas_tile_names_handler))
         .route("/api/atlas/locate", get(atlas_locate_handler))
         .route("/api/atlas/peek", get(atlas_peek_handler))
         .route("/api/peek/{slug}", get(link_peek_handler))
@@ -1556,6 +1557,14 @@ async fn atlas_tiles_handler(State(state): State<Arc<AppState>>) -> Response {
 #[derive(Deserialize)]
 struct TileQuery {
     t: usize,
+}
+
+/// Titles for a tile's most linked-to points, written on the map when it is zoomed far in.
+async fn atlas_tile_names_handler(State(state): State<Arc<AppState>>, Query(q): Query<TileQuery>) -> Response {
+    match state.atlas.as_ref().and_then(|a| a.tile_names.get(q.t)) {
+        Some(j) => atlas_file("application/json", j.clone()),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
 }
 
 /// One detail tile's points (atlas v2), loaded by the map as it is zoomed.
