@@ -255,6 +255,7 @@ pub fn default_license(source: &str) -> &'static str {
         "fineweb-edu" => ODC_BY,
         "s2orc" => S2_API,
         "openstax" => CC_BY_4,
+        "wikibooks" => CC_BY_SA_4,
         "materials-project" => CC_BY_4,
         "openalex" => CC0,
         "ocw" | "mit-ocw" => CC_BY_NC_SA_4,
