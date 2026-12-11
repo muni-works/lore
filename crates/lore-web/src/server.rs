@@ -18,6 +18,7 @@ use tower_http::{compression::CompressionLayer, trace::TraceLayer};
 
 const CSS: &str = include_str!("../assets/style.css");
 const JS: &str = include_str!("../assets/app.js");
+const NAV_JS: &str = include_str!("../assets/atlas-nav.js");
 const FAVICON: &str = include_str!("../assets/favicon.svg");
 
 /// IBM Plex Sans/Mono and Source Serif 4 (SIL OFL 1.1), static instances subset to latin
@@ -131,6 +132,15 @@ const THUMBS: usize = 6;
 const PER_PAGE: usize = 30;
 
 /// One page of a hybrid search: hits, the size of the whole (deep) list, semantic on.
+/// The query to actually search: `q` respelled when it looks misspelled (unless
+/// `exact`), plus the original when a correction was applied.
+fn respell(s: &AppState, q: &str, exact: bool) -> (String, Option<String>) {
+    match (!exact).then(|| s.did_you_mean(q)).flatten() {
+        Some(fixed) => (fixed, Some(q.to_string())),
+        None => (q.to_string(), None),
+    }
+}
+
 fn hybrid_search(s: &AppState, q: &str, offset: usize, limit: usize) -> Result<(Vec<Hit>, usize, bool)> {
     let r = s.search_page(q, offset, limit)?;
     Ok((r.hits.into_iter().map(Hit::from_query).collect(), r.total, r.semantic))
@@ -177,14 +187,20 @@ pub async fn serve(db_path: String, port: u16) -> Result<()> {
         .route("/api/atlas", get(atlas_handler))
         .route("/api/atlas/points", get(atlas_points_handler))
         .route("/api/atlas/titles", get(atlas_titles_handler))
+        .route("/api/atlas/overview", get(atlas_overview_handler))
+        .route("/api/atlas/tile", get(atlas_tile_handler))
+        .route("/api/atlas/tiles", get(atlas_tiles_handler))
+        .route("/api/atlas/tile-names", get(atlas_tile_names_handler))
         .route("/api/atlas/locate", get(atlas_locate_handler))
         .route("/api/atlas/peek", get(atlas_peek_handler))
         .route("/api/peek/{slug}", get(link_peek_handler))
         .route("/api/atlas/near", get(atlas_near_handler))
+        .route("/api/atlas/around", get(atlas_around_handler))
         .route("/atlas/open", get(atlas_open_handler))
         .route("/healthz", get(|| async { "ok" }))
         .route("/static/style.css", get(|| async { asset(CSS, "text/css; charset=utf-8") }))
         .route("/static/app.js", get(|| async { asset(JS, "text/javascript; charset=utf-8") }))
+        .route("/static/atlas-nav.js", get(|| async { asset(NAV_JS, "text/javascript; charset=utf-8") }))
         .route("/favicon.svg", get(|| async { asset(FAVICON, "image/svg+xml") }))
         .route("/static/fonts/{name}", get(font_handler))
         .route("/static/katex/{*path}", get(katex_handler))
@@ -310,6 +326,7 @@ fn page(title: &str, total: u64, q: &str, home: bool, main: &str) -> Html<String
 <link rel="preload" href="/static/fonts/source-serif-400.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="/static/style.css?v={v}">
 <script src="/static/app.js?v={v}" defer></script>
+<script src="/static/atlas-nav.js?v={v}" defer></script>
 </head>
 <body>
 <header class="top"><div class="top-in">
@@ -794,8 +811,27 @@ fn round3(p: [f32; 3]) -> [f64; 3] {
 /// to, as `[x, y, z, title, slug]`. Empty when there is no atlas or the article is not on it.
 fn article_map(s: &AppState, base: &str, title: &str) -> Result<String> {
     let Some(atlas) = &s.atlas else { return Ok(String::new()) };
-    let Some(id) = rowid_of(s, base)? else { return Ok(String::new()) };
-    let Some(me) = atlas.position(id) else { return Ok(String::new()) };
+    let Some(data) = article_map_data(s, base, title)? else { return Ok(String::new()) };
+    let data = json_blob(&data);
+    Ok(format!(
+        r#"<section class="amap-wrap">
+<h2 class="amap-h">On the map <span class="amap-views" hidden><button type="button" data-view="map">map</button><button type="button" data-view="ring" title="Neighbours by true similarity: nearer the centre is closer in meaning">ring</button></span><span><i class="k-near"></i>nearest in meaning <i class="k-link"></i>linked from here</span></h2>
+<noscript><style>.amap-wrap {{ display: none; }}</style></noscript>
+<div class="atlas amap" id="atlas" data-built="{built}" data-mode="article" hidden>
+<canvas role="img" aria-label="This article on the map, with its nearest articles and links"></canvas>
+<script type="application/json" class="atlas-data">{data}</script>
+</div>
+</section>"#,
+        built = atlas.built_at,
+    ))
+}
+
+/// The article's map data, `{self, near, links}`; None when it is not on the map. Also served
+/// by `/api/atlas/around` so walk mode can hop without loading the page.
+fn article_map_data(s: &AppState, base: &str, title: &str) -> Result<Option<serde_json::Value>> {
+    let Some(atlas) = &s.atlas else { return Ok(None) };
+    let Some(id) = rowid_of(s, base)? else { return Ok(None) };
+    let Some(me) = atlas.position(id) else { return Ok(None) };
     // the last field is the true cosine similarity to the article, for the ring view
     let dot = |p: [f32; 3], t: &str, slug: &str, r: u32| {
         let [x, y, z] = round3(p);
@@ -838,18 +874,7 @@ fn article_map(s: &AppState, base: &str, title: &str) -> Result<String> {
         }
         Ok((near, out))
     })?;
-    let data = json_blob(&serde_json::json!({ "self": dot(me, title, base, id), "near": near, "links": links }));
-    Ok(format!(
-        r#"<section class="amap-wrap">
-<h2 class="amap-h">On the map <span class="amap-views" hidden><button type="button" data-view="map">map</button><button type="button" data-view="ring" title="Neighbours by true similarity: nearer the centre is closer in meaning">ring</button></span><span><i class="k-near"></i>nearest in meaning <i class="k-link"></i>linked from here</span></h2>
-<noscript><style>.amap-wrap {{ display: none; }}</style></noscript>
-<div class="atlas amap" id="atlas" data-built="{built}" data-mode="article" hidden>
-<canvas role="img" aria-label="This article on the map, with its nearest articles and links"></canvas>
-<script type="application/json" class="atlas-data">{data}</script>
-</div>
-</section>"#,
-        built = atlas.built_at,
-    ))
+    Ok(Some(serde_json::json!({ "self": dot(me, title, base, id), "near": near, "links": links })))
 }
 
 /// Why a related article is related, as the row says it.
@@ -1316,12 +1341,15 @@ struct Paging {
     page: usize,
     /// Results in the whole list.
     found: usize,
+    /// Spelling correction was turned off (`exact=1`); later pages keep it off.
+    exact: bool,
 }
 
 /// `levels[i]` is how many reading levels hit `i` has (0 when it has only the original).
 #[allow(clippy::too_many_arguments)]
 fn render_results(
     q: &str,
+    spell: Option<&(String, String)>,
     hits: &[Hit],
     levels: &[usize],
     pos: &[Option<[f32; 3]>],
@@ -1335,10 +1363,20 @@ fn render_results(
 ) -> Html<String> {
     let mode = if semantic { "keyword + semantic" } else { "keyword" };
     let secs = format!("{:.1} s", ms as f64 / 1000.0);
+    // Google-style: the corrected query was searched; one click gets the original
+    let dym = spell.map_or(String::new(), |(fixed, orig)| {
+        format!(
+            r#"<p class="lede spell">Showing results for <a class="ulink" href="/search?q={fe}"><strong>{f}</strong></a>. Search instead for <a class="ulink" href="/search?q={oe}&amp;exact=1">{o}</a>.</p>"#,
+            fe = url_encode(fixed),
+            f = esc(fixed),
+            oe = url_encode(orig),
+            o = esc(orig),
+        )
+    });
     let main = if hits.is_empty() {
         format!(
             r#"<main class="page results"><div class="col">
-<h1 class="display">Nothing for “{q}”</h1>
+<h1 class="display">Nothing for “{q}”</h1>{dym}
 <p class="lede">No title or text matched. Try fewer or different words, or open a <a class="ulink" href="/random">random article</a>.</p>
 </div></main>"#,
             q = esc(q)
@@ -1393,15 +1431,16 @@ fn render_results(
         // a plain link to the next page; the script turns it into "load more" in place
         let more = if first + hits.len() < paging.found {
             format!(
-                r#"<p class="more"><a class="more-link ulink" href="/search?q={qe}&amp;page={next}" data-page="{next}" rel="next">more results</a></p>"#,
+                r#"<p class="more"><a class="more-link ulink" href="/search?q={qe}&amp;page={next}{ex}" data-page="{next}" rel="next">more results</a></p>"#,
                 qe = url_encode(q),
+                ex = if paging.exact { "&amp;exact=1" } else { "" },
                 next = paging.page + 1,
             )
         } else {
             String::new()
         };
         format!(
-            r#"<main class="page results"><div class="col">
+            r#"<main class="page results"><div class="col">{dym}
 <p class="meta">{shown} · {mode} · {secs}</p>
 <ol class="hits" start="{start}">{body}</ol>{more}
 </div>{map}</main>"#,
@@ -1566,6 +1605,62 @@ async fn atlas_points_handler(State(state): State<Arc<AppState>>) -> Response {
     }
 }
 
+#[derive(Deserialize)]
+struct OverviewQuery {
+    n: Option<usize>,
+    /// cut into columnar blocks of this many points, for a reader that draws as it goes
+    c: Option<usize>,
+}
+
+/// The overview (atlas v2), or its first `n` points: any prefix is a fair sample.
+async fn atlas_overview_handler(State(state): State<Arc<AppState>>, Query(q): Query<OverviewQuery>) -> Response {
+    let Some(ov) = state.atlas.as_ref().and_then(|a| a.overview.as_ref()) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let n = ov.len() / 12;
+    if let Some(c) = q.c {
+        return atlas_file("application/octet-stream", lore_query::atlas::blocks(ov, n, q.n.unwrap_or(n), c));
+    }
+    match q.n {
+        Some(m) if m < n => atlas_file("application/octet-stream", lore_query::atlas::prefix(ov, n, m)),
+        _ => atlas_file("application/octet-stream", ov.clone()),
+    }
+}
+
+async fn atlas_tiles_handler(State(state): State<Arc<AppState>>) -> Response {
+    match &state.atlas {
+        Some(a) if !a.tiles.is_empty() => atlas_file("application/json", a.tiles_json.clone()),
+        _ => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct TileQuery {
+    t: usize,
+}
+
+/// Titles for a tile's most linked-to points, written on the map when it is zoomed far in.
+async fn atlas_tile_names_handler(State(state): State<Arc<AppState>>, Query(q): Query<TileQuery>) -> Response {
+    match state.atlas.as_ref().and_then(|a| a.tile_names.get(q.t)) {
+        Some(j) => atlas_file("application/json", j.clone()),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+/// One detail tile's points (atlas v2), loaded by the map as it is zoomed.
+async fn atlas_tile_handler(State(state): State<Arc<AppState>>, Query(q): Query<TileQuery>) -> Response {
+    let got = blocking(&state, move |s| match &s.atlas {
+        Some(a) => a.tile(q.t),
+        None => Ok(None),
+    })
+    .await;
+    match got {
+        Ok(Some(b)) => atlas_file("application/octet-stream", b),
+        Ok(None) => StatusCode::NOT_FOUND.into_response(),
+        Err(e) => err500(e),
+    }
+}
+
 #[derive(Serialize)]
 struct Located {
     p: [f32; 3],
@@ -1635,6 +1730,29 @@ async fn atlas_near_handler(State(state): State<Arc<AppState>>, Query(q): Query<
     .await;
     match near {
         Ok(n) => ([(header::CACHE_CONTROL, "public, max-age=3600")], Json(n)).into_response(),
+        Err(e) => err500(e),
+    }
+}
+
+/// An article's place and surroundings, `{self, near, links}` as on its page, for walk mode.
+async fn atlas_around_handler(State(state): State<Arc<AppState>>, Query(q): Query<SlugQuery>) -> Response {
+    let data = blocking(&state, move |s| {
+        let base = s.levels.base(&q.slug).to_string();
+        let row: Option<(String, String)> = s.with_db(|db| {
+            Ok(rusqlite::OptionalExtension::optional(db.conn().query_row(
+                "SELECT title, substr(body, 1, 200) FROM articles WHERE slug = ?1",
+                [&base],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            ))?)
+        })?;
+        let Some((t, body)) = row else { return Ok(None) };
+        let t = named(&t, &base, &body);
+        article_map_data(s, &base, clean_title(&t))
+    })
+    .await;
+    match data {
+        Ok(Some(d)) => ([(header::CACHE_CONTROL, "public, max-age=3600")], Json(d)).into_response(),
+        Ok(None) => StatusCode::NOT_FOUND.into_response(),
         Err(e) => err500(e),
     }
 }
@@ -1782,6 +1900,8 @@ struct SearchQuery {
     offset: Option<usize>,
     /// Results per response (JSON), at most 100.
     limit: Option<usize>,
+    /// Search the query as typed, without spelling correction.
+    exact: Option<u8>,
 }
 
 impl SearchQuery {
@@ -1801,8 +1921,10 @@ async fn search_page_handler(
     let total = state.total;
     let page_no = params.page();
     let qq = q.clone();
+    let exact = params.exact.unwrap_or(0) != 0;
     let t = std::time::Instant::now();
     let res = blocking(&state, move |s| {
+        let (qq, orig) = respell(s, &qq, exact);
         let (hits, found, sem) = hybrid_search(s, &qq, (page_no - 1) * PER_PAGE, PER_PAGE)?;
         let ms = t.elapsed().as_millis();
         // lead-image thumbnails for the first few hits only: a few primary-key lookups
@@ -1820,7 +1942,7 @@ async fn search_page_handler(
         // where each hit sits on the map, when it has been placed
         let Some(atlas) = &s.atlas else {
             let n = hits.len();
-            return Ok((hits, found, sem, vec![None; n], vec![], ms, thumbs));
+            return Ok((hits, found, sem, vec![None; n], vec![], ms, thumbs, qq, orig));
         };
         let rows = hits.iter().map(|h| rowid_of(s, &h.slug)).collect::<Result<Vec<_>>>()?;
         let pos = rows.iter().map(|r| r.and_then(|r| atlas.position(r))).collect();
@@ -1836,18 +1958,19 @@ async fn search_page_handler(
                 }
             }
         }
-        Ok((hits, found, sem, pos, near, ms, thumbs))
+        Ok((hits, found, sem, pos, near, ms, thumbs, qq, orig))
     })
     .await;
     match res {
-        Ok((hits, found, sem, pos, near, ms, thumbs)) => {
+        Ok((hits, found, sem, pos, near, ms, thumbs, shown, orig)) => {
             let levels: Vec<usize> = hits
                 .iter()
                 .map(|h| state.levels.versions(state.levels.base(&h.slug)).len())
                 .collect();
             let built = state.atlas.as_ref().map(|a| a.built_at);
-            let paging = Paging { page: page_no, found };
-            render_results(&q, &hits, &levels, &pos, &thumbs, &near, built, total, ms, sem, paging).into_response()
+            let paging = Paging { page: page_no, found, exact };
+            let spell = orig.map(|o| (shown, o));
+            render_results(&q, spell.as_ref(), &hits, &levels, &pos, &thumbs, &near, built, total, ms, sem, paging).into_response()
         }
         Err(e) => err500(e),
     }
@@ -1863,11 +1986,26 @@ async fn search_json_handler(
     let limit = params.limit.unwrap_or(PER_PAGE).clamp(1, 100);
     let offset = params.offset.unwrap_or((params.page() - 1) * limit);
     let q = params.q;
-    match blocking(&state, move |s| hybrid_search(s, &q, offset, limit)).await {
-        Ok((hits, _, _)) if !paged => Json(hits).into_response(),
-        Ok((hits, total, semantic)) => {
+    let exact = params.exact.unwrap_or(0) != 0;
+    let res = blocking(&state, move |s| {
+        let (q, orig) = respell(s, &q, exact);
+        hybrid_search(s, &q, offset, limit).map(|r| (r, q, orig))
+    })
+    .await;
+    match res {
+        // the bare-array shape can't carry fields: the correction rides in a header
+        Ok(((hits, _, _), q, orig)) if !paged => {
+            let mut r = Json(hits).into_response();
+            if let Some(v) = orig.and(axum::http::HeaderValue::from_str(&q).ok()) {
+                r.headers_mut().insert("x-lore-corrected", v);
+            }
+            r
+        }
+        Ok(((hits, total, semantic), q, orig)) => {
             let has_more = offset + hits.len() < total;
-            Json(serde_json::json!({ "hits": hits, "total": total, "offset": offset, "has_more": has_more, "semantic": semantic }))
+            // `corrected`: the query searched in place of `original` (both null when none)
+            let corrected = orig.as_ref().map(|_| q);
+            Json(serde_json::json!({ "hits": hits, "total": total, "offset": offset, "has_more": has_more, "semantic": semantic, "corrected": corrected, "original": orig }))
                 .into_response()
         }
         Err(e) => err500(e),

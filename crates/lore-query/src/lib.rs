@@ -22,6 +22,7 @@ use rusqlite::{params, OptionalExtension};
 use serde::Serialize;
 
 pub mod rank;
+pub mod spell;
 pub use rank::Ranker;
 
 /// Connections in the default pool.
@@ -273,6 +274,10 @@ pub struct Lore {
     images_db: Option<Mutex<rusqlite::Connection>>,
     /// Popularity prior (`lore links-rank`), if present.
     rank_db: Option<Mutex<rusqlite::Connection>>,
+    /// Open textbooks (`lore textbooks-build`), a second read-only corpus, if present.
+    textbooks: Option<Textbooks>,
+    /// Spelling corrections (`lore spell-build`), if present.
+    speller: Option<spell::Speller>,
     /// Recent deep (fused) result lists, so later pages of a search are cheap.
     search_cache: Mutex<SearchCache>,
 }
@@ -284,6 +289,8 @@ pub const HEAD: usize = 30;
 /// Hamming candidates the vector pass rescores for a deep search.
 const DEEP_RESCORE: usize = 1000;
 const CACHE_CAP: usize = 64;
+/// A query naming an article with at least this many in-links is never respelled.
+pub const SPELL_KEEP_INDEG: u32 = 50;
 /// How deep into each list to check article bodies for disambiguation pages.
 const NAV_CHECK: usize = 10;
 const CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(600);
@@ -386,6 +393,67 @@ pub struct ArticleImage {
     pub kind: String,
 }
 
+/// Default `spell.db` location: `LORE_SPELL_DB`, else next to `lore.db`.
+pub fn spell_db_path(db_path: &str) -> PathBuf {
+    if let Ok(p) = std::env::var("LORE_SPELL_DB") {
+        return PathBuf::from(p);
+    }
+    Path::new(db_path).with_file_name("spell.db")
+}
+
+/// Default `textbooks.db` location: `LORE_TEXTBOOKS_DB`, else next to `lore.db`.
+pub fn textbooks_db_path(db_path: &str) -> PathBuf {
+    if let Ok(p) = std::env::var("LORE_TEXTBOOKS_DB") {
+        return PathBuf::from(p);
+    }
+    Path::new(db_path).with_file_name("textbooks.db")
+}
+
+/// Default textbook vector store: `LORE_TEXTBOOKS_VEC`, else `textbooks-vec/` next to `lore.db`.
+pub fn textbooks_vec_path(db_path: &str) -> PathBuf {
+    if let Ok(p) = std::env::var("LORE_TEXTBOOKS_VEC") {
+        return PathBuf::from(p);
+    }
+    Path::new(db_path).with_file_name("textbooks-vec")
+}
+
+/// The textbook corpus: its own db (LoreDb schema) and optional vectors, keyed
+/// by that db's rowids. Read-only; articles absent from lore.db fall back here.
+pub struct Textbooks {
+    db: Mutex<LoreDb>,
+    vec: Option<Arc<VecIndex>>,
+}
+
+/// Textbook hits weigh a little under lore's own in the final fusion, so a
+/// textbook's best section lands among the first results, not on top of them.
+const TEXTBOOK_WEIGHT: f32 = 0.92;
+
+/// Reciprocal-rank merge of lore's fused list with the textbook list (weighted),
+/// keeping `pinned` first and deduping by slug and lowercase title.
+pub fn merge_textbook_hits(main: Vec<Hit>, books: Vec<Hit>, pinned: Option<&str>, limit: usize) -> Vec<Hit> {
+    if books.is_empty() {
+        return main;
+    }
+    const K: f32 = 60.0;
+    let mut scored: Vec<(f32, Hit)> = Vec::with_capacity(main.len() + books.len());
+    for (w, list) in [(1.0, main), (TEXTBOOK_WEIGHT, books)] {
+        for (rank, h) in list.into_iter().enumerate() {
+            let pin = pinned == Some(h.slug.as_str()) && w == 1.0;
+            let sc = if pin { f32::MAX } else { w / (K + rank as f32 + 1.0) };
+            scored.push((sc, h));
+        }
+    }
+    scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let mut seen = HashSet::new();
+    let mut titles = HashSet::new();
+    scored
+        .into_iter()
+        .map(|(_, h)| h)
+        .filter(|h| seen.insert(h.slug.clone()) && titles.insert(h.title.to_lowercase()))
+        .take(limit)
+        .collect()
+}
+
 pub fn rank_db_path(db_path: &str) -> PathBuf {
     if let Ok(p) = std::env::var("LORE_RANK_DB") {
         return PathBuf::from(p);
@@ -402,7 +470,9 @@ impl Lore {
             .collect::<Result<Vec<_>>>()?;
         let lore = Self::from_pool(pool, Semantic::from_env())?.with_links(&links_db_path(path)).with_rank(&rank_db_path(path))
             .with_aliases(&aliases_db_path(path))
-            .with_images(&images_db_path(path));
+            .with_images(&images_db_path(path))
+            .with_spell(&spell_db_path(path))
+            .with_textbooks(&textbooks_db_path(path), &textbooks_vec_path(path));
         tracing::info!(
             parents = lore.levels.children.len(),
             total = lore.total,
@@ -430,6 +500,8 @@ impl Lore {
             images_db: None,
             search_cache: Mutex::default(),
             rank_db: None,
+            speller: None,
+            textbooks: None,
         })
     }
 
@@ -464,6 +536,93 @@ impl Lore {
             Err(e) => tracing::warn!("rank db {} unusable: {e}", path.display()),
         }
         self
+    }
+
+    /// Attach a `textbooks.db` and its vector store (both read-only). A missing
+    /// db leaves textbooks off; a missing vector store leaves them keyword-only.
+    pub fn with_textbooks(mut self, db: &Path, vec: &Path) -> Self {
+        if !db.exists() {
+            return self;
+        }
+        let Some(p) = db.to_str() else { return self };
+        match LoreDb::open_readonly(p) {
+            Ok(d) => {
+                let vec = Semantic::load(vec);
+                tracing::info!(vectors = vec.as_ref().map(|v| v.len()).unwrap_or(0), "textbooks db: {}", db.display());
+                self.textbooks = Some(Textbooks { db: Mutex::new(d), vec });
+            }
+            Err(e) => tracing::warn!("textbooks db {} unusable: {e:#}", db.display()),
+        }
+        self
+    }
+
+    pub fn textbooks_enabled(&self) -> bool {
+        self.textbooks.is_some()
+    }
+
+    /// Textbook sections for `q`: FTS fused with vector hits (when `qv` is given).
+    fn textbook_hits(&self, q: &str, qv: Option<&[f32]>, limit: usize) -> Vec<Hit> {
+        let Some(tb) = &self.textbooks else { return vec![] };
+        let db = tb.db.lock().unwrap_or_else(|e| e.into_inner());
+        let fts = fts_search(&db, q, limit).unwrap_or_else(|e| {
+            tracing::debug!("textbook fts: {e:#}");
+            vec![]
+        });
+        let vec_hits = match (qv, &tb.vec) {
+            (Some(qv), Some(idx)) => {
+                let ids: Vec<u32> = idx.search(qv, limit, 200.max(limit)).into_iter().map(|(id, _)| id).collect();
+                hits_by_rowid(&db, &ids).unwrap_or_default()
+            }
+            _ => vec![],
+        };
+        fuse(fts, vec_hits, None, limit)
+    }
+
+    /// Attach a `spell.db` (read-only). Missing → no spelling corrections.
+    pub fn with_spell(mut self, path: &Path) -> Self {
+        if !path.exists() {
+            return self;
+        }
+        match spell::Speller::open(path) {
+            Ok(s) => {
+                tracing::info!(words = s.len(), "spell db: {}", path.display());
+                self.speller = Some(s);
+            }
+            Err(e) => tracing::warn!("spell db {} unusable: {e}", path.display()),
+        }
+        self
+    }
+
+    /// A corrected query for `q` when its words look misspelled ("chemestry" ->
+    /// "chemistry"), unless `q` is itself the title of a well-linked article
+    /// (in-degree >= [`SPELL_KEEP_INDEG`]). None without spell.db.
+    pub fn did_you_mean(&self, q: &str) -> Option<String> {
+        let sp = self.speller.as_ref()?;
+        let t = std::time::Instant::now();
+        let r = self.respell(sp, q);
+        tracing::debug!(us = t.elapsed().as_micros() as u64, corrected = r.is_some(), "did_you_mean");
+        r
+    }
+
+    fn respell(&self, sp: &spell::Speller, q: &str) -> Option<String> {
+        // documents containing `term`, counting no further than `cap`
+        let df = |term: &str, cap: i64| -> i64 {
+            self.with_db(|db| {
+                Ok(db
+                    .conn()
+                    .prepare_cached(
+                        "SELECT count(*) FROM (SELECT rowid FROM articles_fts WHERE articles_fts MATCH ?1 LIMIT ?2)",
+                    )?
+                    .query_row(params![format!("\"{term}\""), cap], |r| r.get::<_, i64>(0))?)
+            })
+            .unwrap_or(i64::MAX)
+        };
+        let fixed = sp.correct(q, &df)?;
+        let own = slugify(q);
+        if self.indeg([own.as_str()]).values().any(|&n| n >= SPELL_KEEP_INDEG) {
+            return None;
+        }
+        Some(fixed)
     }
 
     /// In-link counts for `slugs` (absent → not in the map). One primary-key
@@ -916,7 +1075,9 @@ impl Lore {
                 .map(|&(n, _)| {
                     let head = cut(n);
                     let ranker = self.ranker(q, &[&head]);
-                    SearchResults { hits: fuse_ranked(&ranker, head, vec![], pinned.as_deref(), n), semantic: false }
+                    let hits = fuse_ranked(&ranker, head, vec![], pinned.as_deref(), n);
+                    let books = self.textbook_hits(q, None, n);
+                    SearchResults { hits: merge_textbook_hits(hits, books, pinned.as_deref(), n), semantic: false }
                 })
                 .collect())
         };
@@ -941,10 +1102,9 @@ impl Lore {
                 let vec_hits = self.with_db(|db| hits_by_rowid(db, &ids))?;
                 let head = cut(limit);
                 let ranker = self.ranker(q, &[&head, &vec_hits]);
-                Ok(SearchResults {
-                    hits: fuse_ranked(&ranker, head, vec_hits, pinned.as_deref(), limit),
-                    semantic: true,
-                })
+                let hits = fuse_ranked(&ranker, head, vec_hits, pinned.as_deref(), limit);
+                let books = self.textbook_hits(q, Some(&qv), limit);
+                Ok(SearchResults { hits: merge_textbook_hits(hits, books, pinned.as_deref(), limit), semantic: true })
             })
             .collect()
     }
@@ -998,6 +1158,11 @@ impl Lore {
     /// ID-like titles are replaced with the body's first line.
     pub fn article(&self, slug: &str) -> Result<Option<Article>> {
         let mut a = self.with_db(|db| db.get_article(slug))?;
+        if a.is_none() {
+            if let Some(tb) = &self.textbooks {
+                a = tb.db.lock().unwrap_or_else(|e| e.into_inner()).get_article(slug)?;
+            }
+        }
         if let Some(a) = a.as_mut() {
             if let Some(t) = lore_core::title_from_body(&a.title, &a.body) {
                 a.title = t;

@@ -29,7 +29,7 @@ ap.add_argument("--key-file", default=os.path.expanduser("~/.config/broca/llm.ke
 ap.add_argument("--sample", type=int, default=400000, help="articles used to find cluster members")
 ap.add_argument("--near", type=int, default=16, help="titles nearest the centre shown per cluster")
 ap.add_argument("--spread", type=int, default=10, help="random member titles shown per cluster")
-ap.add_argument("--workers", type=int, default=2)
+ap.add_argument("--workers", type=int, default=4)
 ap.add_argument("--cache")
 a = ap.parse_args()
 t0 = time.time(); log = lambda *x: print(f"[{time.time()-t0:5.0f}s]", *x, file=sys.stderr, flush=True)
@@ -90,7 +90,7 @@ SYS = ("You name regions of a map of human knowledge, like section headings in a
        "Name the shared subject, not the document type: never use words like patent, article, paper, abstract, wikipedia, oeis, sequence of titles. "
        "Prefer a specific subject over a vague one like science or technology.")
 def ask(k, avoid=(), tries=0):
-    c = info[k]; scope = ["a broad region", "a mid-sized area", "a small neighbourhood"][c["level"]]
+    c = info[k]; scope = ["a broad region", "a mid-sized area", "a small neighbourhood", "a single street", "a single building"][min(c["level"], 4)]
     msg = [f"This is {scope} of the map. Sources: {', '.join(c['mix'])}."]
     if c["level"] == 0:
         kids = sorted(c["children"], key=lambda x: -info[x]["size"])
@@ -115,8 +115,18 @@ def ask(k, avoid=(), tries=0):
     return clean(cache[h])
 def clean(s):
     s = re.sub(r"<think>.*?</think>", "", s, flags=re.S).strip().splitlines()[0] if s.strip() else ""
-    s = re.sub(r"[^a-z0-9 .&'\-]", "", s.lower().replace("name:", "")).strip()
-    return " ".join(s.split()[:4])
+    s = re.sub(r"[_/+]", " ", s.lower().replace("name:", ""))   # aerospace_systems: a separator, not nothing
+    s = re.sub(r"[^a-z0-9 .&'\-]", "", s).strip()
+    return " ".join(unfuse(w) for w in s.split()[:4])
+def unfuse(w):
+    """"aerospacesystems": the model sometimes drops a space. Split a word it never used on its
+    own into two words it did use elsewhere."""
+    if w in VOCAB or len(w) < 8: return w
+    for i in range(3, len(w) - 2):
+        if w[:i] in VOCAB and w[i:] in VOCAB: return w[:i] + " " + w[i:]
+    return w
+VOCAB = collections.Counter(x for v in cache.values() for x in re.findall(r"[a-z]+", v.lower()))
+VOCAB = {x for x, n in VOCAB.items() if n >= 2}
 
 def name_level(lv):
     ks = [c[0] for c in by_level[lv]]

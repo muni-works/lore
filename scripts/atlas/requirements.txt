@@ -1,3 +1,5 @@
 umap-learn==0.6.0
 scikit-learn
 numpy
+# atlas v2 (GPU): knn.py needs torch (cu12); layout.py/metrics.py need RAPIDS cuML 25.10
+# (pip --extra-index-url=https://pypi.nvidia.com cuml-cu12==25.10.* "scikit-learn<1.8"), in separate venvs

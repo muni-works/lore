@@ -333,17 +333,54 @@
   const createAtlas = async (atlas, o = {}) => {
     const mode = o.mode || "landing", lit = mode !== "landing";
     let hits = [], nbrs = [], lnks = [], center = null;
-    let meta, buf;
+    let meta, m, reader = null, got = 0, pend = new Uint8Array(0), oldBuf = null;
+    // atlas v2 has an overview (any prefix a fair sample; small screens take less) and detail
+    // tiles loaded as the map is zoomed; an older atlas has just the one sample. The overview
+    // streams in blocks of C points, and the map draws each block as it lands
+    const small = matchMedia("(max-width: 899px), (pointer: coarse)").matches;
+    const v = "?v=" + atlas.dataset.built, C = 65536;
     try {
-      const v = "?v=" + atlas.dataset.built;
-      [meta, buf] = await Promise.all([
-        fetch("/api/atlas" + v).then((r) => r.json()),
-        fetch("/api/atlas/points" + v).then((r) => r.arrayBuffer()),
-      ]);
+      meta = await fetch("/api/atlas" + v).then((r) => r.json());
+      if (meta.overview) {
+        m = small ? Math.min(meta.overview, 350000) : meta.overview;
+        const res = await fetch(`/api/atlas/overview${v}&n=${m}&c=${C}`);
+        if (!res.ok || !res.body) throw 0;
+        reader = res.body.getReader();
+      } else { oldBuf = new Uint8Array(await fetch("/api/atlas/points" + v).then((r) => r.arrayBuffer())); m = oldBuf.length / 12; }
     } catch { atlas.hidden = true; return null; }
-    const m = meta.points, ids = new Uint32Array(buf, 0, m), raw = new Uint16Array(buf, m * 4, m * 3);
-    const REG = new Uint8Array(buf, m * 10, m);
-    const P = Float32Array.from(raw, (x) => x / 32767.5 - 1);
+    // room after the overview for detail tiles: SLOTS slots of LEAF points each
+    const LEAF = meta.tiles ? meta.leaf || 40000 : 0, SLOTS = meta.tiles ? (small ? 12 : 48) : 0, cap = m + LEAF * SLOTS;
+    const ids = new Uint32Array(cap), REG = new Uint8Array(cap), P = new Float32Array(cap * 3);
+    // one block: k rowids (u32), k positions (3 x u16), k regions, k sources
+    const take = (b, o, k) => {
+      const at = got; if (!atlas._first) atlas._first = performance.now();
+      new Uint8Array(ids.buffer, at * 4, k * 4).set(b.subarray(o, o + k * 4));
+      const raw = new Uint16Array(b.slice(o + k * 4, o + k * 10).buffer);
+      for (let i = 0; i < k * 3; i++) P[at * 3 + i] = raw[i] / 32767.5 - 1;
+      REG.set(b.subarray(o + k * 10, o + k * 11), at);
+      got += k; return [at, k];
+    };
+    // read until at least one more whole block has landed; returns the blocks taken
+    const pump = async () => {
+      const done = [];
+      while (got < m && !done.length) {
+        const { value, done: end } = await reader.read();
+        if (value) { const nb = new Uint8Array(pend.length + value.length); nb.set(pend); nb.set(value, pend.length); pend = nb; }
+        let o = 0;
+        for (;;) { const k = Math.min(C, m - got); if (!k || pend.length - o < k * 12) break; done.push(take(pend, o, k)); o += k * 12; }
+        pend = pend.slice(o);
+        if (end) { m = got; break; }
+      }
+      return done;
+    };
+    try { if (reader) await pump(); else take(oldBuf, 0, m); } catch { atlas.hidden = true; return null; }
+    oldBuf = null;
+    // which slot holds which tile: {t, n, used}; and the index ranges of drawn points
+    const slots = Array.from({ length: SLOTS }, () => ({ t: -1, n: 0, used: 0 }));
+    let tiles = [], DETAIL = 2.2;
+    // the overview draws its first `budget` points (a fair sample at any size), fewer when frames run slow
+    let budget = m;
+    const ranges = () => { const r = [[0, Math.min(got, budget)]]; if (z >= DETAIL) for (let s = 0; s < SLOTS; s++) if (slots[s].n) r.push([m + s * LEAF, m + s * LEAF + slots[s].n]); return r; };
     // the first `titled` points carry a title, fetched after the first paint, so previews need no request
     const T = meta.titled || 0, titles = [];
     if (T) fetch("/api/atlas/titles?v=" + atlas.dataset.built).then((r) => r.text()).then((t) => {
@@ -351,8 +388,9 @@
     }).catch(() => {});
     // the frame is sized once to the cloud's reach, so it never breathes as it turns
     let reach = 0;
-    { const r = new Float32Array(m); for (let i = 0, o = 0; i < m; i++, o += 3) r[i] = Math.hypot(P[o], P[o + 1], P[o + 2]); r.sort(); reach = r[Math.floor(m * 0.985)] || 1; }
-    const SX = new Float32Array(m), SY = new Float32Array(m), SZ = new Float32Array(m);
+    { const st = Math.max(1, Math.floor(got / 200000)), k = Math.floor(got / st), r = new Float32Array(k);
+      for (let i = 0; i < k; i++) { const o = i * st * 3; r[i] = Math.hypot(P[o], P[o + 1], P[o + 2]); } r.sort(); reach = r[Math.floor(k * 0.985)] || 1; }
+    const SX = new Float32Array(cap), SY = new Float32Array(cap), SZ = new Float32Array(cap);
     const cv = $("canvas", atlas);
     // the points are drawn by the GPU, which also places them; a plain canvas on top carries
     // the few things drawn by hand: the point under the pointer, its connections, the marker
@@ -370,14 +408,18 @@
     // name that would overlap one already down waits
     const NREG = meta.labels.length;
     const labels = meta.labels.map(([name, x, y, z], i) => {
-      const e = el("span", "atlas-label"); e.textContent = name;
+      const e = el("span", "atlas-label lv0"); e.textContent = name;
       e.style.setProperty("--sw", `var(--atlas-${(i % PAL) + 1})`);
-      return { e, p: [x, y, z], level: 0, rank: i };
+      return { e, p: [x, y, z], level: 0, rank: i, size: 1e6 };
     });
-    (meta.places || []).slice().sort((p, q) => p[4] - q[4] || q[5] - p[5]).forEach(([name, x, y, z, level], i) => {
-      const e = el("span", "atlas-label place"); e.textContent = name;
-      labels.push({ e, p: [x, y, z], level, rank: NREG + i });
+    (meta.places || []).slice().sort((p, q) => p[4] - q[4] || q[5] - p[5]).forEach(([name, x, y, z, level, size], i) => {
+      const e = el("span", `atlas-label place lv${Math.min(level, 4)}`); e.textContent = name;
+      labels.push({ e, p: [x, y, z], level, rank: NREG + i, size: size || 1 });
     });
+    // within a level, bigger clusters get bigger type
+    { const BASE = small ? [11.5, 10.5, 10, 10, 10] : [13, 12, 11.5, 10.5, 10], lo = [], hi = [];
+      for (const l of labels) { const v = Math.log2(l.size + 2), k = Math.min(l.level, 4); lo[k] = Math.min(lo[k] ?? v, v); hi[k] = Math.max(hi[k] ?? v, v); }
+      for (const l of labels) { const k = Math.min(l.level, 4), t = hi[k] > lo[k] ? (Math.log2(l.size + 2) - lo[k]) / (hi[k] - lo[k]) : 0.5; l.e.style.fontSize = (BASE[k] * (0.9 + 0.22 * t)).toFixed(1) + "px"; } }
     // on a lit map only the few names that hold the most dots stay, as quiet context; the hits
     // carry their own names
     const allLabels = labels.slice();
@@ -400,7 +442,8 @@
         e.addEventListener("click", (ev) => ev.preventDefault());   // opened on release, so a drag from a tag still orbits
         return e; });
     };
-    var sized = false;   // label sizes, measured once they are on the page
+    var sized = false, hud = null;
+    const ptPool = [], tileNames = new Map();   // label sizes, measured once they are on the page
     const flame = el("span", "atlas-flame"), tag = el("a", "atlas-tag"), peek = el("a", "atlas-peek");
     peek.hidden = true;
     const home = mode === "landing" && atlas.dataset.pos
@@ -456,7 +499,19 @@
       for (let j = 0; j < 3; j++) tt[j] = Math.max(-1.2, Math.min(1.2, tt[j] + d[j]));
       if (still) tgt.splice(0, 3, ...tt);
     };
+    // fly-to: eased in log zoom, rising out a little on the way when the trip is long
+    let flight = null, spin = null;
+    const land = () => { if (flight) { flight = null; tz = z; tt.splice(0, 3, ...tgt); } spin = null; };
+    const fly = (nz, nt) => {
+      spin = null;
+      if (still) { tz = z = nz; tt.splice(0, 3, ...nt); tgt.splice(0, 3, ...nt); dirty = true; return; }
+      const d = Math.hypot(nt[0] - tgt[0], nt[1] - tgt[1], nt[2] - tgt[2]);
+      flight = { t0: performance.now(), a: tgt.slice(), b: nt.slice(), l0: Math.log2(z), l1: Math.log2(nz),
+        dur: 650 + Math.min(650, d * 900), bump: Math.min(1.6, d * Math.min(z, nz) * 1.1) };
+      tz = nz; tt.splice(0, 3, ...nt); dirty = true;
+    };
     const zoomAt = (x, y, f) => {
+      land();
       const nz = Math.max(1, Math.min(24, tz * f)), S = base * tz;
       // keep the spot under the pointer where it is
       const k = 1 - tz / nz;
@@ -465,7 +520,7 @@
       if (still) { z = tz; tgt.splice(0, 3, ...tt); }
       unaim();
     };
-    const reset = () => { tz = 1; tt.fill(0); if (still) { z = 1; tgt.fill(0); } };
+    const reset = () => fly(1, [0, 0, 0]);
     // send the camera to the dots: centred on the centre or their median, sized to the nearer 80%
     // of them so a stray dot far off does not pull the view wide
     const fit = () => {
@@ -474,17 +529,14 @@
       const med = center || [0, 1, 2].map((j) => { const v = pts.map((h) => h.p[j]).sort((a, b) => a - b); return v[v.length >> 1]; });
       const ds = pts.map((h) => Math.hypot(h.p[0] - med[0], h.p[1] - med[1], h.p[2] - med[2])).sort((a, b) => a - b);
       const r = Math.max(0.05 * reach, ds[Math.min(ds.length - 1, Math.floor(ds.length * (center ? 0.6 : 0.8)))]);
-      tz = Math.max(1, Math.min(24, (0.9 * reach) / r));
-      for (let j = 0; j < 3; j++) tt[j] = Math.max(-1.2, Math.min(1.2, med[j]));
-      if (still) { z = tz; tgt.splice(0, 3, ...tt); }
-      dirty = true;
+      fly(Math.max(1, Math.min(24, (0.9 * reach) / r)), med.map((v) => Math.max(-1.2, Math.min(1.2, v))));
     };
 
     // ---- the GPU side: positions and regions go up once; each frame only the camera changes ----
     const shader = (type, src) => { const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s); return s; };
     const prog = gl.createProgram();
     gl.attachShader(prog, shader(gl.VERTEX_SHADER, `
-      attribute vec3 p; attribute float r;
+      attribute vec3 p; attribute float r; attribute float den; uniform float fade, cov;
       uniform vec4 rot; uniform vec3 tgt; uniform vec2 view; uniform float S, size, focus;
       uniform vec2 wgt; uniform vec3 pal[8]; uniform vec3 mu; uniform float dim;
       varying vec4 col;
@@ -499,26 +551,114 @@
         int ri = int(mod(r, 8.0));
         vec3 c = mu;
         for (int i = 0; i < 8; i++) if (i == ri) c = pal[i];
-        float a = Z > 0.0 ? wgt.x : wgt.y;
+        // crowded ground draws each point fainter, sparse ground a little stronger: structure, not a wash
+        float a = (Z > 0.0 ? wgt.x : wgt.y) * clamp(pow(max(den, 0.05), -0.8), 0.06, 1.8) * fade * cov;
         if (!lit) { c = mu; a *= 0.3; }
         c = mix(c, mu, 1.0 - dim); a *= dim;
         col = vec4(c * a, a);
       }`));
     gl.attachShader(prog, shader(gl.FRAGMENT_SHADER, `precision mediump float; varying vec4 col; void main() { gl_FragColor = col; }`));
     gl.linkProgram(prog); gl.useProgram(prog);
-    const U = {}; for (const n of ["rot", "tgt", "view", "S", "size", "focus", "wgt", "pal", "mu", "dim"]) U[n] = gl.getUniformLocation(prog, n);
+    const U = {}; for (const n of ["rot", "tgt", "view", "S", "size", "focus", "wgt", "pal", "mu", "dim", "fade", "cov"]) U[n] = gl.getUniformLocation(prog, n);
     const attr = (name, data, n) => {
       const b = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, b); gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
       const l = gl.getAttribLocation(prog, name); gl.enableVertexAttribArray(l); gl.vertexAttribPointer(l, n, gl.FLOAT, false, 0, 0);
+      return b;
     };
-    attr("p", P, 3); attr("r", Float32Array.from(REG), 1);
+    const bP = attr("p", P, 3), bR = attr("r", Float32Array.from(REG), 1);
+    // local density: points per cell of a coarse grid, against the mean of occupied cells
+    const G = 32, DEN = new Float32Array(cap).fill(1); let gridC = null, gridMean = 1;
+    const cell = (o) => { const f = (v) => Math.max(0, Math.min(G - 1, Math.floor((v + 1) * 0.5 * G))); return (f(P[o]) * G + f(P[o + 1])) * G + f(P[o + 2]); };
+    const bD = attr("den", DEN, 1);
+    const regrid = (n) => {
+      gridC = new Uint32Array(G * G * G); for (let i = 0; i < n; i++) gridC[cell(i * 3)]++;
+      let occ = 0; for (const c of gridC) if (c) occ++; gridMean = n / Math.max(1, occ);
+    };
+    const density = (a, b) => {
+      if (!gridC || b <= a) return;
+      for (let i = a; i < b; i++) DEN[i] = gridC[cell(i * 3)] / gridMean;
+      gl.bindBuffer(gl.ARRAY_BUFFER, bD); gl.bufferSubData(gl.ARRAY_BUFFER, a * 4, DEN.subarray(a, b));
+    };
+    regrid(got); density(0, got);
+    // the rest of the overview, block by block, with a quiet progress note until it is all in
+    const loadNote = el("span", "atlas-load");
+    const showProg = () => { loadNote.hidden = got >= m; loadNote.textContent = `loading map ${Math.round((100 * got) / m)}%`; };
+    showProg();
+    if (reader) (async () => {
+      try {
+        while (got < m) {
+          const blocks = await pump();
+          for (const [a, k] of blocks) {
+            gl.bindBuffer(gl.ARRAY_BUFFER, bP); gl.bufferSubData(gl.ARRAY_BUFFER, a * 12, P.subarray(a * 3, (a + k) * 3));
+            gl.bindBuffer(gl.ARRAY_BUFFER, bR); gl.bufferSubData(gl.ARRAY_BUFFER, a * 4, Float32Array.from(REG.subarray(a, a + k)));
+          }
+          if (!blocks.length) break;
+          for (const [a, k] of blocks) density(a, a + k);
+          budget = Math.max(budget, got); projected = -1; dirty = true; showProg();
+        }
+      } catch {}
+      // the whole overview is in: a finer census of where points crowd
+      regrid(got); density(0, got); for (let s = 0; s < SLOTS; s++) if (slots[s].n) density(m + s * LEAF, m + s * LEAF + slots[s].n);
+      loadNote.hidden = true; dirty = true;
+    })();
+    // ---- detail tiles: when zoomed in, the tiles near the view are fetched into free slots ----
+    if (meta.tiles) fetch("/api/atlas/tiles" + v).then((r) => r.json()).then((t) => { tiles = t; dirty = true; }).catch(() => {});
+    let inflight = 0, wantKey = "", nearSlots = [];
+    // what a pointer can pick: a 250k sample of the overview (plenty at a glance), and once zoomed,
+    // the dozen loaded tiles nearest the view, where the detail is
+    const PICK = 250000;
+    const pickRanges = () => {
+      const r = [[0, Math.min(got, budget, PICK)]];
+      if (z >= DETAIL) for (const s of nearSlots) if (slots[s].n) r.push([m + s * LEAF, m + s * LEAF + slots[s].n]);
+      return r;
+    };
+    const loadTile = (t, s) => {
+      const sl = slots[s]; sl.t = t; sl.n = 0; inflight++;
+      fetch(`/api/atlas/tile${v}&t=${t}`).then((r) => r.arrayBuffer()).then((b) => {
+        if (sl.t !== t) return;
+        const n0 = b.byteLength / 12, n = Math.min(n0, LEAF), a = m + s * LEAF;
+        ids.set(new Uint32Array(b, 0, n), a);
+        const raw = new Uint16Array(b, n0 * 4, n0 * 3), q = new Float32Array(n * 3);
+        for (let i = 0; i < n * 3; i++) q[i] = raw[i] / 32767.5 - 1;
+        P.set(q, a * 3); const rg = new Uint8Array(b, n0 * 10, n); REG.set(rg, a);
+        gl.bindBuffer(gl.ARRAY_BUFFER, bP); gl.bufferSubData(gl.ARRAY_BUFFER, a * 12, q);
+        gl.bindBuffer(gl.ARRAY_BUFFER, bR); gl.bufferSubData(gl.ARRAY_BUFFER, a * 4, Float32Array.from(rg));
+        sl.n = n; sl.at = performance.now(); density(a, a + n); projected = -1; dirty = true; wantKey = "";
+      }).catch(() => { if (sl.t === t) sl.t = -1; }).finally(() => { inflight--; dirty = true; });
+    };
+    const wantTiles = () => {
+      if (!tiles.length || z < DETAIL) return;
+      const r = (1.15 * Math.min(w, h)) / (base * z), key = [tgt.map((x) => x.toFixed(3)), r.toFixed(3)].join();
+      if (key === wantKey && !inflight) return;
+      // tiles whose cube comes within r of the view's centre, nearest first
+      const near = [];
+      tiles.forEach(([x, y, zz, e], t) => {
+        let d = 0;
+        for (const [c, lo] of [[tgt[0], x], [tgt[1], y], [tgt[2], zz]]) { const q = Math.max(lo - c, 0, c - lo - e); d += q * q; }
+        if (d < r * r) near.push([d, t]);
+      });
+      near.sort((a, b) => a[0] - b[0]);
+      const want = new Set(near.slice(0, SLOTS).map((x) => x[1]));
+      wantKey = key;
+      const now = frames;
+      const order = near.slice(0, 12).map((x) => x[1]);
+      nearSlots = order.map((t) => slots.findIndex((sl) => sl.t === t)).filter((s) => s >= 0);
+      for (const sl of slots) if (want.has(sl.t)) { sl.used = now; want.delete(sl.t); }
+      for (const t of want) {
+        if (inflight >= 4) { wantKey = ""; break; }
+        // the free slot, or the one least recently wanted
+        let s = slots.findIndex((sl) => sl.t < 0);
+        if (s < 0) { s = 0; for (let i = 1; i < SLOTS; i++) if (slots[i].used < slots[s].used) s = i; if (slots[s].used === now) break; }
+        slots[s].used = now; loadTile(t, s);
+      }
+    };
     gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
     // the CPU knows where points are on screen only when it needs to: picking, the marker
     let projected = -1, frames = 0;
     const projectAll = () => {
       if (projected === frames) return; projected = frames;
       const hw = w / 2, hh = h / 2, S = base * z, t0 = tgt[0], t1 = tgt[1], t2 = tgt[2];
-      for (let i = 0, o = 0; i < m; i++, o += 3) {
+      for (const [i0, i1] of pickRanges()) for (let i = i0, o = i0 * 3; i < i1; i++, o += 3) {
         const x = P[o] - t0, y = P[o + 1] - t1, zz = P[o + 2] - t2;
         const X = x * cy + zz * sy, Z0 = -x * sy + zz * cy, Z = y * sx + Z0 * cx, k = 1 / (1 + Z * 0.25);
         SX[i] = hw + X * k * S; SY[i] = hh - (y * cx - Z0 * sx) * k * S; SZ[i] = Z;
@@ -537,14 +677,14 @@
       return [w / 2 + X * k * S, h / 2 - Y * k * S, Z];
     };
     const put = (e, x, y, shift) => { e.style.transform = `translate(${Math.round(x)}px,${Math.round(y)}px) translate(${shift})`; };
-    let last = 0, drag = null, seen = true, near = null;
+    let last = 0, drag = null, seen = true, near = null, ema = 0, turnK = 1;
     const frame = (now) => {
       requestAnimationFrame(frame);
-      if (!seen || document.hidden) return;
-      const moving = Math.abs(tz - z) > 0.002 * tz || tt.some((v, j) => Math.abs(v - tgt[j]) > 0.0005 / tz);
+      if (!benching && (!seen || document.hidden)) return;
+      const moving = !!flight || !!spin || Math.abs(tz - z) > 0.002 * tz || tt.some((v, j) => Math.abs(v - tgt[j]) > 0.0005 / tz);
       const zoomed = tz > 1.001;
       // hold still while a point is being read, a region is focused, or the map is zoomed
-      const turning = !lit && !still && !drag && aim < 0 && focus < 0 && !zoomed;
+      const turning = !lit && !still && !drag && aim < 0 && focus < 0 && !zoomed && !hold;
       const gliding = cur && target && Math.abs(cur[0] - target.p[0]) + Math.abs(cur[1] - target.p[1]) + Math.abs(cur[2] - target.p[2]) > 1e-4;
       const nw = atlas.clientWidth, nh = atlas.clientHeight;
       // a still map is not drawn again until something changes
@@ -553,28 +693,79 @@
       if (!drag && !pinch && !moving && !dirty && now - last < 32) return;
       dirty = false; frames++;
       const dt = Math.min(100, now - last); last = now;
+      // frames that come back to back say how the GPU keeps up: draw a smaller sample when they run
+      // slow, grow back when there is room, and draw everything once the map comes to rest
+      const busy = drag || pinch || moving;   // the idle turn runs at 30fps on purpose: not a signal
+      if (busy && dt < 100 && !benching) {
+        ema = ema ? ema * 0.85 + dt * 0.15 : dt;
+        if (ema > 24 && budget > 200000) budget = Math.max(200000, Math.floor(budget * 0.85));
+        else if (ema < 15 && budget < got) budget = Math.min(got, Math.ceil(budget * 1.1));
+      } else if (!busy && budget < got) { budget = got; dirty = true; }
       if (nw !== w || nh !== h) {
-        w = nw; h = nh; cv.width = top.width = w; cv.height = top.height = h;   // one canvas pixel per CSS pixel
+        w = nw; h = nh; cv.width = top.width = w; cv.height = top.height = h; hud = null;   // one canvas pixel per CSS pixel
         gl.viewport(0, 0, w, h);
         // fill the height; the near side swells with perspective, so leave it room
         base = Math.min(w * 0.5, h * 0.58) / reach;
       }
-      if (moving) { const e = 0.25; z += (tz - z) * e; for (let j = 0; j < 3; j++) tgt[j] += (tt[j] - tgt[j]) * e; }
+      // a released drag keeps going and slows; wheel and buttons ease in log zoom at any frame rate
+      if (spin) {
+        const s = Math.min(dt, 50);
+        if (spin.pu !== undefined) move(spin.pu * s, spin.pv * s);
+        else { ry += spin.vry * s; rx = Math.max(-1.5, Math.min(1.5, rx + spin.vrx * s)); }
+        const k = Math.exp(-s / 280); for (const key in spin) spin[key] *= k;
+        if (Object.values(spin).every((v) => Math.abs(v) < 3e-5)) spin = null;
+      }
+      if (flight) {
+        const t = Math.min(1, (now - flight.t0) / flight.dur), e = t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
+        z = Math.max(0.8, Math.pow(2, flight.l0 + (flight.l1 - flight.l0) * e - flight.bump * Math.sin(Math.PI * e)));
+        for (let j = 0; j < 3; j++) tgt[j] = flight.a[j] + (flight.b[j] - flight.a[j]) * e;
+        if (t >= 1) { flight = null; z = tz; tgt.splice(0, 3, ...tt); }
+      } else if (moving) { const e = 1 - Math.exp(-dt / 75); z *= Math.pow(tz / z, e); for (let j = 0; j < 3; j++) tgt[j] += (tt[j] - tgt[j]) * e; }
       else { z = tz; tgt.splice(0, 3, ...tt); }
       atlas.classList.toggle("zoomed", zoomed); resetBtn.hidden = !zoomed;
-      if (turning) ry += dt * 0.00013;
+      // the turn stops while a preview is open and eases back in after
+      if (turning) { turnK = Math.min(1, turnK + dt / 1200); ry += dt * 0.00013 * turnK * turnK; } else turnK = 0;
       cy = Math.cos(ry); sy = Math.sin(ry); cx = Math.cos(rx); sx = Math.sin(rx);
       if (gliding) for (let j = 0; j < 3; j++) cur[j] += (target.p[j] - cur[j]) * 0.12;
 
       // points grow as the map is zoomed, so they stay big enough to point at; spread apart,
       // each weighs more, so the ground keeps its colour
-      const d = Math.min(6, 1 + Math.floor(Math.log2(z) * 1.2)), boost = Math.min(2.2, Math.sqrt(z));
+      // size grows smoothly: whole pixels for crisp squares, with the fraction carried as coverage
+      const sz = Math.min(7, 1 + Math.max(0, Math.log2(z)) * 1.25), d = Math.floor(sz), boost = Math.min(2.2, Math.sqrt(z));
       gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT);
       gl.uniform4f(U.rot, cy, sy, cx, sx); gl.uniform3f(U.tgt, tgt[0], tgt[1], tgt[2]);
       gl.uniform2f(U.view, w, h); gl.uniform1f(U.S, base * z); gl.uniform1f(U.size, d);
-      gl.uniform1f(U.focus, focus); gl.uniform2f(U.wgt, Math.min(0.9, 0.2 * boost), Math.min(0.95, 0.42 * boost));
+      gl.uniform1f(U.focus, focus); 
+      // aim for the same ink per pixel at any zoom: about how many points land in view, times their area
+      const rr0 = ranges(), ovN = rr0[0][1] - rr0[0][0], tileN = rr0.slice(1).reduce((s, [a, b]) => s + b - a, 0);
+      // a tile counts by the share of it inside the view's column
+      const rv = (0.5 * Math.hypot(w, h)) / (base * z);
+      let tileVis = 0;
+      if (z >= DETAIL) for (let s = 0; s < SLOTS; s++) {
+        const sl = slots[s]; if (!sl.n || !tiles[sl.t]) continue;
+        const [x0, y0, z0, e] = tiles[sl.t]; let dd = 0;
+        for (const [c, lo] of [[tgt[0], x0], [tgt[1], y0], [tgt[2], z0]]) { const q = Math.max(lo - c, 0, c - lo - e); dd += q * q; }
+        if (dd < rv * rv) tileVis += sl.n * Math.min(1, (2 * rv / e) ** 2);
+      }
+      const vis = ovN / Math.max(1, z ** 1.7) + tileVis;
+      // where the view is still crowded, points stay small enough to sit side by side
+      const dv = Math.max(Math.min(d, z >= 8 ? 3 : 1), Math.min(d, Math.floor(Math.sqrt((0.45 * w * h) / Math.max(1, vis)))));
+      if (dv !== d) gl.uniform1f(U.size, dv);
+      const ink = Math.min(0.9, ((lit ? 0.16 : 0.07) * w * h) / Math.max(1, vis * dv * dv));   // a lit map is dimmed after: start it stronger
+      // far in, few points are left in view: each should read as a clear dot
+      const deep = Math.max(0, Math.min(1, (z - 6) / 12)), inkD = Math.max(ink, deep * (lit ? 0.25 : 0.15));
+      gl.uniform2f(U.wgt, inkD, Math.min(0.95, inkD * 2.1));
       gl.uniform3fv(U.pal, pal); gl.uniform3fv(U.mu, mu); gl.uniform1f(U.dim, lit ? 0.32 : 1);
-      gl.drawArrays(gl.POINTS, 0, m);
+      gl.uniform1f(U.cov, 1);
+      // the overview, then each tile, fading in as it lands and as the map is zoomed past DETAIL
+      const rr = ranges(), zf = Math.max(0, Math.min(1, (z - DETAIL) / (DETAIL * 0.6)));
+      gl.uniform1f(U.fade, 1); gl.drawArrays(gl.POINTS, rr[0][0], rr[0][1] - rr[0][0]);
+      for (let s = 0; s < SLOTS; s++) {
+        const sl = slots[s]; if (!sl.n || z < DETAIL) continue;
+        const f = zf * Math.min(1, (now - (sl.at || 0)) / 450); if (f < 1) dirty = true;
+        gl.uniform1f(U.fade, f); gl.drawArrays(gl.POINTS, m + s * LEAF, sl.n);
+      }
+      wantTiles();
 
       // by hand, on top: the marker's neighbourhood, the point under the pointer and its connections;
       // not amber: the marker is the only flame
@@ -596,6 +787,7 @@
       if (aim >= 0) {
         const o = aim * 3, a = project(P[o], P[o + 1], P[o + 2]);
         SX[aim] = a[0]; SY[aim] = a[1];
+        if (!peek.hidden) placePeek(a[0], a[1]);
         const ends = near ? near.map((p) => project(...p)) : [];
         ends.forEach((q, j) => {
           g.globalAlpha = 0.55 - j * 0.03;
@@ -633,8 +825,16 @@
         g.fillStyle = line; g.strokeStyle = line;
       }
       if (!sized) { for (const l of labels) { l.w = l.e.offsetWidth + 6; l.h = l.e.offsetHeight + 4; } sized = true; }
-      // smaller places join as the map is zoomed: the next level at 2.2x, the finest at 6x
-      const deepest = lit ? 9 : z >= 6 ? 2 : z >= 2.2 ? 1 : 0, down = [];
+      // names keep off the title, the footer and the buttons
+      if (!hud) {
+        const ar = atlas.getBoundingClientRect(); hud = [];
+        const box = (r, px, py) => { if (r.width) hud.push([r.left - ar.left - px, r.top - ar.top - py, r.right - ar.left + px, r.bottom - ar.top + py]); };
+        const t = atlas.parentElement?.querySelector(".display");
+        if (t) { const rg = document.createRange(); rg.selectNodeContents(t); box(rg.getBoundingClientRect(), 18, 12); }
+        for (const e of atlas.parentElement?.querySelector(".atlas-foot")?.children || []) box(e.getBoundingClientRect(), 8, 6);
+        for (const e of [zoomBox, closeBtn]) if (e) box(e.getBoundingClientRect(), 8, 6);
+      }
+      const down = hud.slice();
       htags.forEach((e, k) => {
         const t = hits[k];
         if (!e.w) { e.w = e.offsetWidth + 4; e.h = e.offsetHeight + 4; }
@@ -644,27 +844,79 @@
         e.classList.toggle("off", !ok);
         if (ok) { down.push([x0, y0, x0 + e.w, y0 + e.h]); put(e, t.x, t.y, right ? "calc(-100% - 8px),-50%" : "8px,-50%"); }
       });
+      // each level of names comes in over a stretch of zoom (full at 1x, 2.2x, 5x, 10x, 17x) and
+      // stays, faded, while the next comes in under it. the strongest and biggest are laid down
+      // first; a name that would overlap one already down waits; a view holds ~20 at most
+      const lz = Math.log2(z), cand = [], LZ = [0, 1.14, 2.32, 3.32, 4.09];
+      const sm = (e0, e1, x) => { const t = Math.max(0, Math.min(1, (x - e0) / (e1 - e0))); return t * t * (3 - 2 * t); };
       for (const l of labels) {
-        let show = l.level <= deepest;
-        const q = project(...l.p);
-        if (show) {
-          const x0 = q[0] - l.w / 2, y0 = q[1] - l.h / 2;
-          show = q[2] > -2.5 && x0 > 4 && y0 > 4 && x0 + l.w < w - 4 && y0 + l.h < h - 4
-            && !down.some((b) => x0 < b[2] && x0 + l.w > b[0] && y0 < b[3] && y0 + l.h > b[1]);
-          if (show) { down.push([x0, y0, x0 + l.w, y0 + l.h]); put(l.e, q[0], q[1], "-50%,-50%"); }
+        let a = 1;
+        if (!lit) {
+          const lv = Math.min(l.level, 4), z0 = LZ[lv];
+          a = lv === 0 ? 1 : sm(z0 - 0.85, z0, lz);
+          if (lv < 4) { const out = sm(LZ[lv + 1] - 0.3, LZ[lv + 1] + 0.7, lz); a *= 1 - 0.62 * out; l.parent = out > 0.3; } else l.parent = false;
         }
-        l.e.classList.toggle("off", !show);
-        if (show && l.level === 0 && !lit) l.e.style.opacity = focus >= 0 && focus !== l.rank ? 0.35 : q[2] > 0.25 && !zoomed ? 0.35 : 1;
+        l.a = a;
+        if (a < 0.06) continue;
+        // a parent fading back keeps its place among its children, so the nesting stays readable
+        l.q = project(...l.p); l.pri = a * Math.log2(l.size + 2) + (l.parent ? 4 : 0) + (a > 0.9 ? l.level * 1.5 : 0);
+        cand.push(l);
       }
+      cand.sort((p, q) => q.pri - p.pri);
+      const on = new Set(), most = small ? (z >= 9 ? 6 : 10) : z >= 9 ? 14 : 22;
+      for (const l of cand) {
+        if (on.size >= most) break;
+        const q = l.q, x0 = q[0] - l.w / 2, y0 = q[1] - l.h / 2;
+        if (!(q[2] > -2.5 && x0 > 4 && y0 > 4 && x0 + l.w < w - 4 && y0 + l.h < h - 4)) continue;
+        if (down.some((b) => x0 < b[2] && x0 + l.w > b[0] && y0 < b[3] && y0 + l.h > b[1])) continue;
+        down.push([x0 - 6, y0 - 3, x0 + l.w + 6, y0 + l.h + 3]); put(l.e, q[0], q[1], "-50%,-50%"); on.add(l);
+      }
+      for (const l of labels) {
+        if (!on.has(l)) { if (!l.off) { l.e.classList.add("off"); l.off = true; } continue; }
+        if (l.off) { l.e.classList.remove("off"); l.off = false; }
+        let op = l.a;
+        if (l.level === 0 && !lit) op *= focus >= 0 && focus !== l.rank ? 0.35 : l.q[2] > 0.25 && !zoomed ? 0.35 : 1;
+        const s = op.toFixed(2); if (l.op !== s) { l.e.style.opacity = s; l.op = s; }
+      }
+      // far in, the most linked-to articles among the points carry their titles
+      const pt = lit ? 0 : Math.max(0, Math.min(1, (z - 8) / 5));
+      let nt = 0;
+      if (pt > 0 && meta.tiles) {
+        const cands = [];
+        for (const s of nearSlots) {
+          const sl = slots[s]; if (!sl.n) continue;
+          const names = tileNames.get(sl.t);
+          if (names === undefined) { tileNames.set(sl.t, null); fetch(`/api/atlas/tile-names${v}&t=${sl.t}`).then((r) => (r.ok ? r.json() : [])).then((n) => { tileNames.set(sl.t, n); dirty = true; }).catch(() => {}); continue; }
+          if (names) names.forEach(([k, title], r) => { if (k < sl.n) cands.push([r, m + s * LEAF + k, title]); });
+        }
+        cands.sort((p, q) => p[0] - q[0]);
+        for (const [, i, title] of cands) {
+          if (nt >= (small ? 5 : 12)) break;
+          const o = i * 3, q = project(P[o], P[o + 1], P[o + 2]);
+          if (q[2] < -2.5 || q[0] < 10 || q[1] < 10 || q[0] > w - 10 || q[1] > h - 10) continue;
+          const e = ptPool[nt] || (ptPool[nt] = el("span", "atlas-ptitle"));
+          if (e.textContent !== title) { e.textContent = title; e._w = e.offsetWidth + 8; e._h = e.offsetHeight + 4; }
+          const x0 = q[0] + 5, y0 = q[1] - e._h / 2;
+          if (x0 + e._w > w - 4 || down.some((b) => x0 < b[2] && x0 + e._w > b[0] && y0 < b[3] && y0 + e._h > b[1])) continue;
+          down.push([x0 - 4, y0 - 2, x0 + e._w + 4, y0 + e._h + 2]); put(e, q[0], q[1], "7px,-50%");
+          e.style.opacity = pt.toFixed(2); e.hidden = false; nt++;
+        }
+      }
+      for (let k = nt; k < ptPool.length; k++) ptPool[k].hidden = true;
       if (cur) {
         const q = project(...cur);
         put(flame, q[0], q[1], "-50%,-50%");
         put(tag, q[0], q[1], q[0] > w * 0.6 ? "calc(-100% - 10px),-50%" : "10px,-50%");
       }
+      // anything another module lays on top (walk mode, the reading trail)
+      if (o.overlay) { g.globalAlpha = 1; o.overlay(g, project, d, w, h); g.globalAlpha = 1; g.fillStyle = line; g.strokeStyle = line; }
     };
     // ---- the dot under the pointer, or the hit a list points at ----
     let ring = null;
     const htag = el("a", "atlas-tag"); htag.hidden = true;
+    // a dot opened: another module (walk mode) may take it instead of the page following it
+    const go = (t) => { if (!o.onPick || !o.onPick(t)) location.href = t.href; };
+    htag.addEventListener("click", (e) => { if (ring && o.onPick && o.onPick(ring)) e.preventDefault(); });
     const lightHit = (t) => {
       if (t === ring) return;
       ring = t; dirty = true;
@@ -723,13 +975,14 @@
       const [x, y] = local(e);
       const r = 14 + 2 * Math.min(6, Math.log2(z) * 1.2);
       let best = -1, bd = r * r;
-      for (let i = 0; i < m; i++) {               // any point can be picked; titles for most arrive with the preview
+      for (const [i0, i1] of pickRanges()) for (let i = i0; i < i1; i++) {   // the drawn points near enough to matter; titles for most arrive with the preview
         const dd = (SX[i] - x) ** 2 + (SY[i] - y) ** 2 + (SZ[i] > 0 ? 40 : 0);   // prefer the near side
         if (dd < bd) { bd = dd; best = i; }
       }
       return best;
     };
-    const unaim = () => { dirty = true; aim = -1; near = null; if (peekCtl) peekCtl.abort(); peek.hidden = true; atlas.classList.remove("aim"); };
+    const idle = window.requestIdleCallback ? (f) => requestIdleCallback(f, { timeout: 120 }) : (f) => setTimeout(f, 16);
+    const unaim = () => { clearTimeout(dwellT); dirty = true; aim = -1; near = null; if (peekCtl) peekCtl.abort(); peek.hidden = true; atlas.classList.remove("aim"); };
     const node = (t, text) => { const e = document.createElement(t); e.textContent = text; return e; };
     const show = (i, tap) => {
       const [src, title] = titles[i] || ["", "…"], p = peeks.get(ids[i]);
@@ -737,11 +990,30 @@
       if (p && p.lead) peek.append(node("span", p.lead));
       near = p && p.near && p.near.length ? p.near : null; dirty = true;
       peek.href = "/atlas/open?id=" + ids[i]; peek.classList.toggle("tap", tap); peek.hidden = false;
-      // beside the point, flipped to stay inside the map
-      const pw = peek.offsetWidth, ph = peek.offsetHeight;
-      const x = SX[i] + 16 + pw > w ? SX[i] - 16 - pw : SX[i] + 16, y = Math.min(h - ph - 8, Math.max(8, SY[i] - 14));
-      peek.style.transform = `translate(${Math.round(Math.max(8, x))}px,${Math.round(y)}px)`;
+      peek._w = peek.offsetWidth; peek._h = peek.offsetHeight;
+      placePeek(SX[i], SY[i]);
     };
+    // beside the point, flipped to stay inside the map; moved each frame as the point moves
+    const placePeek = (px, py) => {
+      const pw = peek._w || 0, ph = peek._h || 0;
+      const x = px + 16 + pw > w ? px - 16 - pw : px + 16, y = Math.min(h - ph - 8, Math.max(8, py - 14));
+      const t = `translate(${Math.round(Math.max(8, x))}px,${Math.round(y)}px)`;
+      if (peek._t !== t) { peek.style.transform = t; peek._t = t; }
+    };
+    // when the browser is idle, fetch previews for the few points around the open one
+    const prefetch = (i) => idle(() => {
+      if (aim !== i) return;
+      projectAll();
+      const x = SX[i], y = SY[i], c = [];
+      for (const [a0, a1] of pickRanges()) for (let k = a0; k < a1; k++) {
+        const dd = (SX[k] - x) ** 2 + (SY[k] - y) ** 2;
+        if (k !== i && dd < 6400 && SZ[k] > -2.5) c.push([dd, k]);
+      }
+      c.sort((p, q) => p[0] - q[0]);
+      const todo = c.slice(0, 4).map((v) => ids[v[1]]).filter((id) => !peeks.has(id));
+      (async () => { for (const id of todo) { if (aim !== i || peekBusy) return; try { const p = await fetch("/api/atlas/peek?id=" + id).then((r) => (r.ok ? r.json() : null)); if (p) peeks.set(id, p); } catch {} } })();
+    });
+    let peekBusy = false;
     const point = (i, tap) => {
       if (i === aim) return;
       unaim();
@@ -749,12 +1021,18 @@
       aim = i; dirty = true; atlas.classList.add("aim");
       show(i, tap);                                 // title and source at once, from the loaded titles
       const id = ids[i];
-      if (peeks.has(id)) return;
-      peekCtl = new AbortController();              // the opening line and the connections follow
-      fetch("/api/atlas/peek?id=" + id, { signal: peekCtl.signal })
+      if (peeks.has(id)) { prefetch(i); return; }
+      // the opening line and the connections follow: one request at a time (a newer aim aborts
+      // the older), cached, and laid out when the browser is idle rather than inside a frame
+      if (peekCtl) peekCtl.abort();
+      const ctl = peekCtl = new AbortController(); peekBusy = true;
+      fetch("/api/atlas/peek?id=" + id, { signal: ctl.signal })
         .then((r) => (r.ok ? r.json() : null))
-        .then((p) => { if (!p) return; peeks.set(id, p); if (aim === i) show(i, tap); })
-        .catch(() => {});
+        .then((p) => {
+          if (!p) return; peeks.set(id, p);
+          if (aim === i) idle(() => { if (aim === i) { show(i, tap); prefetch(i); } });
+        })
+        .catch(() => {}).finally(() => { if (peekCtl === ctl) peekBusy = false; });
     };
 
     // ---- pointers ----
@@ -763,7 +1041,16 @@
     // with a mouse the preview follows the pointer, a click opens the article and a double
     // click zooms in; by touch, a tap shows the preview and tapping the preview opens it
     const touches = new Map();
-    let pinch = null, clickT = 0, lastClick = null;
+    let pinch = null, clickT = 0, lastClick = null, hoverE = null, hoverQ = 0, anchor = null, dwellT = 0;
+    const retarget = () => {
+      if (aim < 0 || !hoverE || drag) return;
+      const [x, y] = local(hoverE), o = aim * 3, q = project(P[o], P[o + 1], P[o + 2]);
+      const dd = Math.hypot(q[0] - x, q[1] - y);
+      if (dd < 9) return;                                  // still on it
+      const j = nearest(hoverE);
+      if (j >= 0 && j !== aim) { point(j, false); return; }
+      if (dd > 44) { unaim(); anchor = null; }
+    };
     const chrome = (t) => t === tag || t === htag || t === closeBtn || peek.contains(t) || zoomBox.contains(t) || labels.some((l) => l.e === t);
     atlas.addEventListener("contextmenu", (e) => { if (!chrome(e.target)) e.preventDefault(); });
     let engaged = false, hintT = 0;
@@ -774,6 +1061,7 @@
       if (chrome(e.target)) return;
       if (shut()) { expand(); return; }
       if (ringed()) return;
+      land();
       touches.set(e.pointerId, local(e));
       try { atlas.setPointerCapture(e.pointerId); } catch {}
       if (touches.size === 2) {
@@ -799,29 +1087,47 @@
         if (e.pointerType !== "mouse" || chrome(e.target) || shut()) return;
         const t = hits[htags.indexOf(e.target.closest?.(".hit-tag"))] || (lit ? hitAt(e) : null);
         if (lit) { lightHit(t); atlas.classList.toggle("aim", !!t); }
-        if (!t) point(nearest(e), false); else if (aim >= 0) unaim();
+        if (t) { if (aim >= 0) unaim(); return; }
+        // a preview opens once the pointer settles (~90 ms within a few pixels, so a hand's tremor
+        // still counts) and then sticks: it follows its point as the map turns, swaps in place when
+        // the pointer reaches another point, and closes only when the pointer leaves the neighbourhood.
+        // the map turning under a still pointer never opens one
+        hoverE = { clientX: e.clientX, clientY: e.clientY };
+        if (aim >= 0) { if (!hoverQ) hoverQ = requestAnimationFrame(() => { hoverQ = 0; retarget(); }); return; }
+        if (!anchor || Math.hypot(e.clientX - anchor[0], e.clientY - anchor[1]) > 5) {
+          anchor = [e.clientX, e.clientY]; clearTimeout(dwellT);
+          dwellT = setTimeout(() => { if (hoverE && !drag && !pinch && aim < 0) point(nearest(hoverE), false); }, 90);
+        }
         return;
       }
       const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
       if (Math.abs(dx) + Math.abs(dy) > 5 && !drag.moved) { drag.moved = true; atlas.classList.add(drag.pan ? "panning" : "turning"); unaim(); }
       if (!drag.moved) return;
+      const dtm = Math.max(4, e.timeStamp - (drag.t || e.timeStamp - 16)); drag.t = e.timeStamp;
       if (drag.pan) {
-        const S = base * tz;
-        move(-(e.clientX - drag.lx) / S, (e.clientY - drag.ly) / S); tgt.splice(0, 3, ...tt);
+        const S = base * tz, du = -(e.clientX - drag.lx) / S, dv = (e.clientY - drag.ly) / S;
+        move(du, dv); tgt.splice(0, 3, ...tt);
+        drag.vu = du / dtm; drag.vv = dv / dtm;
         drag.lx = e.clientX; drag.ly = e.clientY;
-      } else { ry = drag.ry + dx * 0.007; rx = Math.max(-1.5, Math.min(1.5, drag.rx + dy * 0.007)); }
+      } else {
+        const nry = drag.ry + dx * 0.007, nrx = Math.max(-1.5, Math.min(1.5, drag.rx + dy * 0.007));
+        drag.vry = (nry - ry) / dtm; drag.vrx = (nrx - rx) / dtm; ry = nry; rx = nrx;
+      }
     });
     const release = (e) => {
       if (ringed()) { touches.delete(e.pointerId); drag = null; return; }
       touches.delete(e.pointerId);
       if (pinch) { if (touches.size < 2) pinch = null; drag = null; return; }
       const was = drag; drag = null; atlas.classList.remove("turning", "panning");
+      // a flick keeps the map moving for a moment
+      if (was && was.moved && !still && e.type === "pointerup" && e.timeStamp - (was.t || 0) < 90)
+        spin = was.pan ? { pu: was.vu || 0, pv: was.vv || 0 } : { vry: was.vry || 0, vrx: was.vrx || 0 };
       if (!was || was.moved || was.pan || e.type !== "pointerup") return;
       const [x, y] = local(e);
-      if (was.tagged) { location.href = was.tagged.href; return; }
+      if (was.tagged) { go(was.tagged); return; }
       const hk = lit ? hitAt(e) : null;
-      if (hk && e.pointerType === "mouse") { location.href = hk.href; return; }
-      if (hk) { unaim(); if (ring === hk) location.href = hk.href; else lightHit(hk); return; }   // by touch: name it first; the name opens it
+      if (hk && e.pointerType === "mouse") { go(hk); return; }
+      if (hk) { unaim(); if (ring === hk) go(hk); else lightHit(hk); return; }   // by touch: name it first; the name opens it
       if (e.pointerType !== "mouse") { point(nearest(e), true); return; }
       // a second click soon after, near the first, is a double click: zoom in there
       if (lastClick && e.timeStamp - lastClick.t < 280 && Math.hypot(x - lastClick.x, y - lastClick.y) < 8) {
@@ -887,6 +1193,22 @@
     });
 
     const items = (list) => (list || []).filter((t) => t && t.p);
+    // debugging: atlas._bench(n) draws n turning frames and times them, with the GPU finished
+    // debugging: atlas._view(ry, rx, zoom, [x, y, z]) puts the camera somewhere exact, held still
+    atlas._view = (ry_, rx_, zoom, t) => { ry = ry_; rx = rx_; tz = z = zoom; tt.splice(0, 3, ...t); tgt.splice(0, 3, ...t); hold = true; dirty = true; };
+    var hold = false;
+    atlas._den = () => ({ gridMean, got, sample: Array.from(DEN.subarray(0, 8)).map((x) => +x.toFixed(2)), loc: gl.getAttribLocation(prog, "den") });
+    var benching = false;
+    atlas._bench = (n = 30, zoom = 1) => {
+      benching = true;
+      tz = z = zoom; const ms = [], t0 = performance.now();
+      for (let i = 0; i < n; i++) { ry += 0.02; dirty = true; const a = performance.now(); frame(t0 + i * 40 + 1e6); gl.finish(); ms.push(performance.now() - a); }
+      ms.sort((x, y) => x - y);
+      const r = atlas.getBoundingClientRect(), hv = [];
+      for (let i = 0; i < 10; i++) { ry += 0.02; frames++; const a = performance.now(); nearest({ clientX: r.left + r.width * (0.3 + i * 0.04), clientY: r.top + r.height * 0.5 }); hv.push(performance.now() - a); }
+      hv.sort((x, y) => x - y); benching = false;
+      return { w, h, drawn: ranges().reduce((s, [a, b]) => s + b - a, 0), frameMedianMs: +ms[n >> 1].toFixed(1), frameP90Ms: +ms[Math.floor(n * 0.9)].toFixed(1), hoverMedianMs: +hv[5].toFixed(1) };
+    };
     return {
       setHits(list) { hits = items(list); tagHits(); relabel(); },
       setNeighbours(list) { nbrs = items(list); relabel(); },
@@ -894,6 +1216,12 @@
       setCenter(p) { center = p || null; dirty = true; },
       focus(k) { lightHit(hits[k] || null); },
       fit, reset,
+      // for modules built on the map (atlas-nav.js)
+      ringDot(t) { lightHit(t || null); },
+      open() { if (shut()) expand(); },
+      redraw() { dirty = true; },
+      project: (p) => project(...p),
+      el: atlas,
     };
   };
 
@@ -1013,14 +1341,17 @@
   // ---- the atlas on each page ----
   const atlasData = (root) => { try { return JSON.parse($("script.atlas-data", root)?.textContent || "{}"); } catch { return {}; } };
   const dotsOf = (list) => (list || []).map(([x, y, z, title, slug, cos]) => ({ p: [x, y, z], title, href: slug ? "/article/" + encodeURIComponent(slug) : "", cos }));
+  // modules built on the map (atlas-nav.js) hear about it here; they draw through root.onAtlasDraw
+  const overlayOf = (root) => (...a) => root.onAtlasDraw?.(...a);
+  const ready = (root, detail) => { root.atlas = detail; root.dispatchEvent(new CustomEvent("atlas-ready", { detail, bubbles: true })); };
   const bootAtlas = async (root) => {
     const mode = root.dataset.mode || "landing";
-    if (mode === "landing") { await createAtlas(root); return; }
+    if (mode === "landing") { const api = await createAtlas(root, { overlay: overlayOf(root) }); if (api) ready(root, { api, mode }); return; }
     if (mode === "search") {
       let rows = $$(".hit[data-pos]");
       if (!rows.length) return;
       const light = (k) => rows.forEach((r, j) => r.classList.toggle("lit", j === k));
-      const api = await createAtlas(root, { mode, compact: true, onHover: light });
+      const api = await createAtlas(root, { mode, compact: true, onHover: light, overlay: overlayOf(root) });
       if (!api) return;
       root.parentElement.classList.add("with-map");
       // rows (from the first page, or appended by "load more") become hits on the map
@@ -1037,12 +1368,13 @@
       };
       sync(); api.setNeighbours(dotsOf(atlasData(root).near)); api.fit();
       root.addEventListener("hits-added", sync);
+      ready(root, { api, mode });
       return;
     }
     if (mode === "article") {
       const d = atlasData(root);
       if (!d.self) return;
-      const api = await createAtlas(root, { mode, compact: true });
+      const api = await createAtlas(root, { mode, compact: true, overlay: overlayOf(root), onPick: (t) => !!root.onAtlasPick?.(t) });
       if (!api) return;
       const [me] = dotsOf([d.self]);
       const near = dotsOf(d.near), links = dotsOf(d.links);
@@ -1050,9 +1382,10 @@
       // map | ring, remembered
       const views = $(".amap-views", root.closest(".amap-wrap") || document);
       const ring = ringView(root, me, near, links);
-      if (!views || !ring) return;
+      if (!views || !ring) { ready(root, { api, mode, data: d, show: () => {} }); return; }
       views.hidden = false;
       const show = (view) => {
+        if (view === "ring" && root.classList.contains("walking")) view = "map";   // walk lives on the map
         root.classList.toggle("ringed", view === "ring");
         $$("button", views).forEach((b) => b.classList.toggle("on", b.dataset.view === view));
         try { localStorage.setItem("atlasView", view); } catch {}
@@ -1061,6 +1394,8 @@
       views.addEventListener("click", (e) => { const b = e.target.closest("button"); if (b) show(b.dataset.view); });
       let pref = "map"; try { pref = localStorage.getItem("atlasView") || "map"; } catch {}
       show(pref);
+      ready(root, { api, mode, data: d, show });
+      return;
     }
   };
   const atlasEl = $("#atlas");
