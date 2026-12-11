@@ -17,6 +17,7 @@ pub mod patent;
 pub mod redpajama_arxiv;
 pub mod s2orc;
 pub mod stackexchange;
+pub mod textbooks;
 pub mod thingiverse;
 pub mod wikiimages;
 pub mod wikilinks;

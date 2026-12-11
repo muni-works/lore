@@ -252,6 +252,23 @@ enum Command {
         #[arg(long)]
         skip_fts: bool,
     },
+    /// Build a textbook db (OpenStax CNXML repos, Wikibooks dump) into
+    /// `--db`: one article per section plus a `textbook_sections` side table.
+    /// Use a NEW db file; it never touches other sources.
+    TextbooksBuild {
+        /// Directory holding `osbooks-*` git checkouts.
+        #[arg(long)]
+        openstax: Option<String>,
+        /// Uncompressed enwikibooks pages-articles XML dump.
+        #[arg(long)]
+        wikibooks: Option<String>,
+        /// Skip Wikibooks pages shorter than this (raw wikitext chars).
+        #[arg(long, default_value = "1500")]
+        min_chars: usize,
+        /// Skip Wikibooks books with fewer qualifying pages than this.
+        #[arg(long, default_value = "3")]
+        min_pages: usize,
+    },
     /// Manage background jobs.
     Jobs {
         #[command(subcommand)]
@@ -447,6 +464,9 @@ fn main() -> anyhow::Result<()> {
         }
         Command::RebodyWikipedia { dump, threads, limit_pages, sample_out, skip_fts } => {
             cmd_rebody(&cli.db, &dump, threads, limit_pages, sample_out.as_deref(), skip_fts)
+        }
+        Command::TextbooksBuild { openstax, wikibooks, min_chars, min_pages } => {
+            cmd_textbooks_build(&cli.db, openstax.as_deref(), wikibooks.as_deref(), min_chars, min_pages)
         }
         Command::AliasesBuild { dump, out, threads, limit_pages } => {
             cmd_aliases_build(&cli.db, &dump, &out, threads, limit_pages)
@@ -686,6 +706,43 @@ fn cmd_collect(
 // ──────────────────────────────────────────────────────────────────────
 
 #[allow(clippy::too_many_arguments)]
+fn cmd_textbooks_build(
+    db_path: &str,
+    openstax: Option<&str>,
+    wikibooks: Option<&str>,
+    min_chars: usize,
+    min_pages: usize,
+) -> anyhow::Result<()> {
+    use lore_collect::textbooks::{self, BuildStats, Writer};
+    let db = lore_db::LoreDb::open(db_path)?;
+    db.conn().execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")?;
+    let mut w = Writer::new(&db)?;
+    if let Some(dir) = openstax {
+        let t = std::time::Instant::now();
+        let mut st = BuildStats::default();
+        let mut ws = BuildStats::default();
+        textbooks::openstax_cnxml::build(std::path::Path::new(dir), &mut st, |s| w.write(s, &mut ws))?;
+        st.sections = ws.sections;
+        st.stubs_skipped += ws.stubs_skipped;
+        println!("openstax {} ({:.1}s)", serde_json::to_string(&st)?, t.elapsed().as_secs_f64());
+    }
+    if let Some(path) = wikibooks {
+        let t = std::time::Instant::now();
+        let mut st = BuildStats::default();
+        let path = path.to_string();
+        let open = move || -> anyhow::Result<Box<dyn std::io::BufRead>> {
+            Ok(Box::new(std::io::BufReader::with_capacity(4 << 20, std::fs::File::open(&path)?)))
+        };
+        let mut ws = BuildStats::default();
+        textbooks::wikibooks::build(open, min_chars, min_pages, &mut st, |s| w.write(s, &mut ws))?;
+        st.sections = ws.sections;
+        st.stubs_skipped += ws.stubs_skipped;
+        println!("wikibooks {} ({:.1}s)", serde_json::to_string(&st)?, t.elapsed().as_secs_f64());
+    }
+    w.finish()?;
+    Ok(())
+}
+
 fn cmd_vec_build(
     db_path: &str,
     url: &str,
