@@ -5,9 +5,8 @@
 //! lore imported, records `(src slug, anchor, dst slug)` where the anchor is
 //! the exact text `strip_wikitext` left in the body, so a reader can find it.
 //!
-//! [`strip_with_links`] is a copy of `strip_wikitext`'s state machine that also
-//! reports each link at the point it pushes the display text; a test pins its
-//! text output to `strip_wikitext` so the two can't drift.
+//! [`strip_with_links`] and `strip_wikitext` share one implementation
+//! ([`crate::wikitext`]); the links variant also reports each link it emits.
 //!
 //! Output is a standalone SQLite file (`links.db`), built into `<out>.tmp` and
 //! renamed into place only after the whole dump was read. Restart-from-scratch:
@@ -31,132 +30,11 @@ pub struct RawLink {
 }
 
 /// `strip_wikitext` plus the links whose display text it emitted.
-/// Links inside templates, file/category links, and links swallowed by other
-/// constructs are not returned, because their text never reaches the body.
+/// Links inside templates, refs, file/category links, and links swallowed by
+/// other constructs are not returned, because their text never reaches the body.
+/// Both share one implementation in [`crate::wikitext`], so they can't drift.
 pub fn strip_with_links(text: &str) -> (String, Vec<RawLink>) {
-    let mut out = String::with_capacity(text.len());
-    let mut links = Vec::new();
-    let mut chars = text.chars().peekable();
-    // The stored bodies have <ref> contents removed (the import evidently ran
-    // a stricter stripper than this one), so links inside refs are not emitted.
-    let mut in_ref = false;
-
-    while let Some(ch) = chars.next() {
-        match ch {
-            '<' => {
-                let mut tag = String::new();
-                for c in chars.by_ref() {
-                    if c == '>' {
-                        break;
-                    }
-                    tag.push(c);
-                }
-                let tag_lower = tag.to_lowercase();
-                if tag_lower.starts_with("ref") && !tag_lower.trim_end().ends_with('/') {
-                    in_ref = true;
-                } else if tag_lower.starts_with("/ref") {
-                    in_ref = false;
-                }
-                if tag_lower.starts_with("ref") || tag_lower.starts_with("/ref")
-                    || tag_lower.starts_with("nowiki") || tag_lower.starts_with("/nowiki")
-                    || tag_lower.starts_with("!--")
-                    || tag_lower.starts_with("gallery") || tag_lower.starts_with("/gallery")
-                {
-                    if tag_lower.starts_with("!--") {
-                        let rest: String = chars.by_ref().take_while(|&c| c != '-').collect();
-                        let _ = rest;
-                        while let Some(&c) = chars.peek() {
-                            chars.next();
-                            if c == '>' { break; }
-                        }
-                    }
-                    continue;
-                }
-            }
-            '[' if chars.peek() == Some(&'[') => {
-                chars.next();
-                let mut link = String::new();
-                let mut depth = 2;
-                while depth > 0 {
-                    match chars.next() {
-                        Some('[') => depth += 1,
-                        Some(']') => depth -= 1,
-                        Some(c) => {
-                            if depth == 2 {
-                                link.push(c);
-                            }
-                        }
-                        None => break,
-                    }
-                }
-                let skipped = link.starts_with("Category:") || link.starts_with("File:")
-                    || link.starts_with("Image:");
-                if skipped {
-                    continue;
-                }
-                let display = match link.rsplit_once('|') {
-                    Some((_, d)) => d,
-                    None => link.as_str(),
-                };
-                out.push_str(display);
-                // Trailing-letter blend: [[atom]]s -> "atoms". Those letters
-                // are pushed by the default arm below, so only peek here.
-                let trail: String = chars.clone().take_while(|c| c.is_ascii_lowercase()).collect();
-                let target_raw = link.split('|').next().unwrap_or("");
-                let anchor = format!("{display}{trail}");
-                let anchor = anchor.split_whitespace().collect::<Vec<_>>().join(" ");
-                if !in_ref && !anchor.is_empty() && !display.contains('\n') {
-                    links.push(RawLink { target: normalize_title(target_raw), anchor });
-                }
-            }
-            '[' => {
-                let mut content = String::new();
-                for c in chars.by_ref() {
-                    if c == ']' { break; }
-                    content.push(c);
-                }
-                if let Some((_url, text)) = content.split_once(' ') {
-                    out.push_str(text);
-                }
-            }
-            '{' if chars.peek() == Some(&'{') => {
-                chars.next();
-                let mut depth = 2;
-                while depth > 0 {
-                    match chars.next() {
-                        Some('{') => depth += 1,
-                        Some('}') => depth -= 1,
-                        None => break,
-                        _ => {}
-                    }
-                }
-            }
-            '\'' => {
-                while chars.peek() == Some(&'\'') {
-                    chars.next();
-                }
-            }
-            '=' if out.ends_with('\n') || out.is_empty() => {
-                while chars.peek() == Some(&'=') {
-                    chars.next();
-                }
-                let mut header = String::new();
-                for c in chars.by_ref() {
-                    if c == '=' { break; }
-                    header.push(c);
-                }
-                while chars.peek() == Some(&'=') { chars.next(); }
-                let header = header.trim();
-                if !header.is_empty() {
-                    out.push_str(header);
-                    out.push('\n');
-                }
-            }
-            _ => out.push(ch),
-        }
-    }
-
-    (out, links)
+    crate::wikitext::strip_with_links(text)
 }
 
 /// Normalise a link target or page title the way MediaWiki does for lookup:

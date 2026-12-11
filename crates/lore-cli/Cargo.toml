@@ -16,6 +16,7 @@ lore-embed = { workspace = true }
 lore-synth = { workspace = true }
 lore-filter = { workspace = true }
 lore-web = { workspace = true }
+lore-query = { workspace = true }
 clap = { workspace = true }
 anyhow = { workspace = true }
 tokio = { workspace = true }

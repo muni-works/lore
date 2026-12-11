@@ -699,7 +699,7 @@ mod tests {
 
     #[test]
     fn captions_are_plain() {
-        assert_eq!(plain_caption("[[Paris|The city]]'s '''tower''', {{circa}} 1900<ref name=a/>"), "The city's tower, 1900");
+        assert_eq!(plain_caption("[[Paris|The city]]'s '''tower''', {{circa}} 1900<ref name=a/>"), "The city's tower, c. 1900");
     }
 
     #[test]
