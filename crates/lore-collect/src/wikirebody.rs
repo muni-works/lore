@@ -61,7 +61,7 @@ pub fn rebody(
     eprintln!("  {} slugs", slugs.len());
 
     if sample.is_none() {
-        conn.execute_batch("DROP TRIGGER IF EXISTS articles_au; PRAGMA synchronous = OFF")?;
+        conn.execute_batch("DROP TRIGGER IF EXISTS articles_au; PRAGMA synchronous = OFF; PRAGMA cache_size = -262144")?;
     }
     conn.execute_batch("BEGIN")?;
     let mut get = conn.prepare("SELECT body FROM articles WHERE slug = ?1")?;
@@ -79,6 +79,7 @@ pub fn rebody(
     let mut slug = String::new();
     let t0 = std::time::Instant::now();
     let mut pending = 0u32;
+    let mut commits = 0u64;
 
     loop {
         match xml.read_event_into(&mut buf) {
@@ -148,7 +149,12 @@ pub fn rebody(
                                 st.updated += 1;
                                 pending += 1;
                                 if pending >= 5000 {
-                                    conn.execute_batch("COMMIT; BEGIN")?;
+                                    conn.execute_batch("COMMIT")?;
+                                    commits += 1;
+                                    if commits % 4 == 0 {
+                                        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")?;
+                                    }
+                                    conn.execute_batch("BEGIN")?;
                                     pending = 0;
                                 }
                             }

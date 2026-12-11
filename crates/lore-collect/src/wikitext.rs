@@ -599,8 +599,10 @@ fn split_args(inner: &str) -> (String, Args) {
                 let k = p[..e].trim().to_lowercase();
                 let v = p[e + 1..].trim().to_string();
                 // Explicit positional "1=foo".
+                // Capped: a stray "=" after a long number (a catalogue no.) once
+                // padded pos to 76M entries and OOM-killed the import.
                 if let Ok(n) = k.parse::<usize>() {
-                    if n >= 1 {
+                    if (1..=50).contains(&n) {
                         while args.pos.len() < n {
                             args.pos.push(String::new());
                         }
@@ -1161,6 +1163,13 @@ mod tests {
             "intro\nSection 1: Power\nbody"
         );
         assert_eq!(t("x\n== History{{anchor|Hist}} ==\ny"), "x\nHistory\ny");
+    }
+
+    #[test]
+    fn huge_positional_index_is_ignored() {
+        // Minimised from "The Best of Sharon O'Neill" (unclosed {{flat list| in a table).
+        let _ = t("{{|76727862\n|}\n=");
+        let _ = t("{{x|99999999999=a}}");
     }
 
     #[test]
