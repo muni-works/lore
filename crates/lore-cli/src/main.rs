@@ -158,6 +158,31 @@ enum Command {
     /// Recover wikilinks from the Wikipedia dump into a separate links.db.
     /// Reads lore.db read-only; never touches article bodies. Restartable from
     /// scratch: builds `<out>.tmp` and renames it only after a complete pass.
+    /// Wikidata JSON dump (latest-all.json[.bz2]) into a separate wikidata.db:
+    /// English labels/descriptions/aliases, P31/P279 and whitelisted typed
+    /// claims, enwiki sitelinks. Streaming, bounded channels, batched commits.
+    /// Builds `<out>.tmp`, renames when complete. Never touches lore.db.
+    WikidataBuild {
+        #[arg(long, default_value = "~/lore-sources/wikidata/latest-all.json.bz2")]
+        dump: String,
+        #[arg(long, default_value = "wikidata.db")]
+        out: String,
+        /// lbzip2 decompression threads.
+        #[arg(long, default_value = "6")]
+        threads: usize,
+        /// JSON parse workers.
+        #[arg(long, default_value = "6")]
+        workers: usize,
+        /// Stop after this many dump lines (dry run; output left as <out>.tmp).
+        #[arg(long)]
+        limit_lines: Option<u64>,
+    },
+    /// Map lore's Wikipedia articles to QIDs via enwiki sitelinks: writes
+    /// `article_qid(slug, qid)` into wikidata.db. Reads lore.db read-only.
+    WikidataJoin {
+        #[arg(long, default_value = "wikidata.db")]
+        wikidata: String,
+    },
     LinksBuild {
         /// MediaWiki XML dump (.xml or .xml.bz2; bz2 is piped through lbzip2).
         #[arg(long, default_value = "~/.gaia/corpus/enwiki-latest-pages-articles.xml.bz2")]
@@ -401,6 +426,19 @@ fn main() -> anyhow::Result<()> {
         Command::Stats => cmd_stats(&cli.db),
         Command::LinksRank { links, out } => cmd_links_rank(&links, &out),
         Command::SpellBuild { rank, out } => lore_query::spell::build(&rank, &out),
+        Command::WikidataBuild { dump, out, threads, workers, limit_lines } => {
+            cmd_wikidata_build(&dump, &out, threads, workers, limit_lines)
+        }
+        Command::WikidataJoin { wikidata } => {
+            let t0 = std::time::Instant::now();
+            let st = lore_collect::wikidata::join(&cli.db, std::path::Path::new(&wikidata))?;
+            let pct = |n: u64| 100.0 * n as f64 / st.wiki_articles.max(1) as f64;
+            eprintln!(
+                "joined in {:.0}s: {} wikipedia articles, {} enwiki sitelinks; matched {} ({:.1}%), {} by slug fallback, {} slug collisions",
+                t0.elapsed().as_secs_f64(), st.wiki_articles, st.sitelinks, st.matched, pct(st.matched), st.matched_by_slug, st.ambiguous
+            );
+            Ok(())
+        }
         Command::LinksBuild { dump, out, threads, limit_pages } => {
             cmd_links_build(&cli.db, &dump, &out, threads, limit_pages)
         }
@@ -1420,6 +1458,39 @@ fn cmd_links_build(db: &str, dump: &str, out: &str, threads: usize, limit_pages:
     lore_collect::wikilinks::install(&out)?;
     let size = std::fs::metadata(&out)?.len();
     eprintln!("wrote {} ({:.1} MB)", out.display(), size as f64 / 1e6);
+    Ok(())
+}
+
+fn cmd_wikidata_build(dump: &str, out: &str, threads: usize, workers: usize, limit: Option<u64>) -> anyhow::Result<()> {
+    use std::io::BufReader;
+    use std::process::{Command as Proc, Stdio};
+    let dump = match dump.strip_prefix("~/") {
+        Some(rest) => format!("{}/{rest}", std::env::var("HOME")?),
+        None => dump.to_string(),
+    };
+    let t0 = std::time::Instant::now();
+    let mut child = None;
+    let reader: Box<dyn std::io::BufRead + Send> = if dump == "-" {
+        Box::new(BufReader::with_capacity(8 << 20, std::io::stdin()))
+    } else if dump.ends_with(".bz2") {
+        let mut c = Proc::new("lbzip2").args(["-dc", "-n", &threads.to_string(), &dump]).stdout(Stdio::piped()).spawn()?;
+        let so = c.stdout.take().expect("piped stdout");
+        child = Some(c);
+        Box::new(BufReader::with_capacity(8 << 20, so))
+    } else {
+        Box::new(BufReader::with_capacity(8 << 20, std::fs::File::open(&dump)?))
+    };
+    let st = lore_collect::wikidata::build(reader, std::path::Path::new(out), workers, limit)?;
+    if let Some(mut c) = child {
+        if limit.is_some() {
+            let _ = c.kill();
+        }
+        let _ = c.wait();
+    }
+    eprintln!(
+        "wikidata: {} lines, {} items, {} props, {} enwiki, {} claims, {} errors in {:.0}s; peak rss {} MiB",
+        st.lines, st.items, st.props, st.enwiki, st.claims, st.errors, t0.elapsed().as_secs_f64(), st.peak_rss_mib
+    );
     Ok(())
 }
 

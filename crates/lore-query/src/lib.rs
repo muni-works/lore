@@ -21,6 +21,7 @@ use lore_embed::vecstore::VecIndex;
 use rusqlite::{params, OptionalExtension};
 use serde::Serialize;
 
+pub mod facts;
 pub mod rank;
 pub mod spell;
 pub use rank::Ranker;
@@ -272,6 +273,8 @@ pub struct Lore {
     aliases_db: Option<Mutex<rusqlite::Connection>>,
     /// Article images (`lore images-build`), if present.
     images_db: Option<Mutex<rusqlite::Connection>>,
+    /// Wikidata facts (`lore wikidata-build` + `wikidata-join`), if present.
+    wikidata_db: Option<Mutex<rusqlite::Connection>>,
     /// Popularity prior (`lore links-rank`), if present.
     rank_db: Option<Mutex<rusqlite::Connection>>,
     /// Spelling corrections (`lore spell-build`), if present.
@@ -416,7 +419,8 @@ impl Lore {
         let lore = Self::from_pool(pool, Semantic::from_env())?.with_links(&links_db_path(path)).with_rank(&rank_db_path(path))
             .with_aliases(&aliases_db_path(path))
             .with_images(&images_db_path(path))
-            .with_spell(&spell_db_path(path));
+            .with_spell(&spell_db_path(path))
+            .with_wikidata(&facts::wikidata_db_path(path));
         tracing::info!(
             parents = lore.levels.children.len(),
             total = lore.total,
@@ -442,6 +446,7 @@ impl Lore {
             links_db: None,
             aliases_db: None,
             images_db: None,
+            wikidata_db: None,
             search_cache: Mutex::default(),
             rank_db: None,
             speller: None,
@@ -583,6 +588,34 @@ impl Lore {
             Err(e) => tracing::warn!("aliases db {} unusable: {e}", path.display()),
         }
         self
+    }
+
+    /// Attach a `wikidata.db` (read-only). Missing or unreadable: [`Lore::facts`] is None.
+    pub fn with_wikidata(mut self, path: &Path) -> Self {
+        if !path.exists() {
+            return self;
+        }
+        let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        match rusqlite::Connection::open_with_flags(path, flags) {
+            Ok(c) => {
+                tracing::info!("wikidata db: {}", path.display());
+                self.wikidata_db = Some(Mutex::new(c));
+            }
+            Err(e) => tracing::warn!("wikidata db {} unusable: {e}", path.display()),
+        }
+        self
+    }
+
+    /// Wikidata QID and facts of the original article (any level resolves to it).
+    /// No db, no table or no QID: None.
+    pub fn facts(&self, slug: &str) -> Option<facts::Facts> {
+        let c = self.wikidata_db.as_ref()?;
+        let base = self.levels.base(slug).to_string();
+        let c = c.lock().unwrap_or_else(|e| e.into_inner());
+        facts::facts(&c, &base).unwrap_or_else(|e| {
+            tracing::debug!("facts lookup: {e}");
+            None
+        })
     }
 
     /// Attach an `images.db` (read-only). Missing or unreadable: [`Lore::images`] is empty.

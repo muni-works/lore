@@ -154,6 +154,7 @@ pub async fn serve(db_path: String, port: u16) -> Result<()> {
         .route("/random", get(random_handler))
         .route("/api/suggest", get(suggest_handler))
         .route("/api/article/{slug}", get(article_json_handler))
+        .route("/api/article/{slug}/facts", get(facts_json_handler))
         .route("/api/search", get(search_json_handler))
         .route("/api/stats", get(stats_handler))
         .route("/api/atlas", get(atlas_handler))
@@ -872,6 +873,8 @@ struct Extras {
     images: Vec<ArticleImage>,
     /// Section headings from the dump, to repair flattened headings; original level only.
     sections: Vec<(u8, String)>,
+    /// Wikidata facts (wikidata.db), Wikipedia articles only.
+    facts: Option<lore_query::facts::Facts>,
 }
 
 /// Outgoing links considered for Related and checked for existence.
@@ -888,6 +891,7 @@ fn article_extras(s: &AppState, v: &ArticleView) -> Result<Extras> {
 
     if wiki {
         x.images = s.images(base)?;
+        x.facts = s.facts(base);
         if v.current == Level::Original {
             x.sections = s.sections(base)?;
         }
@@ -1006,6 +1010,48 @@ fn file_path_encode(name: &str) -> String {
 /// A hotlinked Wikimedia thumbnail `width` px wide (works for Commons and enwiki-local files).
 fn wm_thumb(name: &str, width: u32) -> String {
     format!("https://en.wikipedia.org/wiki/Special:FilePath/{}?width={width}", file_path_encode(name))
+}
+
+/// Properties not worth an infobox row (the image is the lead figure already).
+const FACTS_HIDDEN: &[&str] = &["P18", "P225"];
+const FACTS_ROWS: usize = 14;
+
+/// An infobox-like facts block from Wikidata, floated beside the text under the lead image.
+fn render_facts(f: &lore_query::facts::Facts) -> String {
+    let rows: String = f
+        .facts
+        .iter()
+        .filter(|r| !FACTS_HIDDEN.contains(&r.pid.as_str()))
+        .take(FACTS_ROWS)
+        .map(|r| {
+            let vals: Vec<String> = r
+                .values
+                .iter()
+                .take(4)
+                .map(|v| match (&v.slug, r.pid.as_str()) {
+                    (Some(sl), _) => format!(r#"<a class="ulink" href="/article/{}">{}</a>"#, esc(sl), esc(&v.text)),
+                    (None, "P856") => format!(r#"<a href="{0}" rel="noopener noreferrer" target="_blank">{0}</a>"#, esc(&v.text)),
+                    (None, "P625") => format!(
+                        r#"<a href="https://www.openstreetmap.org/?mlat={0}&amp;mlon={1}#map=8/{0}/{1}" rel="noopener noreferrer" target="_blank">{2}</a>"#,
+                        esc(v.raw.split(',').next().unwrap_or("")),
+                        esc(v.raw.split(',').nth(1).unwrap_or("")),
+                        esc(&v.text)
+                    ),
+                    _ => esc(&v.text),
+                })
+                .collect();
+            let more = if r.values.len() > 4 { format!(" <span class=\"facts-more\">+{}</span>", r.values.len() - 4) } else { String::new() };
+            format!("<tr><th>{}</th><td>{}{more}</td></tr>", esc(&r.property), vals.join(", "))
+        })
+        .collect();
+    if rows.is_empty() {
+        return String::new();
+    }
+    let desc = f.description.as_deref().map(|d| format!("<p class=\"facts-desc\">{}</p>", esc(d))).unwrap_or_default();
+    format!(
+        r#"<aside class="facts" data-qid="{q}"><div class="facts-h">Facts{desc}</div><table>{rows}</table><a class="facts-src" href="https://www.wikidata.org/wiki/{q}" target="_blank" rel="noopener noreferrer">Wikidata {q} ↗</a></aside>"#,
+        q = esc(&f.qid)
+    )
 }
 
 fn lead_image(name: &str, caption: &str) -> String {
@@ -1237,6 +1283,7 @@ fn render_article(v: &ArticleView, total: u64, map: &str, x: &Extras) -> Html<St
         .map(|i| i.caption.as_str())
         .unwrap_or("");
     let figure = x.image.as_deref().map(|f| lead_image(f, lead_cap)).unwrap_or_default();
+    let figure = format!("{figure}{}", x.facts.as_ref().map(render_facts).unwrap_or_default());
     let sources = render_sources(&x.refs);
 
     // the blended Related list replaces the plain one when there is one
@@ -2022,6 +2069,15 @@ async fn article_json_handler(
     match blocking(&state, move |s| s.article(&slug)).await {
         Ok(Some(a)) => Json(a).into_response(),
         Ok(None) => (StatusCode::NOT_FOUND, "article not found").into_response(),
+        Err(e) => err500(e),
+    }
+}
+
+/// `{qid, label, description, aliases, enwiki, facts:[{pid, property, values}]}` from wikidata.db.
+async fn facts_json_handler(State(state): State<Arc<AppState>>, Path(slug): Path<String>) -> Response {
+    match blocking(&state, move |s| Ok(s.facts(&slug))).await {
+        Ok(Some(f)) => Json(f).into_response(),
+        Ok(None) => (StatusCode::NOT_FOUND, "no wikidata facts for this article").into_response(),
         Err(e) => err500(e),
     }
 }
