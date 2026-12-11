@@ -1489,4 +1489,37 @@
       else if (e.key === "ArrowRight") { e.preventDefault(); show(at + 1); }
     }, true);
   })();
+  // ---- math: bodies carry LaTeX as markdown math; pulldown-cmark emits
+  // <span class="math math-inline|math-display">tex</span>. Load KaTeX only when
+  // a page has some, and only once the first formula is near the viewport.
+  (() => {
+    const els = $$(".math");
+    if (!els.length) return;
+    let loading = null;
+    const load = () => loading || (loading = new Promise((ok, fail) => {
+      const css = document.createElement("link");
+      css.rel = "stylesheet"; css.href = "/static/katex/katex.min.css";
+      document.head.append(css);
+      const s = document.createElement("script");
+      s.src = "/static/katex/katex.min.js"; s.onload = ok; s.onerror = fail;
+      document.head.append(s);
+    }));
+    const render = (el) => {
+      if (el.dataset.tex !== undefined) return;
+      const tex = el.textContent;
+      el.dataset.tex = tex;
+      try {
+        window.katex.render(tex, el, {
+          displayMode: el.classList.contains("math-display"),
+          throwOnError: false, output: "htmlAndMathml", strict: "ignore",
+        });
+      } catch { el.textContent = tex; }
+    };
+    const io = new IntersectionObserver((entries) => {
+      const near = entries.filter((e) => e.isIntersecting).map((e) => e.target);
+      if (!near.length) return;
+      load().then(() => near.forEach((el) => { io.unobserve(el); render(el); })).catch(() => {});
+    }, { rootMargin: "600px 0px" });
+    els.forEach((el) => io.observe(el));
+  })();
 })();

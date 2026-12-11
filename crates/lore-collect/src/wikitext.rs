@@ -7,6 +7,7 @@
 //!   runs are markup,
 //! - renders common inline templates instead of dropping them (`{{convert}}`,
 //!   `{{val}}`, `{{lang}}`, `{{nowrap}}`, `{{circa}}`, birth/death dates, ...),
+//! - keeps `<math>` LaTeX as markdown math (`$…$`, `$$…$$` for display=block),
 //! - drops `<ref>` contents and whole `<!-- -->` comments,
 //! - flattens tables to their cell text, turns `*`/`#` lists into `- ` bullets,
 //! - decodes common HTML entities and tidies the `()` / `( , )` shells that
@@ -19,7 +20,7 @@ pub fn strip_with_links(text: &str) -> (String, Vec<RawLink>) {
     let pre = flatten_tables_and_lists(text);
     let mut st = Stripper { out: String::with_capacity(pre.len()), links: Vec::new() };
     st.run(&pre, true);
-    let out = tidy(&st.out);
+    let out = promote_display_math(&tidy(&st.out));
     (out, st.links)
 }
 
@@ -92,8 +93,26 @@ impl Stripper {
                         continue;
                     }
                     if name == "math" && !self_closing {
+                        // Keep LaTeX as markdown math: `$…$` inline, `$$…$$` as its own
+                        // block for display="block". lore-web renders it with KaTeX;
+                        // embedding input drops it (lore-embed).
                         let inner = take_until_close(&mut chars, "math");
-                        self.out.push_str(inner.trim());
+                        let tex = decode_entities(inner.trim())
+                            .split_whitespace()
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                            .replace('$', "\\$");
+                        if !tex.is_empty() {
+                            if lower.contains("display=\"block\"") || lower.contains("display=block") || lower.contains("display='block'") {
+                                self.out.push_str("\n\n$$");
+                                self.out.push_str(&tex);
+                                self.out.push_str("$$\n\n");
+                            } else {
+                                self.out.push('$');
+                                self.out.push_str(&tex);
+                                self.out.push('$');
+                            }
+                        }
                         continue;
                     }
                     // Any other tag (sub, sup, small, span, div, ...): drop the tag, keep contents.
@@ -419,6 +438,27 @@ fn cell_text(cell: &str) -> &str {
     cell
 }
 
+/// A line holding nothing but one `$…$` formula (Wikipedia's `:<math>…</math>`
+/// indented-equation idiom) is display math: rewrite it as `$$…$$`.
+fn promote_display_math(s: &str) -> String {
+    if !s.contains('$') {
+        return s.to_string();
+    }
+    s.split('\n')
+        .map(|l| {
+            let t = l.trim();
+            let inner = t.strip_prefix('$').and_then(|r| r.strip_suffix('$'));
+            match inner {
+                Some(i) if !i.is_empty() && !t.starts_with("$$") && !i.replace("\\$", "").contains('$') => {
+                    format!("$${i}$$")
+                }
+                _ => l.to_string(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// Clean-up after stripping: entities, empty bracket shells, spaces before punctuation.
 fn tidy(s: &str) -> String {
     let s = decode_entities(s);
@@ -559,8 +599,10 @@ fn split_args(inner: &str) -> (String, Args) {
                 let k = p[..e].trim().to_lowercase();
                 let v = p[e + 1..].trim().to_string();
                 // Explicit positional "1=foo".
+                // Capped: a stray "=" after a long number (a catalogue no.) once
+                // padded pos to 76M entries and OOM-killed the import.
                 if let Ok(n) = k.parse::<usize>() {
-                    if n >= 1 {
+                    if (1..=50).contains(&n) {
                         while args.pos.len() < n {
                             args.pos.push(String::new());
                         }
@@ -1056,6 +1098,26 @@ mod tests {
     }
 
     #[test]
+    fn math_kept_as_latex() {
+        assert_eq!(t("energy <math>E = mc^2</math>, where"), "energy $E = mc^2$, where");
+        assert_eq!(
+            t("is\n:<math display=\"block\">F = G \\frac{m_1 m_2}{r^2}</math>\nwhere {{mvar|G}} is"),
+            "is\n\n$$F = G \\frac{m_1 m_2}{r^2}$$\n\nwhere G is"
+        );
+        assert_eq!(t("x <math>a &lt; b\n + c</math>"), "x $a < b + c$");
+        assert_eq!(t("x <math>\\text{\\$5}</math>"), "x $\\text{\\\\$5}$");
+    }
+
+    #[test]
+    fn indented_math_is_display() {
+        assert_eq!(
+            t("change:\n:<math>\\Gamma = -\\frac{dT}{dz}</math>\nwhere <math>\\Gamma</math> is"),
+            "change:\n$$\\Gamma = -\\frac{dT}{dz}$$\nwhere $\\Gamma$ is"
+        );
+        assert_eq!(t("costs $5"), "costs $5");
+    }
+
+    #[test]
     fn coords() {
         assert_eq!(t("{{coord|41.7593|-72.6736|display=title}}The Oak"), "The Oak");
         assert_eq!(t("located at {{coord|36|7|N|88|59|W|display=inline}}."), "located at 36°7′N 88°59′W.");
@@ -1104,10 +1166,17 @@ mod tests {
     }
 
     #[test]
+    fn huge_positional_index_is_ignored() {
+        // Minimised from "The Best of Sharon O'Neill" (unclosed {{flat list| in a table).
+        let _ = t("{{|76727862\n|}\n=");
+        let _ = t("{{x|99999999999=a}}");
+    }
+
+    #[test]
     fn odd_case_tags_dont_panic() {
         assert_eq!(t("a<ref>KÅẞ x</REF> b"), "a b");
         assert_eq!(t("a<ref>KÅẞ never closed"), "a");
-        assert_eq!(t("<math>x^2</Math> y"), "x^2 y");
+        assert_eq!(t("<math>x^2</Math> y"), "$x^2$ y");
     }
 
     #[test]
