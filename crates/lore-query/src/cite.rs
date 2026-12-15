@@ -35,7 +35,8 @@ pub struct Section {
     pub title: Option<String>,
     /// 1 for the lead, 2 for top-level headings, deeper below.
     pub level: u8,
-    /// Span of the whole section, heading included.
+    /// Span of the whole section, heading and subsections included. Its own
+    /// `passages` are those before its first subsection.
     pub start: usize,
     pub end: usize,
     pub passages: Vec<Passage>,
@@ -173,6 +174,12 @@ pub fn outline(body: &str, headings: &[(u8, String)]) -> Vec<Section> {
             .enumerate()
             .map(|(i, (start, end))| Passage { id: format!("{}.p{}", sec.id, i + 1), start, end })
             .collect();
+    }
+    // a section spans its subsections: it ends where the next heading of the
+    // same or a higher level starts
+    for i in 0..sections.len() {
+        let lvl = sections[i].level;
+        sections[i].end = sections[i + 1..].iter().find(|s| s.level <= lvl).map_or(total, |s| s.start);
     }
     // drop an empty lead (body starts with a heading)
     if sections.len() > 1 && sections[0].passages.is_empty() {
@@ -473,6 +480,13 @@ mod tests {
         let secs = outline(&body, &[]);
         let ids: Vec<&str> = secs.iter().map(|s| s.id.as_str()).collect();
         assert_eq!(ids, ["lead", "results", "results-2"]);
+        // a parent section spans its subsections
+        let b2 = "Lead.\n\n## History\n\n### Early\n\nOld times.\n\n### Late\n\nNew times.\n\n## After\n\nEnd.";
+        let s2 = outline(b2, &[]);
+        let h = s2.iter().find(|s| s.id == "history").unwrap();
+        assert!(slice_chars(b2, h.start, h.end).contains("New times."));
+        assert!(!slice_chars(b2, h.start, h.end).contains("End."));
+        assert!(h.passages.is_empty());
         every_passage_slices(&body, &secs);
     }
 
