@@ -252,6 +252,19 @@ enum Command {
         #[arg(long)]
         skip_fts: bool,
     },
+    /// Import every article of a MediaWiki XML dump into a NEW, empty `--db`
+    /// (main namespace, no redirects, bodies under 200 chars skipped). Streams.
+    WikipediaImport {
+        /// MediaWiki XML dump (.xml or .xml.bz2; bz2 is piped through lbzip2).
+        #[arg(long)]
+        dump: String,
+        /// lbzip2 decompression threads.
+        #[arg(long, default_value = "8")]
+        threads: usize,
+        /// Stop after this many dump pages.
+        #[arg(long)]
+        limit_pages: Option<u64>,
+    },
     /// Build a textbook db (OpenStax CNXML repos, Wikibooks dump) into
     /// `--db`: one article per section plus a `textbook_sections` side table.
     /// Use a NEW db file; it never touches other sources.
@@ -470,6 +483,7 @@ fn main() -> anyhow::Result<()> {
         Command::RebodyWikipedia { dump, threads, limit_pages, sample_out, skip_fts } => {
             cmd_rebody(&cli.db, &dump, threads, limit_pages, sample_out.as_deref(), skip_fts)
         }
+        Command::WikipediaImport { dump, threads, limit_pages } => cmd_wikipedia_import(&cli.db, &dump, threads, limit_pages),
         Command::TextbooksBuild { openstax, wikibooks, min_chars, min_pages } => {
             cmd_textbooks_build(&cli.db, openstax.as_deref(), wikibooks.as_deref(), min_chars, min_pages)
         }
@@ -1278,6 +1292,25 @@ fn open_dump(
         .spawn()?;
     let so = c.stdout.take().expect("piped stdout");
     Ok((Box::new(BufReader::with_capacity(8 << 20, so)), Some(c)))
+}
+
+fn cmd_wikipedia_import(db: &str, dump: &str, threads: usize, limit_pages: Option<u64>) -> anyhow::Result<()> {
+    let t0 = std::time::Instant::now();
+    let fresh = !std::path::Path::new(db).exists();
+    let d = lore_db::LoreDb::open(db)?;
+    let n: i64 = d.conn().query_row("SELECT count(*) FROM articles", [], |r| r.get(0))?;
+    anyhow::ensure!(fresh || n == 0, "{db} already has {n} articles; wikipedia-import wants a new db");
+    let (reader, mut child) = open_dump(dump, threads)?;
+    let st = lore_collect::wikiimport::import(reader, &d, limit_pages)?;
+    if let Some(c) = child.as_mut() {
+        if limit_pages.is_some() {
+            let _ = c.kill();
+        }
+        let _ = c.wait();
+    }
+    eprintln!("{st:#?}");
+    eprintln!("import: {:.1} min", t0.elapsed().as_secs_f64() / 60.0);
+    Ok(())
 }
 
 fn cmd_rebody(
