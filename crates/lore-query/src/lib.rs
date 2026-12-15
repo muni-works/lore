@@ -159,10 +159,14 @@ pub struct Semantic {
 }
 
 impl Semantic {
-    pub fn from_env() -> Option<Self> {
-        let dir = std::env::var("LORE_VEC_DIR").ok()?;
-        let url = std::env::var("LORE_EMBED_URL").ok()?;
-        Some(Self::new(PathBuf::from(dir), &url))
+    /// `None` (keyword-only search) when no embeddings endpoint is configured.
+    /// Vectors: `LORE_VEC_DIR`, else `vec/` next to lore.db.
+    pub fn from_env(db_path: &str) -> Option<Self> {
+        let Some(url) = lore_core::paths::embed_url() else {
+            tracing::info!("LORE_EMBED_URL unset: semantic search off, keyword only");
+            return None;
+        };
+        Some(Self::new(lore_core::paths::beside_db(db_path, "LORE_VEC_DIR", "vec"), &url))
     }
 
     pub fn new(dir: PathBuf, url: &str) -> Self {
@@ -360,27 +364,18 @@ pub struct PageMeta {
 
 /// Default `links.db` location: `LORE_LINKS_DB`, else next to `lore.db`.
 pub fn links_db_path(db_path: &str) -> PathBuf {
-    if let Ok(p) = std::env::var("LORE_LINKS_DB") {
-        return PathBuf::from(p);
-    }
-    Path::new(db_path).with_file_name("links.db")
+    lore_core::paths::beside_db(db_path, "LORE_LINKS_DB", "links.db")
 }
 
 /// Default `rank.db` location: `LORE_RANK_DB`, else next to `lore.db`.
 /// Default `aliases.db` location: `LORE_ALIASES_DB`, else next to `lore.db`.
 pub fn aliases_db_path(db_path: &str) -> PathBuf {
-    if let Ok(p) = std::env::var("LORE_ALIASES_DB") {
-        return PathBuf::from(p);
-    }
-    Path::new(db_path).with_file_name("aliases.db")
+    lore_core::paths::beside_db(db_path, "LORE_ALIASES_DB", "aliases.db")
 }
 
 /// Default `images.db` location: `LORE_IMAGES_DB`, else next to `lore.db`.
 pub fn images_db_path(db_path: &str) -> PathBuf {
-    if let Ok(p) = std::env::var("LORE_IMAGES_DB") {
-        return PathBuf::from(p);
-    }
-    Path::new(db_path).with_file_name("images.db")
+    lore_core::paths::beside_db(db_path, "LORE_IMAGES_DB", "images.db")
 }
 
 /// One image of a Wikipedia article (`images.db`).
@@ -399,26 +394,17 @@ pub struct ArticleImage {
 
 /// Default `spell.db` location: `LORE_SPELL_DB`, else next to `lore.db`.
 pub fn spell_db_path(db_path: &str) -> PathBuf {
-    if let Ok(p) = std::env::var("LORE_SPELL_DB") {
-        return PathBuf::from(p);
-    }
-    Path::new(db_path).with_file_name("spell.db")
+    lore_core::paths::beside_db(db_path, "LORE_SPELL_DB", "spell.db")
 }
 
 /// Default `textbooks.db` location: `LORE_TEXTBOOKS_DB`, else next to `lore.db`.
 pub fn textbooks_db_path(db_path: &str) -> PathBuf {
-    if let Ok(p) = std::env::var("LORE_TEXTBOOKS_DB") {
-        return PathBuf::from(p);
-    }
-    Path::new(db_path).with_file_name("textbooks.db")
+    lore_core::paths::beside_db(db_path, "LORE_TEXTBOOKS_DB", "textbooks.db")
 }
 
 /// Default textbook vector store: `LORE_TEXTBOOKS_VEC`, else `textbooks-vec/` next to `lore.db`.
 pub fn textbooks_vec_path(db_path: &str) -> PathBuf {
-    if let Ok(p) = std::env::var("LORE_TEXTBOOKS_VEC") {
-        return PathBuf::from(p);
-    }
-    Path::new(db_path).with_file_name("textbooks-vec")
+    lore_core::paths::beside_db(db_path, "LORE_TEXTBOOKS_VEC", "textbooks-vec")
 }
 
 /// The textbook corpus: its own db (LoreDb schema) and optional vectors, keyed
@@ -459,20 +445,21 @@ pub fn merge_textbook_hits(main: Vec<Hit>, books: Vec<Hit>, pinned: Option<&str>
 }
 
 pub fn rank_db_path(db_path: &str) -> PathBuf {
-    if let Ok(p) = std::env::var("LORE_RANK_DB") {
-        return PathBuf::from(p);
-    }
-    Path::new(db_path).with_file_name("rank.db")
+    lore_core::paths::beside_db(db_path, "LORE_RANK_DB", "rank.db")
 }
 
 impl Lore {
     /// Open the db at `path` read-only, build the level index, and configure
     /// semantic search from the environment.
     pub fn open(path: &str) -> Result<Self> {
+        anyhow::ensure!(
+            Path::new(path).exists(),
+            "no lore.db at {path}: set LORE_DATA_DIR (or --db / LORE_DB), or fetch a pack with `lore pull <pack>`"
+        );
         let pool = (0..POOL)
             .map(|_| LoreDb::open_readonly(path))
             .collect::<Result<Vec<_>>>()?;
-        let lore = Self::from_pool(pool, Semantic::from_env())?.with_links(&links_db_path(path)).with_rank(&rank_db_path(path))
+        let lore = Self::from_pool(pool, Semantic::from_env(path))?.with_links(&links_db_path(path)).with_rank(&rank_db_path(path))
             .with_aliases(&aliases_db_path(path))
             .with_images(&images_db_path(path))
             .with_spell(&spell_db_path(path))

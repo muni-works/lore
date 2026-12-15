@@ -151,7 +151,8 @@ pub async fn serve(db_path: String, port: u16) -> Result<()> {
     let (lore, home, atlas) = tokio::task::spawn_blocking(move || -> Result<_> {
         let lore = Lore::open(&db_path)?;
         let home = lore.with_db(crate::home::HomeIndex::load)?;
-        Ok((lore, home, Atlas::from_env()))
+        let atlas = Atlas::from_env(&db_path);
+        Ok((lore, home, atlas))
     })
     .await??;
     let lore = Arc::new(lore);

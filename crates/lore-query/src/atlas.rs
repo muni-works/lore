@@ -82,9 +82,14 @@ pub fn prefix(buf: &[u8], n: usize, m: usize) -> Vec<u8> {
 }
 
 impl Atlas {
-    /// `None` when `LORE_ATLAS_DIR` is unset or holds no usable atlas.
-    pub fn from_env() -> Option<Self> {
-        let dir = std::env::var("LORE_ATLAS_DIR").ok()?;
+    /// `LORE_ATLAS_DIR`, else `atlas/` next to lore.db; `None` when it holds no usable atlas.
+    pub fn from_env(db_path: &str) -> Option<Self> {
+        let dir = lore_core::paths::beside_db(db_path, "LORE_ATLAS_DIR", "atlas");
+        if !dir.exists() {
+            tracing::info!("no atlas at {}: landing page without the map", dir.display());
+            return None;
+        }
+        let dir = dir.display().to_string();
         match Self::open(Path::new(&dir)) {
             Ok(a) => {
                 tracing::info!(placed = a.len(), "atlas loaded");

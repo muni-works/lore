@@ -46,7 +46,7 @@ impl OpenAiEmbedder {
             model: model.to_string(),
             dims,
             // bearer token for keyed servers (tang on a non-loopback address)
-            key: std::env::var("LORE_EMBED_KEY").ok().filter(|k| !k.trim().is_empty()),
+            key: lore_core::paths::embed_key(),
         }
     }
 
