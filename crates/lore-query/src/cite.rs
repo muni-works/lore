@@ -10,6 +10,7 @@
 use std::collections::{HashMap, HashSet};
 
 use anyhow::Result;
+use rusqlite::OptionalExtension;
 use serde::Serialize;
 
 use crate::{Level, Lore};
@@ -598,31 +599,46 @@ const SOURCE_CANDIDATES: i64 = 200;
 
 /// Keyword search inside one source. Ranking every match of a common word
 /// across 10M rows takes minutes, so this takes the first
-/// [`SOURCE_CANDIDATES`] matches inside the source and ranks only those
-/// (bm25, title-weighted): a top-up, not a full ranking.
+/// [`SOURCE_CANDIDATES`] matches inside the source (rowid order) and ranks only
+/// those, one point lookup each (bm25, title-weighted): a top-up, not a full
+/// ranking.
 fn fts_search_source(db: &lore_db::LoreDb, q: &str, source: &str, limit: usize) -> Result<Vec<crate::Hit>> {
     let Some(fq) = crate::fts_query(q) else { return Ok(vec![]) };
-    let mut stmt = db.conn().prepare_cached(
+    let conn = db.conn();
+    let ids: Vec<i64> = conn
+        .prepare_cached(
+            "SELECT rowid FROM articles_fts WHERE articles_fts MATCH ?1
+               AND rowid IN (SELECT rowid FROM articles WHERE source = ?2) LIMIT ?3",
+        )?
+        .query_map(rusqlite::params![fq, source, SOURCE_CANDIDATES], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut one = conn.prepare_cached(
         "SELECT a.slug, a.title, a.source, a.domains,
-                snippet(articles_fts, 1, char(2), char(3), '…', 28)
+                snippet(articles_fts, 1, char(2), char(3), '…', 28), bm25(articles_fts, 8.0, 1.0)
          FROM articles_fts JOIN articles a ON a.rowid = articles_fts.rowid
-         WHERE articles_fts MATCH ?1 AND rank MATCH 'bm25(8.0, 1.0)'
-           AND articles_fts.rowid IN (
-             SELECT rowid FROM articles_fts WHERE articles_fts MATCH ?1
-               AND rowid IN (SELECT rowid FROM articles WHERE source = ?2) LIMIT ?4)
-         ORDER BY rank LIMIT ?3",
+         WHERE articles_fts MATCH ?1 AND articles_fts.rowid = ?2",
     )?;
-    let mut hits = stmt
-        .query_map(rusqlite::params![fq, source, limit as i64, SOURCE_CANDIDATES], |r| {
-            Ok(crate::Hit {
-                slug: r.get(0)?,
-                title: r.get(1)?,
-                source: r.get(2)?,
-                domains: crate::parse_domains(&r.get::<_, String>(3)?),
-                snippet: r.get(4)?,
+    let mut scored: Vec<(f64, crate::Hit)> = Vec::with_capacity(ids.len());
+    for id in ids {
+        let row = one
+            .query_row(rusqlite::params![fq, id], |r| {
+                Ok((
+                    r.get::<_, f64>(5)?,
+                    crate::Hit {
+                        slug: r.get(0)?,
+                        title: r.get(1)?,
+                        source: r.get(2)?,
+                        domains: crate::parse_domains(&r.get::<_, String>(3)?),
+                        snippet: r.get(4)?,
+                    },
+                ))
             })
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+            .optional()?;
+        scored.extend(row);
+    }
+    // bm25 is lower-is-better
+    scored.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut hits: Vec<crate::Hit> = scored.into_iter().take(limit).map(|(_, h)| h).collect();
     crate::fix_titles(db, &mut hits)?;
     Ok(hits)
 }
