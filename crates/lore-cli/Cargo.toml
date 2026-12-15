@@ -30,7 +30,5 @@ opentelemetry = { workspace = true }
 opentelemetry_sdk = { workspace = true }
 opentelemetry-otlp = { workspace = true }
 tracing-opentelemetry = { workspace = true }
-gaia-tokenizer = { path = "../../../gaia/crates/gaia-tokenizer" }
-rayon = "1"
 
 [dev-dependencies]

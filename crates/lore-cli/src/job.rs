@@ -11,7 +11,9 @@ use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-const JOBS_DIR: &str = "data/jobs";
+fn jobs_dir() -> PathBuf {
+    lore_core::paths::data_dir().join("jobs")
+}
 
 // ──────────────────────────────────────────────────────────────────────
 // Types
@@ -85,10 +87,10 @@ pub fn daemonize(command_name: &str, foreground: bool) -> Result<Option<JobHandl
     let now = Utc::now();
     let id = format!("{}-{}", command_name, now.format("%Y%m%d-%H%M%S"));
 
-    fs::create_dir_all(JOBS_DIR).context("failed to create jobs directory")?;
+    fs::create_dir_all(jobs_dir()).context("failed to create jobs directory")?;
 
-    let job_path = PathBuf::from(JOBS_DIR).join(format!("{id}.json"));
-    let log_path = PathBuf::from(JOBS_DIR).join(format!("{id}.log"));
+    let job_path = jobs_dir().join(format!("{id}.json"));
+    let log_path = jobs_dir().join(format!("{id}.log"));
 
     if foreground {
         let job = Job {
@@ -154,7 +156,7 @@ pub fn daemonize(command_name: &str, foreground: bool) -> Result<Option<JobHandl
 
 /// List all known jobs, sorted by start time descending.
 pub fn list_jobs() -> Result<Vec<Job>> {
-    let dir = Path::new(JOBS_DIR);
+    let dir = jobs_dir();
     if !dir.exists() {
         return Ok(vec![]);
     }
@@ -184,7 +186,7 @@ pub fn list_jobs() -> Result<Vec<Job>> {
 
 /// Read the log file for a job.
 pub fn job_log(id: &str, tail: usize) -> Result<String> {
-    let log_path = PathBuf::from(JOBS_DIR).join(format!("{id}.log"));
+    let log_path = jobs_dir().join(format!("{id}.log"));
     let contents = fs::read_to_string(&log_path)
         .with_context(|| format!("no log file for job {id}"))?;
 
@@ -199,7 +201,7 @@ pub fn job_log(id: &str, tail: usize) -> Result<String> {
 
 /// Cancel a running job by sending SIGTERM.
 pub fn cancel_job(id: &str) -> Result<()> {
-    let job_path = PathBuf::from(JOBS_DIR).join(format!("{id}.json"));
+    let job_path = jobs_dir().join(format!("{id}.json"));
     let contents = fs::read_to_string(&job_path)
         .with_context(|| format!("no job file for {id}"))?;
     let job: Job = serde_json::from_str(&contents)?;

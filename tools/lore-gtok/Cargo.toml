@@ -1,0 +1,18 @@
+# GTOK export for gaia training. Lives outside the lore workspace because it
+# needs gaia-tokenizer from a private sibling checkout (../gaia): the default
+# `cargo build` never touches it. Build: cargo build --release --manifest-path tools/lore-gtok/Cargo.toml
+[package]
+name = "lore-gtok"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+lore-core = { path = "../../crates/lore-core" }
+lore-db = { path = "../../crates/lore-db" }
+gaia-tokenizer = { path = "../../../gaia/crates/gaia-tokenizer" }
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+rayon = "1"

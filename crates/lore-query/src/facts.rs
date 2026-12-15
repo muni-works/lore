@@ -6,14 +6,11 @@
 
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 /// `LORE_WIKIDATA_DB`, else `wikidata.db` next to lore.db.
 pub fn wikidata_db_path(db_path: &str) -> PathBuf {
-    if let Ok(p) = std::env::var("LORE_WIKIDATA_DB") {
-        return PathBuf::from(p);
-    }
-    Path::new(db_path).with_file_name("wikidata.db")
+    lore_core::paths::beside_db(db_path, "LORE_WIKIDATA_DB", "wikidata.db")
 }
 
 #[derive(Debug, Clone, Serialize)]

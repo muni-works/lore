@@ -1,3 +1,5 @@
+pub mod paths;
+
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
