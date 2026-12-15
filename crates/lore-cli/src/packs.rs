@@ -72,17 +72,48 @@ pub enum PackCmd {
         /// Manifest template (name, version, title, description, role, source, license, embedding).
         #[arg(long)]
         manifest: String,
+        /// Store files raw instead of zstd-compressed `<path>.zst`.
+        #[arg(long)]
+        no_compress: bool,
     },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FileEntry {
+    /// Installed path, relative to the pack dir.
     pub path: String,
     pub part: String,
+    /// Size of the download (the `.zst` when compressed).
     pub size: u64,
+    /// sha256 of the download (the `.zst` when compressed).
     pub sha256: String,
+    /// `"zstd"`: the file is served as `<path>.zst`. Absent: served raw at `<path>`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compression: Option<serde_json::Value>,
+    /// Installed (decompressed) size; required when compressed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_size: Option<u64>,
+    /// Installed (decompressed) sha256; required when compressed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_sha256: Option<String>,
+}
+
+impl FileEntry {
+    pub fn is_zstd(&self) -> bool {
+        self.compression.as_ref().and_then(|c| c.as_str()) == Some("zstd")
+    }
+    /// Path under the pack URL dir: `<path>.zst` when compressed.
+    pub fn remote_path(&self) -> String {
+        if self.is_zstd() { format!("{}.zst", self.path) } else { self.path.clone() }
+    }
+    /// Size of the installed file.
+    pub fn installed_size(&self) -> u64 {
+        if self.is_zstd() { self.raw_size.unwrap_or(0) } else { self.size }
+    }
+    /// sha256 of the installed file.
+    pub fn installed_sha256(&self) -> &str {
+        if self.is_zstd() { self.raw_sha256.as_deref().unwrap_or("") } else { &self.sha256 }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -118,8 +149,13 @@ fn default_role() -> String {
 }
 
 impl Manifest {
+    /// Bytes to download.
     pub fn total_size(&self) -> u64 {
         self.files.iter().map(|f| f.size).sum()
+    }
+    /// Bytes on disk once installed.
+    pub fn installed_size(&self) -> u64 {
+        self.files.iter().map(FileEntry::installed_size).sum()
     }
 }
 
@@ -187,10 +223,19 @@ pub fn validate(m: &Manifest, expected: Option<&str>) -> Result<()> {
             Some(part) => bail!("file {p:?} belongs to part {part:?}, not {:?}", f.part),
             None => bail!("file {p:?} is not on the allowlist"),
         }
-        if f.compression.is_some() {
-            bail!("file {p:?} is compressed; this lore does not support compressed packs");
+        match &f.compression {
+            None => {}
+            Some(c) if c.as_str() == Some("zstd") => {
+                if f.raw_size.is_none() {
+                    bail!("file {p:?} is zstd-compressed but has no raw_size");
+                }
+                if !is_sha256(f.raw_sha256.as_deref().unwrap_or("")) {
+                    bail!("file {p:?} has a missing or malformed raw_sha256");
+                }
+            }
+            Some(c) => bail!("file {p:?} has unsupported compression {c}"),
         }
-        if f.sha256.len() != 64 || !f.sha256.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)) {
+        if !is_sha256(&f.sha256) {
             bail!("file {p:?} has a malformed sha256");
         }
         if !seen.insert(p.as_str()) {
@@ -206,6 +251,10 @@ pub fn validate(m: &Manifest, expected: Option<&str>) -> Result<()> {
         bail!("pack has no lore.db (the core part is required)");
     }
     Ok(())
+}
+
+fn is_sha256(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -296,14 +345,20 @@ pub fn pull(name: &str, from: Option<&str>, data: Option<&str>) -> Result<PathBu
     if let Ok(bytes) = fs::read(dest.join("pack.json"))
         && let Ok(cur) = serde_json::from_slice::<Manifest>(&bytes)
         && cur.version == m.version
-        && cur.files.iter().all(|f| fs::metadata(dest.join(&f.path)).map(|md| md.len() == f.size).unwrap_or(false))
+        && cur.files.iter().all(|f| fs::metadata(dest.join(&f.path)).map(|md| md.len() == f.installed_size()).unwrap_or(false))
     {
         eprintln!("{name} {} is already installed ({})", m.version, dest.display());
         return Ok(dest);
     }
 
     let total = m.total_size();
-    eprintln!("pulling {name} {} ({:.1} MB, {} files) from {base}", m.version, mb(total), m.files.len());
+    eprintln!(
+        "pulling {name} {} ({:.1} MB download, {:.1} MB installed, {} files) from {base}",
+        m.version,
+        mb(total),
+        mb(m.installed_size()),
+        m.files.len()
+    );
     let partial = packs.join(".partial").join(format!("{name}-{}", m.version));
     fs::create_dir_all(&partial)?;
     for f in &m.files {
@@ -311,7 +366,11 @@ pub fn pull(name: &str, from: Option<&str>, data: Option<&str>) -> Result<PathBu
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent)?;
         }
-        download(&client, &format!("{base}/{name}/{}", f.path), &target, f)?;
+        if f.is_zstd() {
+            fetch_zstd(&client, &format!("{base}/{name}/{}", f.remote_path()), &target, f)?;
+        } else {
+            download(&client, &format!("{base}/{name}/{}", f.path), &target, f)?;
+        }
     }
     fs::write(partial.join("pack.json"), &raw)?;
 
@@ -324,6 +383,88 @@ pub fn pull(name: &str, from: Option<&str>, data: Option<&str>) -> Result<PathBu
     let _ = fs::remove_dir_all(&aside);
     eprintln!("installed {name} {} into {}", m.version, dest.display());
     Ok(dest)
+}
+
+/// A compressed entry: download `<path>.zst` beside `target` (resumable, checked
+/// against `size`/`sha256`), then stream-decompress into `target` while hashing,
+/// check `raw_size`/`raw_sha256`, and drop the `.zst`. A `target` that already
+/// matches `raw_size`/`raw_sha256` (an earlier run got that far) is kept as is.
+fn fetch_zstd(client: &reqwest::blocking::Client, url: &str, target: &Path, f: &FileEntry) -> Result<()> {
+    let raw_size = f.installed_size();
+    let raw_sha = f.installed_sha256();
+    if fs::metadata(target).map(|m| m.len() == raw_size).unwrap_or(false) {
+        if sha256_file(target)? == raw_sha {
+            eprintln!("  {} ok (already decompressed)", f.path);
+            let _ = fs::remove_file(zst_path(target));
+            return Ok(());
+        }
+        fs::remove_file(target)?;
+    }
+    let zst = zst_path(target);
+    download(client, url, &zst, f)?;
+
+    let tmp = target.with_file_name(format!(
+        "{}.tmp",
+        target.file_name().and_then(|n| n.to_str()).ok_or_else(|| anyhow!("bad path {}", target.display()))?
+    ));
+    let t0 = Instant::now();
+    let (n, sha) = {
+        let mut dec = zstd::stream::read::Decoder::new(File::open(&zst)?)?;
+        dec.window_log_max(ZSTD_WINDOW_LOG)?;
+        let mut out = std::io::BufWriter::with_capacity(1 << 20, File::create(&tmp)?);
+        let mut w = HashWriter::new(&mut out);
+        std::io::copy(&mut dec, &mut w).with_context(|| format!("decompress {}", f.path))?;
+        let r = w.finish();
+        out.flush()?;
+        r
+    };
+    if n != raw_size || sha != raw_sha {
+        let _ = fs::remove_file(&tmp);
+        let _ = fs::remove_file(&zst);
+        bail!("{}: decompressed to {n} bytes sha256 {sha}, expected {raw_size} bytes sha256 {raw_sha}", f.path);
+    }
+    fs::rename(&tmp, target)?;
+    fs::remove_file(&zst)?;
+    eprintln!("  {} decompressed {:.1} MB ({:.1}s)", f.path, mb(n), t0.elapsed().as_secs_f64());
+    Ok(())
+}
+
+fn zst_path(p: &Path) -> PathBuf {
+    let mut s = p.as_os_str().to_owned();
+    s.push(".zst");
+    PathBuf::from(s)
+}
+
+/// zstd window (2^27 = 128 MiB). Builds use it with long-distance matching;
+/// decoders must allow it.
+const ZSTD_WINDOW_LOG: u32 = 27;
+
+/// A writer that hashes and counts what passes through it.
+struct HashWriter<W: Write> {
+    inner: W,
+    h: Sha256,
+    n: u64,
+}
+
+impl<W: Write> HashWriter<W> {
+    fn new(inner: W) -> Self {
+        Self { inner, h: Sha256::new(), n: 0 }
+    }
+    fn finish(self) -> (u64, String) {
+        (self.n, hex(&self.h.finalize()))
+    }
+}
+
+impl<W: Write> Write for HashWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let k = self.inner.write(buf)?;
+        self.h.update(&buf[..k]);
+        self.n += k as u64;
+        Ok(k)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
 }
 
 /// Download one file with resume, hashing as it streams. Never holds the file in memory.
@@ -416,7 +557,7 @@ pub fn run_packs(cmd: PacksCmd, data: Option<&str>) -> Result<()> {
                     m.name,
                     m.version,
                     m.role,
-                    mb(m.total_size()),
+                    mb(m.installed_size()),
                     m.parts.join(",")
                 );
             }
@@ -497,9 +638,11 @@ pub fn verify(dir: &Path, m: &Manifest) -> Result<Vec<String>> {
         let p = dir.join(&f.path);
         match fs::metadata(&p) {
             Err(_) => errs.push(format!("{} missing", f.path)),
-            Ok(md) if md.len() != f.size => errs.push(format!("{} is {} bytes, expected {}", f.path, md.len(), f.size)),
+            Ok(md) if md.len() != f.installed_size() => {
+                errs.push(format!("{} is {} bytes, expected {}", f.path, md.len(), f.installed_size()))
+            }
             Ok(_) => {
-                if sha256_file(&p)? != f.sha256 {
+                if sha256_file(&p)? != f.installed_sha256() {
                     errs.push(format!("{} sha256 mismatch", f.path));
                 }
             }
@@ -512,13 +655,14 @@ pub fn verify(dir: &Path, m: &Manifest) -> Result<Vec<String>> {
 
 pub fn run_pack(cmd: PackCmd) -> Result<()> {
     match cmd {
-        PackCmd::Build { from, out, manifest } => {
-            build(Path::new(&from), Path::new(&out), Path::new(&manifest)).map(|_| ())
+        PackCmd::Build { from, out, manifest, no_compress } => {
+            build(Path::new(&from), Path::new(&out), Path::new(&manifest), !no_compress).map(|_| ())
         }
     }
 }
 
-pub fn build(from: &Path, out: &Path, template: &Path) -> Result<Manifest> {
+/// Build a pack. With `compress`, every file is stored as `<path>.zst`.
+pub fn build(from: &Path, out: &Path, template: &Path, compress: bool) -> Result<Manifest> {
     let mut tpl: serde_json::Value =
         serde_json::from_slice(&fs::read(template).with_context(|| format!("read {}", template.display()))?)?;
     let obj = tpl.as_object_mut().ok_or_else(|| anyhow!("manifest template must be a JSON object"))?;
@@ -536,6 +680,7 @@ pub fn build(from: &Path, out: &Path, template: &Path) -> Result<Manifest> {
 
     let mut files = Vec::new();
     let mut parts = Vec::new();
+    let mut articles = 0u64;
     for (part, paths) in PARTS {
         for path in *paths {
             let src = from.join(path);
@@ -548,21 +693,52 @@ pub fn build(from: &Path, out: &Path, template: &Path) -> Result<Manifest> {
             }
             if path.ends_with(".db") {
                 normalise_db(&src, &dst)?;
+                if *path == "lore.db" {
+                    let c = rusqlite::Connection::open_with_flags(&dst, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+                    articles = c.query_row("SELECT COUNT(*) FROM articles", [], |r| r.get::<_, i64>(0))? as u64;
+                }
             } else {
                 fs::copy(&src, &dst).with_context(|| format!("copy {}", src.display()))?;
             }
-            let size = fs::metadata(&dst)?.len();
-            eprintln!("  {path} {:.1} MB", mb(size));
-            files.push(FileEntry { path: path.to_string(), part: part.to_string(), size, sha256: sha256_file(&dst)?, compression: None });
+            let entry = if compress {
+                let t0 = Instant::now();
+                let zst = zst_path(&dst);
+                let (raw_size, raw_sha, size, sha) = compress_file(&dst, &zst)?;
+                fs::remove_file(&dst)?;
+                eprintln!(
+                    "  {path} {:.1} MB -> {:.1} MB zstd ({:.1}s)",
+                    mb(raw_size),
+                    mb(size),
+                    t0.elapsed().as_secs_f64()
+                );
+                FileEntry {
+                    path: path.to_string(),
+                    part: part.to_string(),
+                    size,
+                    sha256: sha,
+                    compression: Some("zstd".into()),
+                    raw_size: Some(raw_size),
+                    raw_sha256: Some(raw_sha),
+                }
+            } else {
+                let size = fs::metadata(&dst)?.len();
+                eprintln!("  {path} {:.1} MB", mb(size));
+                FileEntry {
+                    path: path.to_string(),
+                    part: part.to_string(),
+                    size,
+                    sha256: sha256_file(&dst)?,
+                    compression: None,
+                    raw_size: None,
+                    raw_sha256: None,
+                }
+            };
+            files.push(entry);
             if !parts.contains(part) {
                 parts.push(*part);
             }
         }
     }
-    let articles: u64 = {
-        let c = rusqlite::Connection::open_with_flags(tmp.join("lore.db"), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        c.query_row("SELECT COUNT(*) FROM articles", [], |r| r.get::<_, i64>(0))? as u64
-    };
 
     obj.insert("format".into(), FORMAT.into());
     obj.entry("role").or_insert_with(|| "base".into());
@@ -580,8 +756,41 @@ pub fn build(from: &Path, out: &Path, template: &Path) -> Result<Manifest> {
     move_aside_and_delete(&dest, &out.join(format!(".old-{name}-{}", std::process::id())))?;
     fs::rename(&tmp, &dest)?;
     update_index(out, &m)?;
-    eprintln!("built {name} {} ({} articles, {:.1} MB) in {}", m.version, articles, mb(m.total_size()), dest.display());
+    eprintln!(
+        "built {name} {} ({} articles, {:.1} MB download, {:.1} MB installed) in {}",
+        m.version,
+        articles,
+        mb(m.total_size()),
+        mb(m.installed_size()),
+        dest.display()
+    );
     Ok(m)
+}
+
+/// Stream `src` through zstd into `dst`, hashing both sides.
+/// Returns `(raw_size, raw_sha256, zst_size, zst_sha256)`.
+fn compress_file(src: &Path, dst: &Path) -> Result<(u64, String, u64, String)> {
+    let mut input = std::io::BufReader::with_capacity(1 << 20, File::open(src).with_context(|| format!("open {}", src.display()))?);
+    let raw_len = fs::metadata(src)?.len();
+    let out = std::io::BufWriter::with_capacity(1 << 20, File::create(dst).with_context(|| format!("create {}", dst.display()))?);
+    let mut zout = HashWriter::new(out);
+    let (raw_n, raw_sha) = {
+        let mut enc = zstd::stream::write::Encoder::new(&mut zout, 19)?;
+        enc.long_distance_matching(true)?;
+        enc.window_log(ZSTD_WINDOW_LOG)?;
+        enc.set_pledged_src_size(Some(raw_len))?;
+        enc.include_checksum(true)?;
+        let threads = std::thread::available_parallelism().map(|n| n.get() as u32).unwrap_or(1);
+        enc.multithread(threads)?;
+        let mut w = HashWriter::new(enc);
+        std::io::copy(&mut input, &mut w).with_context(|| format!("compress {}", src.display()))?;
+        let HashWriter { inner, h, n } = w;
+        inner.finish()?;
+        (n, hex(&h.finalize()))
+    };
+    zout.flush()?;
+    let (zn, zsha) = zout.finish();
+    Ok((raw_n, raw_sha, zn, zsha))
 }
 
 /// `VACUUM INTO` a fresh copy (source opened read-only), then switch it to `journal_mode=DELETE`.
@@ -611,7 +820,13 @@ fn update_index(out: &Path, m: &Manifest) -> Result<()> {
     }
     let packs = idx["packs"].as_array_mut().expect("array");
     packs.retain(|p| p["name"].as_str() != Some(m.name.as_str()));
-    packs.push(serde_json::json!({ "name": m.name, "version": m.version, "title": m.title, "size": m.total_size() }));
+    packs.push(serde_json::json!({
+        "name": m.name,
+        "version": m.version,
+        "title": m.title,
+        "size": m.total_size(),
+        "installed_size": m.installed_size(),
+    }));
     packs.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
     let tmp = out.join(".index.json.tmp");
     fs::write(&tmp, serde_json::to_vec_pretty(&idx)?)?;
@@ -652,7 +867,7 @@ pub fn resolve_serve(data: Option<&str>, pack: Option<&str>) -> Result<Option<St
         Some(p) => *bases.iter().find(|(_, m)| m.name == p).ok_or_else(|| anyhow!("no installed base pack named {p}"))?,
         None => *bases
             .iter()
-            .max_by_key(|(_, m)| m.total_size())
+            .max_by_key(|(_, m)| m.installed_size())
             .ok_or_else(|| anyhow!("no base pack installed (only supplements); pass --db"))?,
     };
     let (dir, m) = base;
@@ -729,7 +944,15 @@ mod tests {
     }
 
     fn fe(path: &str, part: &str) -> FileEntry {
-        FileEntry { path: path.into(), part: part.into(), size: 1, sha256: "a".repeat(64), compression: None }
+        FileEntry {
+            path: path.into(),
+            part: part.into(),
+            size: 1,
+            sha256: "a".repeat(64),
+            compression: None,
+            raw_size: None,
+            raw_sha256: None,
+        }
     }
 
     #[test]
@@ -762,7 +985,20 @@ mod tests {
 
         let mut m = ok.clone();
         m.files[0].compression = Some("zstd".into());
-        assert!(validate(&m, None).is_err(), "compression");
+        assert!(validate(&m, None).is_err(), "zstd without raw_size/raw_sha256");
+        m.files[0].raw_size = Some(2);
+        assert!(validate(&m, None).is_err(), "zstd without raw_sha256");
+        m.files[0].raw_sha256 = Some("b".repeat(64));
+        validate(&m, None).unwrap();
+        assert_eq!(m.files[0].remote_path(), "lore.db.zst");
+        assert_eq!(m.files[0].installed_size(), 2);
+        m.files[0].raw_sha256 = Some("B".repeat(64));
+        assert!(validate(&m, None).is_err(), "malformed raw_sha256");
+        m.files[0].raw_sha256 = Some("b".repeat(64));
+        m.files[0].compression = Some("gzip".into());
+        assert!(validate(&m, None).is_err(), "unknown compression");
+        m.files[0].compression = Some(serde_json::json!({"zstd": 1}));
+        assert!(validate(&m, None).is_err(), "non-string compression");
 
         assert!(validate(&manifest(vec![fe("links.db", "links")]), None).is_err(), "no core");
 
@@ -866,30 +1102,54 @@ mod tests {
         .unwrap();
 
         let host = tmpdir("host");
-        let m = build(&src, &host, &tpl).unwrap();
+        let m = build(&src, &host, &tpl, true).unwrap();
         assert_eq!(m.articles, 1);
         assert_eq!(m.parts, vec!["core", "vectors"]);
         let paths: Vec<_> = m.files.iter().map(|f| f.path.as_str()).collect();
         assert_eq!(paths, vec!["lore.db", "vec/meta.json", "vec/i8.bin"]);
-        assert!(!host.join("tiny/stray.txt").exists());
+        for f in &m.files {
+            assert!(f.is_zstd(), "{}", f.path);
+            let zst = host.join("tiny").join(format!("{}.zst", f.path));
+            assert!(zst.exists() && !host.join("tiny").join(&f.path).exists(), "{}", f.path);
+            assert_eq!(sha256_file(&zst).unwrap(), f.sha256, "{}", f.path);
+        }
+        let i8 = m.files.iter().find(|f| f.path == "vec/i8.bin").unwrap();
+        assert_eq!(i8.raw_size, Some(big.len() as u64));
+        assert_eq!(i8.raw_sha256.as_deref(), Some(hex(&Sha256::digest(&big)).as_str()));
+        assert!(!host.join("tiny/stray.txt").exists() && !host.join("tiny/stray.txt.zst").exists());
         let idx: serde_json::Value = serde_json::from_slice(&fs::read(host.join("index.json")).unwrap()).unwrap();
         assert_eq!(idx["packs"][0]["name"], "tiny");
-        {
-            let c = rusqlite::Connection::open(host.join("tiny/lore.db")).unwrap();
-            let mode: String = c.query_row("PRAGMA journal_mode", [], |r| r.get(0)).unwrap();
-            assert_eq!(mode, "delete");
-        }
+        assert_eq!(idx["packs"][0]["size"], m.total_size());
+        assert_eq!(idx["packs"][0]["installed_size"], m.installed_size());
 
         let (base, log) = serve(host.clone());
         let data = tmpdir("data");
         let d = data.to_str().unwrap();
         let dest = pull("tiny", Some(&base), Some(d)).unwrap();
         for f in &m.files {
-            assert_eq!(sha256_file(&dest.join(&f.path)).unwrap(), f.sha256, "{}", f.path);
+            assert_eq!(sha256_file(&dest.join(&f.path)).unwrap(), f.installed_sha256(), "{}", f.path);
+            assert!(!dest.join(format!("{}.zst", f.path)).exists(), "{}", f.path);
         }
+        let mut reqs: Vec<_> = log.lock().unwrap().iter().map(|(p, _)| p.clone()).collect();
+        reqs.sort();
+        assert_eq!(reqs, vec!["/tiny/lore.db.zst", "/tiny/pack.json", "/tiny/vec/i8.bin.zst", "/tiny/vec/meta.json.zst"]);
+        {
+            let c = rusqlite::Connection::open(dest.join("lore.db")).unwrap();
+            let mode: String = c.query_row("PRAGMA journal_mode", [], |r| r.get(0)).unwrap();
+            assert_eq!(mode, "delete");
+        }
+        assert_eq!(fs::read(dest.join("vec/i8.bin")).unwrap(), big);
         assert!(dest.join("pack.json").exists());
         assert!(verify(&dest, &m).unwrap().is_empty());
         assert_eq!(installed(&data).unwrap().len(), 1);
+
+        // verify checks the installed (raw) bytes.
+        let mut bad = fs::read(dest.join("vec/meta.json")).unwrap();
+        bad[0] ^= 1;
+        fs::write(dest.join("vec/meta.json"), &bad).unwrap();
+        assert_eq!(verify(&dest, &m).unwrap(), vec!["vec/meta.json sha256 mismatch".to_string()]);
+        bad[0] ^= 1;
+        fs::write(dest.join("vec/meta.json"), &bad).unwrap();
 
         // Same version again: only pack.json is fetched.
         log.lock().unwrap().clear();
@@ -897,26 +1157,52 @@ mod tests {
         let reqs: Vec<_> = log.lock().unwrap().iter().map(|(p, _)| p.clone()).collect();
         assert_eq!(reqs, vec!["/tiny/pack.json"]);
 
-        // Resume: remove, then pre-place half of vec/i8.bin in the partial dir.
+        // Resume: remove, then pre-place half of vec/i8.bin.zst in the partial dir.
+        let zst = fs::read(host.join("tiny/vec/i8.bin.zst")).unwrap();
+        let half = zst.len() / 2;
         remove(&data, "tiny").unwrap();
         let partial = data.join("packs/.partial/tiny-1/vec");
         fs::create_dir_all(&partial).unwrap();
-        fs::write(partial.join("i8.bin"), &big[..100_000]).unwrap();
+        fs::write(partial.join("i8.bin.zst"), &zst[..half]).unwrap();
         log.lock().unwrap().clear();
         let dest = pull("tiny", Some(&base), Some(d)).unwrap();
         assert_eq!(fs::read(dest.join("vec/i8.bin")).unwrap(), big);
         let ranged: Vec<_> = log.lock().unwrap().iter().filter(|(_, r)| r.is_some()).cloned().collect();
-        assert_eq!(ranged, vec![("/tiny/vec/i8.bin".to_string(), Some("bytes=100000-".to_string()))]);
+        assert_eq!(ranged, vec![("/tiny/vec/i8.bin.zst".to_string(), Some(format!("bytes={half}-")))]);
         assert!(!data.join("packs/.partial/tiny-1").exists());
 
-        // A corrupt partial of full length is re-downloaded, not kept.
+        // An already-decompressed file in the partial dir is kept: no download.
+        remove(&data, "tiny").unwrap();
+        fs::create_dir_all(&partial).unwrap();
+        fs::write(partial.join("i8.bin"), &big).unwrap();
+        log.lock().unwrap().clear();
+        let dest = pull("tiny", Some(&base), Some(d)).unwrap();
+        assert_eq!(fs::read(dest.join("vec/i8.bin")).unwrap(), big);
+        assert!(!log.lock().unwrap().iter().any(|(p, _)| p.contains("i8.bin")));
+
+        // A corrupt decompressed file of full length is re-downloaded, not kept.
         remove(&data, "tiny").unwrap();
         fs::create_dir_all(&partial).unwrap();
         fs::write(partial.join("i8.bin"), vec![0u8; big.len()]).unwrap();
         let dest = pull("tiny", Some(&base), Some(d)).unwrap();
         assert_eq!(fs::read(dest.join("vec/i8.bin")).unwrap(), big);
 
-        for p in [src, host, data] {
+        // --no-compress: the raw layout still builds, serves and installs.
+        let raw_host = tmpdir("rawhost");
+        let rm = build(&src, &raw_host, &tpl, false).unwrap();
+        assert!(rm.files.iter().all(|f| !f.is_zstd() && f.raw_size.is_none()));
+        assert!(raw_host.join("tiny/lore.db").exists() && !raw_host.join("tiny/lore.db.zst").exists());
+        assert_eq!(rm.total_size(), rm.installed_size());
+        let (raw_base, raw_log) = serve(raw_host.clone());
+        let raw_data = tmpdir("rawdata");
+        let dest = pull("tiny", Some(&raw_base), Some(raw_data.to_str().unwrap())).unwrap();
+        let mut reqs: Vec<_> = raw_log.lock().unwrap().iter().map(|(p, _)| p.clone()).collect();
+        reqs.sort();
+        assert_eq!(reqs, vec!["/tiny/lore.db", "/tiny/pack.json", "/tiny/vec/i8.bin", "/tiny/vec/meta.json"]);
+        assert_eq!(fs::read(dest.join("vec/i8.bin")).unwrap(), big);
+        assert!(verify(&dest, &rm).unwrap().is_empty());
+
+        for p in [src, host, data, raw_host, raw_data] {
             let _ = fs::remove_dir_all(p);
         }
     }
