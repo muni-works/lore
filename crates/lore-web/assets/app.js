@@ -208,6 +208,13 @@
   };
   const slugOf = (a) => decodeURIComponent(a.getAttribute("href").slice("/article/".length));
   const touch = matchMedia("(hover: none)");
+  // placeholder for text on its way: three quiet bars where the opening lines will be
+  const waitBars = () => {
+    const w = document.createElement("div");
+    w.className = "lp-wait"; w.setAttribute("aria-hidden", "true");
+    w.append(document.createElement("u"), document.createElement("u"), document.createElement("u"));
+    return w;
+  };
   let card = null, showT = 0, hideT = 0, cur = null;
   const fmtN = (n) => n.toLocaleString("en-US");
   const fill = (p, a) => {
@@ -229,6 +236,7 @@
       card.append(img);
     }
     const b = document.createElement("b"); b.textContent = p.title;
+    if (p.wait) { card.append(b, waitBars()); return; }
     const meta = [p.source];
     if (p.indeg) meta.push(fmtN(p.indeg) + " link here");
     const i = document.createElement("i"); i.textContent = meta.join(" · ");
@@ -258,8 +266,20 @@
     clearTimeout(showT); clearTimeout(hideT);
     cur = a;
     showT = setTimeout(async () => {
-      const p = await peekOf(slugOf(a));
-      if (!p || cur !== a || !a.matches(":hover")) return;
+      let p;
+      const got = peekOf(slugOf(a)).then((v) => (p = v));
+      // a cached or quick answer shows straight away; a slow one gets the card now, text after
+      await Promise.race([got, new Promise((r) => setTimeout(r, 90))]);
+      if (cur !== a || !a.matches(":hover")) return;
+      if (p === undefined) {
+        // the slug reads as the title (plant, carbon-dioxide), so the heading does not change when the text lands
+        const t = slugOf(a).replace(/[-_]/g, " ");
+        fill({ title: t.charAt(0).toUpperCase() + t.slice(1), wait: true }, a); place(a);
+        await got;
+        if (cur !== a) return;
+        if (!p) { card.hidden = true; return; }
+      }
+      if (!p) return;
       fill(p, a); place(a);
     }, 260);
   });
@@ -984,10 +1004,13 @@
     const idle = window.requestIdleCallback ? (f) => requestIdleCallback(f, { timeout: 120 }) : (f) => setTimeout(f, 16);
     const unaim = () => { clearTimeout(dwellT); dirty = true; aim = -1; near = null; if (peekCtl) peekCtl.abort(); peek.hidden = true; atlas.classList.remove("aim"); };
     const node = (t, text) => { const e = document.createElement(t); e.textContent = text; return e; };
-    const show = (i, tap) => {
+    const show = (i, tap, wait) => {
       const [src, title] = titles[i] || ["", "…"], p = peeks.get(ids[i]);
-      peek.replaceChildren(node("b", p ? p.title : title), node("i", p ? p.source : src));
+      const head = node("b", p ? p.title : title);
+      if (!p && title === "…") { head.textContent = ""; head.className = "lp-bar"; }   // title not loaded yet: a bar, not an ellipsis
+      peek.replaceChildren(head, node("i", p ? p.source : src));
       if (p && p.lead) peek.append(node("span", p.lead));
+      else if (!p && wait) peek.append(waitBars());
       near = p && p.near && p.near.length ? p.near : null; dirty = true;
       peek.href = "/atlas/open?id=" + ids[i]; peek.classList.toggle("tap", tap); peek.hidden = false;
       peek._w = peek.offsetWidth; peek._h = peek.offsetHeight;
@@ -1019,8 +1042,8 @@
       unaim();
       if (i < 0 || (i < T && !titles[i])) return;
       aim = i; dirty = true; atlas.classList.add("aim");
-      show(i, tap);                                 // title and source at once, from the loaded titles
       const id = ids[i];
+      show(i, tap, !peeks.has(id));                 // title and source at once, from the loaded titles
       if (peeks.has(id)) { prefetch(i); return; }
       // the opening line and the connections follow: one request at a time (a newer aim aborts
       // the older), cached, and laid out when the browser is idle rather than inside a frame
@@ -1029,7 +1052,8 @@
       fetch("/api/atlas/peek?id=" + id, { signal: ctl.signal })
         .then((r) => (r.ok ? r.json() : null))
         .then((p) => {
-          if (!p) return; peeks.set(id, p);
+          if (!p) { if (aim === i) show(i, tap); return; }
+          peeks.set(id, p);
           if (aim === i) idle(() => { if (aim === i) { show(i, tap); prefetch(i); } });
         })
         .catch(() => {}).finally(() => { if (peekCtl === ctl) peekBusy = false; });
