@@ -27,6 +27,6 @@
 	"vars": {
 		// The public address of the demo; lore uses it for canonical URLs and
 		// to accept /mcp requests for this host.
-		"PUBLIC_URL": "https://lore-demo.example.workers.dev"
+		"PUBLIC_URL": "https://lore.muni.works"
 	}
 }
