@@ -1,0 +1,13 @@
+{
+	"name": "lore-demo",
+	"private": true,
+	"scripts": {
+		"deploy": "wrangler deploy",
+		"types": "wrangler types",
+		"check": "tsc --noEmit"
+	},
+	"devDependencies": {
+		"typescript": "^5.6.0",
+		"wrangler": "^4.173.0"
+	}
+}

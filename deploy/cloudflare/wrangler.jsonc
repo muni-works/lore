@@ -1,0 +1,24 @@
+{
+	"name": "lore-demo",
+	"main": "src/index.ts",
+	"compatibility_date": "2026-12-15",
+	"observability": { "enabled": true },
+	"containers": [
+		{
+			"class_name": "LoreDemo",
+			"scheduling_policy": "durable_object",
+			"images": { "base": { "dockerfile": "./Dockerfile" } }
+		}
+	],
+	"durable_objects": {
+		"bindings": [{ "name": "LORE", "class_name": "LoreDemo" }]
+	},
+	"exports": {
+		"LoreDemo": { "type": "durable-object", "storage": "sqlite" }
+	},
+	"vars": {
+		// The public address of the demo; lore uses it for canonical URLs and
+		// to accept /mcp requests for this host.
+		"PUBLIC_URL": "https://lore-demo.example.workers.dev"
+	}
+}
