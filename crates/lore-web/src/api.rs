@@ -111,9 +111,17 @@ pub fn passages(l: &Lore, q: &PassageQuery) -> Result<Value, ApiError> {
     if query.is_empty() {
         return Err(ApiError::BadRequest("q is empty".into()));
     }
+    let source = q.source.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    if let Some(src) = source {
+        let known = l.sources()?;
+        if !known.iter().any(|s| s.source == src) {
+            let names: Vec<&str> = known.iter().map(|s| s.source.as_str()).collect();
+            return Err(ApiError::BadRequest(format!("unknown source {src:?}; installed: {}", names.join(", "))));
+        }
+    }
     let (hits, semantic) = l.passage_search(
         query,
-        q.source.as_deref().filter(|s| !s.is_empty()),
+        source,
         q.limit.unwrap_or(5).clamp(1, 20),
         q.per.unwrap_or(2).clamp(1, 5),
     )?;
