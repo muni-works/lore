@@ -46,8 +46,7 @@ export class LoreDemo extends DurableObject<Env> {
 		url.protocol = "http:";
 		url.host = "container";
 		const forwarded = new Request(url, request);
-		// lore checks Host on /mcp against LORE_PUBLIC_URL.
-		forwarded.headers.set("host", new URL(this.env.PUBLIC_URL).host);
+		forwarded.headers.delete("host");
 		return this.ctx.container!.getTcpPort(PORT).fetch(forwarded);
 	}
 
@@ -58,7 +57,11 @@ export class LoreDemo extends DurableObject<Env> {
 				image: container.images.base,
 				instance: INSTANCE,
 				enableInternet: false,
-				env: { LORE_PUBLIC_URL: this.env.PUBLIC_URL },
+				env: {
+					LORE_PUBLIC_URL: this.env.PUBLIC_URL,
+					// Requests reach lore with Host "container"; /mcp checks it.
+					LORE_MCP_ALLOWED_HOSTS: "container",
+				},
 			});
 		}
 		this.observeExit();

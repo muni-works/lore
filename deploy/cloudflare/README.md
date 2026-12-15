@@ -25,7 +25,7 @@ under Docker limits matching each instance type:
 | standard-1 | 4 GiB, 1/2 vCPU | under 0.1 s | 20–30 ms | 31 MB |
 
 `basic` is the default. `lite` has enough memory, but its 2 GB disk leaves no
-room: the image is 1.6 GB.
+room: the image is 2.2 GB, which also fits `basic`'s 4 GB.
 
 These times are for the process once the image is on the host. Cloudflare's
 own image fetch on a cold start comes on top and is not measured here.
@@ -41,19 +41,27 @@ at the published rates, on top of the $5 Workers Paid plan.
   check that its vectors match the pack's.
 - **`/mcp` is open** to anyone who can reach the demo.
 
+## Tested
+
+Run locally with `wrangler dev` (wrangler 4.173, Docker): pages, search, the
+atlas and `/mcp` answer through the Worker, and a repeat GET is an edge cache
+hit. It has not been deployed to Cloudflare.
+
 ## Deploy
 
-Needs Docker, Node 22.19 or later, and a Cloudflare account on the Workers
-Paid plan.
+Needs Docker on an amd64 host, Node 22.19 or later, and a Cloudflare account on
+the Workers Paid plan. Wrangler builds `Dockerfile` on the machine it runs on.
 
 ```sh
-docker build -t lore:main ../..          # or use a published lore image
+docker build -t lore:main ../..   # the base image, from the repo root
 npm install
-npx wrangler login
-# set PUBLIC_URL in wrangler.jsonc to the address the demo will have
+npx wrangler login                # or set CLOUDFLARE_API_TOKEN
 npx wrangler deploy
 ```
 
-Wrangler builds `Dockerfile` itself. Pass the base image and pack host with
-build args if the defaults (`ghcr.io/muni-works/lore:latest`, lore's default
-pack host) are not published yet.
+Before deploying, edit `wrangler.jsonc`:
+
+- `PUBLIC_URL`: the address the demo will have.
+- `build_vars.BASE`: the lore image to add the pack to.
+- `build_vars.PACKS_URL`: where to pull the pack from. Empty uses lore's
+  default pack host, which must be published first.
