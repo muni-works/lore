@@ -162,6 +162,14 @@ pub async fn serve(db_path: String, port: u16) -> Result<()> {
     );
     tracing::info!(enabled = state.semantic_enabled(), "semantic search");
     place_today_soon(&state);
+    {
+        let st = state.clone();
+        tokio::task::spawn_blocking(move || {
+            if let Err(e) = st.lore.sources() {
+                tracing::warn!("source counts: {e:#}");
+            }
+        });
+    }
     if state.semantic_enabled() {
         let st = state.clone();
         tokio::spawn(async move {
@@ -184,6 +192,8 @@ pub async fn serve(db_path: String, port: u16) -> Result<()> {
         .route("/api/article/{slug}", get(article_json_handler))
         .route("/api/article/{slug}/facts", get(facts_json_handler))
         .route("/api/search", get(search_json_handler))
+        .route("/api/passages", get(passages_json_handler))
+        .route("/api/sources", get(sources_json_handler))
         .route("/api/stats", get(stats_handler))
         .route("/api/atlas", get(atlas_handler))
         .route("/api/atlas/points", get(atlas_points_handler))
@@ -1544,6 +1554,14 @@ async fn index_handler(State(state): State<Arc<AppState>>) -> Response {
     })
     .await;
     place_today_soon(&state);
+    {
+        let st = state.clone();
+        tokio::task::spawn_blocking(move || {
+            if let Err(e) = st.lore.sources() {
+                tracing::warn!("source counts: {e:#}");
+            }
+        });
+    }
     match main {
         Ok(main) => page("lore", total, "", true, &main).into_response(),
         Err(e) => err500(e),
@@ -2107,15 +2125,47 @@ async fn article_handler(
     }
 }
 
+#[derive(Deserialize)]
+struct PassageParams {
+    #[serde(default)]
+    q: String,
+    source: Option<String>,
+    limit: Option<usize>,
+    per: Option<usize>,
+}
+
+fn api_response(r: std::result::Result<serde_json::Value, crate::api::ApiError>) -> Response {
+    use crate::api::ApiError;
+    match r {
+        Ok(v) => Json(v).into_response(),
+        Err(ApiError::BadRequest(m)) => (StatusCode::BAD_REQUEST, m).into_response(),
+        Err(ApiError::NotFound(m)) => (StatusCode::NOT_FOUND, m).into_response(),
+        Err(ApiError::Internal(e)) => err500(e),
+    }
+}
+
+/// The stored row plus citation fields (sections, passage ids, offsets, license,
+/// QID, URLs); `?level=`, `?section=`, `?offset=`, `?max_chars=` select text.
 async fn article_json_handler(
     State(state): State<Arc<AppState>>,
     Path(slug): Path<String>,
+    Query(q): Query<crate::api::ArticleQuery>,
 ) -> Response {
-    match blocking(&state, move |s| s.article(&slug)).await {
-        Ok(Some(a)) => Json(a).into_response(),
-        Ok(None) => (StatusCode::NOT_FOUND, "article not found").into_response(),
-        Err(e) => err500(e),
-    }
+    let r = tokio::task::spawn_blocking(move || crate::api::article(&state.lore, &slug, &q)).await;
+    api_response(r.unwrap_or_else(|e| Err(anyhow::anyhow!(e).into())))
+}
+
+/// Best passages of the top search hits, citable by id and offsets.
+async fn passages_json_handler(State(state): State<Arc<AppState>>, Query(p): Query<PassageParams>) -> Response {
+    let q = crate::api::PassageQuery { q: p.q, source: p.source, limit: p.limit, per: p.per };
+    let r = tokio::task::spawn_blocking(move || crate::api::passages(&state.lore, &q)).await;
+    api_response(r.unwrap_or_else(|e| Err(anyhow::anyhow!(e).into())))
+}
+
+/// Installed sources with article counts and default licenses.
+async fn sources_json_handler(State(state): State<Arc<AppState>>) -> Response {
+    let r = tokio::task::spawn_blocking(move || crate::api::sources(&state.lore)).await;
+    api_response(r.unwrap_or_else(|e| Err(anyhow::anyhow!(e).into())))
 }
 
 /// `{qid, label, description, aliases, enwiki, facts:[{pid, property, values}]}` from wikidata.db.

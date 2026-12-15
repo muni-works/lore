@@ -4,5 +4,6 @@
 //! `lore publish` — pre-renders entire corpus to static HTML + JSON.
 
 mod home;
+pub mod api;
 pub mod publish;
 pub mod server;
