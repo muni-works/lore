@@ -1,0 +1,9 @@
+target*
+data
+eval
+scripts
+sources
+docs
+tools
+.git
+**/*.db
