@@ -1,0 +1,32 @@
+{
+	"name": "lore-demo",
+	"main": "src/index.ts",
+	"compatibility_date": "2026-12-15",
+	"observability": { "enabled": true },
+	"containers": [
+		{
+			"class_name": "LoreDemo",
+			"scheduling_policy": "durable_object",
+			"images": {
+				"base": {
+					"dockerfile": "./Dockerfile",
+					// BASE: the lore image to add the pack to (build it from the repo root
+					// with: docker build -t lore:main ../..). PACKS_URL: where to pull
+					// the pack from; empty means lore's default pack host.
+					"build_vars": { "BASE": "lore:main", "PACKS_URL": "" }
+				}
+			}
+		}
+	],
+	"durable_objects": {
+		"bindings": [{ "name": "LORE", "class_name": "LoreDemo" }]
+	},
+	"exports": {
+		"LoreDemo": { "type": "durable-object", "storage": "sqlite" }
+	},
+	"vars": {
+		// The public address of the demo; lore uses it for canonical URLs and
+		// to accept /mcp requests for this host.
+		"PUBLIC_URL": "https://lore.muni.works"
+	}
+}

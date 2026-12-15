@@ -4,6 +4,7 @@ eval
 scripts
 sources
 docs
+!docs/llms.txt
 tools
 .git
 **/*.db
