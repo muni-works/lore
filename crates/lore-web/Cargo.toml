@@ -18,4 +18,5 @@ pulldown-cmark = "0.12"
 aho-corasick = "1"
 rusqlite = { workspace = true }
 lore-query = { workspace = true }
+lore-mcp = { workspace = true }
 chrono = { workspace = true }

@@ -3,6 +3,9 @@ name = "lore-mcp"
 version.workspace = true
 edition.workspace = true
 
+[lib]
+path = "src/lib.rs"
+
 [[bin]]
 name = "lore-mcp"
 path = "src/main.rs"

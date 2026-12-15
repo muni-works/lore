@@ -7,3 +7,6 @@ mod home;
 pub mod api;
 pub mod publish;
 pub mod server;
+
+/// `/llms.txt`: the API and MCP endpoint, for agents.
+pub const LLMS_TXT: &str = include_str!("../../../docs/llms.txt");
