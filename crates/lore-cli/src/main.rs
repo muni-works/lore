@@ -1,5 +1,6 @@
 mod export;
 mod job;
+mod packs;
 mod telemetry;
 
 use clap::{Parser, Subcommand};
@@ -7,9 +8,10 @@ use clap::{Parser, Subcommand};
 #[derive(Parser)]
 #[command(name = "lore", about = "An open corpus of engineering and science knowledge.")]
 struct Cli {
-    /// Path to the lore database (default: $LORE_DATA_DIR/lore.db, LORE_DATA_DIR defaults to ./data).
-    #[arg(long, env = "LORE_DB", default_value_t = lore_core::paths::default_db())]
-    db: String,
+    /// Path to the lore database [default: $LORE_DATA_DIR/lore.db, LORE_DATA_DIR defaults
+    /// to ./data]. `serve` with neither --db nor that file serves the installed packs.
+    #[arg(long, env = "LORE_DB")]
+    db: Option<String>,
 
     /// Run in foreground (don't daemonize).
     #[arg(long)]
@@ -128,6 +130,35 @@ enum Command {
     Serve {
         #[arg(long, env = "LORE_PORT", default_value = "3000")]
         port: u16,
+        /// Base pack to serve when several are installed (ignored with --db).
+        #[arg(long)]
+        pack: Option<String>,
+        /// Data dir holding packs/ [default: $LORE_DATA_DIR, else data].
+        #[arg(long)]
+        data_dir: Option<String>,
+    },
+    /// Download, verify and install a data pack (docs/PACKS.md).
+    Pull {
+        name: String,
+        /// Packs URL [default: $LORE_PACKS_URL, else the project default].
+        #[arg(long)]
+        from: Option<String>,
+        /// Data dir [default: $LORE_DATA_DIR, else data].
+        #[arg(long)]
+        data_dir: Option<String>,
+    },
+    /// Manage installed data packs.
+    Packs {
+        /// Data dir [default: $LORE_DATA_DIR, else data].
+        #[arg(long)]
+        data_dir: Option<String>,
+        #[command(subcommand)]
+        cmd: packs::PacksCmd,
+    },
+    /// Build data packs.
+    Pack {
+        #[command(subcommand)]
+        cmd: packs::PackCmd,
     },
     /// Publish static site.
     Publish {
@@ -435,8 +466,19 @@ fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     // stdout belongs to the protocol: no stdout logging, no telemetry, no side effects
     if matches!(cli.command, Command::Mcp) {
-        return cmd_mcp(&cli.db);
+        return cmd_mcp(&cli.db.clone().unwrap_or_else(lore_core::paths::default_db));
     }
+    // `serve` without --db uses an installed base pack. This may set env vars, so it runs
+    // here, before telemetry, the daemon fork or any runtime starts a thread.
+    let serve_db = match &cli.command {
+        Command::Serve { pack, data_dir, .. } 
+            if cli.db.is_none() && (pack.is_some() || !packs::data_dir(data_dir.as_deref()).join("lore.db").exists()) =>
+        {
+            packs::resolve_serve(data_dir.as_deref(), pack.as_deref())?
+        }
+        _ => None,
+    };
+    let db = cli.db.clone().or(serve_db).unwrap_or_else(lore_core::paths::default_db);
     // Daemonized commands start telemetry after the fork (in `run_daemon`): exporter threads
     // started here wouldn't survive into the child.
     let daemon = matches!(
@@ -451,14 +493,14 @@ fn main() -> anyhow::Result<()> {
     let _otel_guard = if daemon && !cli.foreground { None } else { telemetry::init() };
 
     // Ensure data directory exists for default path.
-    if cli.db.starts_with("data/") {
+    if db.starts_with("data/") {
         std::fs::create_dir_all("data").ok();
     }
 
     match cli.command {
         // Fast commands — always foreground
         Command::Mcp => unreachable!("handled above"),
-        Command::Stats => cmd_stats(&cli.db),
+        Command::Stats => cmd_stats(&db),
         Command::LinksRank { links, out } => cmd_links_rank(&links, &out),
         Command::SpellBuild { rank, out } => lore_query::spell::build(&rank, &out),
         Command::WikidataBuild { dump, out, threads, workers, limit_lines } => {
@@ -466,7 +508,7 @@ fn main() -> anyhow::Result<()> {
         }
         Command::WikidataJoin { wikidata } => {
             let t0 = std::time::Instant::now();
-            let st = lore_collect::wikidata::join(&cli.db, std::path::Path::new(&wikidata))?;
+            let st = lore_collect::wikidata::join(&db, std::path::Path::new(&wikidata))?;
             let pct = |n: u64| 100.0 * n as f64 / st.wiki_articles.max(1) as f64;
             eprintln!(
                 "joined in {:.0}s: {} wikipedia articles, {} enwiki sitelinks; matched {} ({:.1}%), {} by slug fallback, {} slug collisions",
@@ -475,22 +517,22 @@ fn main() -> anyhow::Result<()> {
             Ok(())
         }
         Command::LinksBuild { dump, out, threads, limit_pages } => {
-            cmd_links_build(&cli.db, &dump, &out, threads, limit_pages)
+            cmd_links_build(&db, &dump, &out, threads, limit_pages)
         }
         Command::ImagesBuild { dump, out, threads, limit_pages } => {
-            cmd_images_build(&cli.db, &dump, &out, threads, limit_pages)
+            cmd_images_build(&db, &dump, &out, threads, limit_pages)
         }
         Command::RebodyWikipedia { dump, threads, limit_pages, sample_out, skip_fts } => {
-            cmd_rebody(&cli.db, &dump, threads, limit_pages, sample_out.as_deref(), skip_fts)
+            cmd_rebody(&db, &dump, threads, limit_pages, sample_out.as_deref(), skip_fts)
         }
-        Command::WikipediaImport { dump, threads, limit_pages } => cmd_wikipedia_import(&cli.db, &dump, threads, limit_pages),
+        Command::WikipediaImport { dump, threads, limit_pages } => cmd_wikipedia_import(&db, &dump, threads, limit_pages),
         Command::TextbooksBuild { openstax, wikibooks, min_chars, min_pages } => {
-            cmd_textbooks_build(&cli.db, openstax.as_deref(), wikibooks.as_deref(), min_chars, min_pages)
+            cmd_textbooks_build(&db, openstax.as_deref(), wikibooks.as_deref(), min_chars, min_pages)
         }
         Command::AliasesBuild { dump, out, threads, limit_pages } => {
-            cmd_aliases_build(&cli.db, &dump, &out, threads, limit_pages)
+            cmd_aliases_build(&db, &dump, &out, threads, limit_pages)
         }
-        Command::Filter { action } => cmd_filter(&cli.db, action),
+        Command::Filter { action } => cmd_filter(&db, action),
         Command::Export { format, output, min_quality, stages, sources, licenses, val_frac, split_files, pairs, limit } => {
             let opts = export::ExportOpts {
                 filter: lore_db::ExportFilter {
@@ -502,26 +544,26 @@ fn main() -> anyhow::Result<()> {
                 val_frac,
                 limit,
             };
-            cmd_export(&cli.db, &format, &output, opts, split_files, pairs)
+            cmd_export(&db, &format, &output, opts, split_files, pairs)
         }
-        Command::Publish { output } => cmd_publish(&cli.db, &output),
+        Command::Publish { output } => cmd_publish(&db, &output),
         Command::Jobs { action } => cmd_jobs(action),
 
         // Long-running commands — daemonize by default
         Command::Collect { source, limit, corpus_dir } => {
             let cmd_name = format!("collect-{source}");
             run_daemon(&cmd_name, cli.foreground, |handle| {
-                cmd_collect(&cli.db, &source, limit, corpus_dir, handle)
+                cmd_collect(&db, &source, limit, corpus_dir, handle)
             })
         }
         Command::VecBuild { url, model, dims, out, batch, concurrency, chars, limit } => {
             run_daemon("vec-build", cli.foreground, |handle| {
-                cmd_vec_build(&cli.db, &url, &model, dims, &out, batch, concurrency, chars, limit, handle)
+                cmd_vec_build(&db, &url, &model, dims, &out, batch, concurrency, chars, limit, handle)
             })
         }
         Command::Embed { min_quality, backend } => {
             run_daemon("embed", cli.foreground, |handle| {
-                cmd_embed(&cli.db, min_quality, &backend, handle)
+                cmd_embed(&db, min_quality, &backend, handle)
             })
         }
         Command::Synth { action } => {
@@ -531,17 +573,22 @@ fn main() -> anyhow::Result<()> {
                 SynthAction::Leveled { .. } => "synth-leveled",
             };
             run_daemon(cmd_name, cli.foreground, |handle| {
-                cmd_synth(&cli.db, action, handle)
+                cmd_synth(&db, action, handle)
             })
         }
         Command::Link { threshold, k } => {
             run_daemon("link", cli.foreground, |handle| {
-                cmd_link(&cli.db, threshold, k, handle)
+                cmd_link(&db, threshold, k, handle)
             })
         }
-        Command::Serve { port } => {
+        Command::Pull { name, from, data_dir } => {
+            packs::pull(&name, from.as_deref(), data_dir.as_deref()).map(|_| ())
+        }
+        Command::Packs { data_dir, cmd } => packs::run_packs(cmd, data_dir.as_deref()),
+        Command::Pack { cmd } => packs::run_pack(cmd),
+        Command::Serve { port, .. } => {
             run_daemon("serve", cli.foreground, |handle| {
-                cmd_serve(&cli.db, port, handle)
+                cmd_serve(&db, port, handle)
             })
         }
     }

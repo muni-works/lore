@@ -119,7 +119,8 @@ GET with `Range` is all the server must do; a Hugging Face dataset works as-is:
 ## `lore pull` semantics
 
 1. GET `pack.json`; check `format`, `name`, paths (relative, no `..`, on the allowlist), sizes.
-2. If the same `name`+`version` is installed and verifies, done.
+2. If the same `name`+`version` is installed and every file has the listed size, done.
+   (Sizes only, so a re-pull is instant; `lore packs verify` re-hashes.)
 3. Download each file into `packs/.partial/<name>-<version>/`. A file already
    there with the right size and sha256 is kept; a shorter one is resumed with
    `Range: bytes=<len>-` (a `200` reply restarts it from zero). Each file's
@@ -128,6 +129,8 @@ GET with `Range` is all the server must do; a Hugging Face dataset works as-is:
    `packs/<name>/` (the old version, if any, is moved aside first and deleted
    after). The swap is a rename on one filesystem, so a crash leaves either the
    old pack or the new one, never a mix.
+
+Stale `.partial/<name>-<old version>/` dirs are not cleaned up automatically; delete them freely.
 
 `lore packs list` shows installed packs (name, version, size, parts);
 `lore packs remove <name>` deletes one; `lore packs verify [name]` re-hashes.
@@ -143,6 +146,9 @@ GET with `Range` is all the server must do; a Hugging Face dataset works as-is:
   slightly down-weighted) with its own vectors, and its articles open when the
   base doesn't have the slug. This is the existing `textbooks.db` mechanism,
   generalised from one to N.
+  **Current implementation:** only the first supplement (by name) is attached,
+  through `LORE_TEXTBOOKS_DB` / `LORE_TEXTBOOKS_VEC` (unless those are set);
+  others are reported and skipped.
 
 What does **not** compose yet: two base packs (e.g. `wikipedia-simple` +
 `wikipedia-en`) are not merged; rowids are per-db, so links, rank, the atlas and
