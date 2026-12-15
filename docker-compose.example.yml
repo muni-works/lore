@@ -1,0 +1,20 @@
+# lore, standalone. Copy to docker-compose.yml, then:
+#   docker compose up -d
+#   docker compose run --rm lore pull wikipedia-simple   # fetch a data pack into ./lore-data
+# Open http://localhost:8080
+services:
+  lore:
+    image: lore:latest
+    build: .
+    ports:
+      - "8080:8080"
+    volumes:
+      # everything lore reads: lore.db, optional dbs, vec/, atlas/, packs/
+      - ./lore-data:/data
+    environment:
+      - RUST_LOG=info
+      # Optional: semantic search. Any OpenAI-compatible /v1/embeddings server
+      # running the pack's embedding model (see its pack.json). Unset = keyword only.
+      # - LORE_EMBED_URL=http://embed:8080
+      # - LORE_EMBED_KEY_FILE=/run/secrets/embed_key
+    restart: unless-stopped
