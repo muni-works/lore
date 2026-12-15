@@ -22,6 +22,7 @@ pub mod thingiverse;
 pub mod wikiimages;
 pub mod wikilinks;
 pub mod wikipedia;
+pub mod wikiimport;
 pub mod wikirebody;
 pub mod wikidata;
 pub mod wikitext;

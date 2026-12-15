@@ -62,8 +62,10 @@ current prod deploy (`--db data/lore.db`) is unaffected.
   "built_at": "2026-12-15T20:00:00Z",
   "lore": "0.1.0",
   "files": [
-    { "path": "lore.db", "part": "core", "size": 612345678, "sha256": "…" },
-    { "path": "vec/i8.bin", "part": "vectors", "size": 134144000, "sha256": "…" }
+    { "path": "lore.db", "part": "core", "size": 201234567, "sha256": "…",
+      "compression": "zstd", "raw_size": 612345678, "raw_sha256": "…" },
+    { "path": "vec/i8.bin", "part": "vectors", "size": 120111222, "sha256": "…",
+      "compression": "zstd", "raw_size": 134144000, "raw_sha256": "…" }
   ]
 }
 ```
@@ -78,8 +80,11 @@ current prod deploy (`--db data/lore.db`) is unaffected.
 | `license` | SPDX id plus the attribution text the reader shows on every page from the pack. |
 | `embedding` | model + dims + dtype of `vec/`. `null` when the pack has no vectors. Query-time embedding must use the same model. |
 | `parts` | which optional parts are included (table below). `core` is required. |
-| `files` | every file in the pack except `pack.json`: relative path, part, byte size, lowercase hex sha256. |
-| `files[].compression` | optional, reserved: `"zstd"`, with `raw_size` and `raw_sha256` of the decompressed file. Format 1 builds never set it; clients that don't support it refuse the pack. |
+| `files` | every file in the pack except `pack.json`: installed relative `path`, part, and the byte `size` and lowercase hex `sha256` **of what is downloaded**. |
+| `files[].compression` | optional. `"zstd"`: the file is served as `<path>.zst` (one zstd frame, window ≤ 2^27), `size`/`sha256` describe the `.zst`, and `raw_size`/`raw_sha256` (required) describe the installed, decompressed file. Absent: the file is served raw at `<path>` and `size`/`sha256` describe it. Any other value is refused. |
+
+Raw and compressed entries may be mixed in one manifest. A raw entry looks like
+`{ "path": "lore.db", "part": "core", "size": 612345678, "sha256": "…" }`.
 
 ### Parts and their files
 
@@ -105,12 +110,15 @@ stable.
 ## Hosting: the packs URL
 
 A packs URL is any static HTTP(S) base. `lore pull <name>` reads
-`<base>/<name>/pack.json`, then each file at `<base>/<name>/<path>`.
+`<base>/<name>/pack.json`, then each file at `<base>/<name>/<path>.zst`
+(compressed entries) or `<base>/<name>/<path>` (raw entries).
 An optional `<base>/index.json` lists what's there for `lore packs available`:
 
 ```json
-{ "format": 1, "packs": [ { "name": "wikipedia-simple", "version": "20261201.1", "title": "…", "size": 1012345678 } ] }
+{ "format": 1, "packs": [ { "name": "wikipedia-simple", "version": "20261201.1", "title": "…", "size": 412345678, "installed_size": 1012345678 } ] }
 ```
+
+`size` is the download size, `installed_size` the bytes on disk after install.
 
 The base is `--from`, else `$LORE_PACKS_URL`, else the project default. Plain
 GET with `Range` is all the server must do; a Hugging Face dataset works as-is:
@@ -119,18 +127,30 @@ GET with `Range` is all the server must do; a Hugging Face dataset works as-is:
 ## `lore pull` semantics
 
 1. GET `pack.json`; check `format`, `name`, paths (relative, no `..`, on the allowlist), sizes.
-2. If the same `name`+`version` is installed and verifies, done.
-3. Download each file into `packs/.partial/<name>-<version>/`. A file already
-   there with the right size and sha256 is kept; a shorter one is resumed with
-   `Range: bytes=<len>-` (a `200` reply restarts it from zero). Each file's
-   sha256 is checked after download; a mismatch deletes it and fails.
+2. If the same `name`+`version` is installed and every file has its installed
+   size (`raw_size`, or `size` for raw entries), done.
+   (Sizes only, so a re-pull is instant; `lore packs verify` re-hashes.)
+3. Download each file into `packs/.partial/<name>-<version>/` (compressed
+   entries as `<path>.zst`). A download already there with the right size and
+   sha256 is kept; a shorter one is resumed with `Range: bytes=<len>-` (a `200`
+   reply restarts it from zero). Each download's `sha256` is checked; a
+   mismatch deletes it and fails.
+   For a compressed entry, the `.zst` is then stream-decompressed to
+   `<path>` (via `<path>.tmp`, renamed when done) while hashing; `raw_size` and
+   `raw_sha256` must match, else both are deleted and the pull fails. The
+   `.zst` is deleted once `<path>` checks out. On a re-run, a `<path>` already
+   in the partial dir with the right `raw_size` and `raw_sha256` is kept, so a
+   file that decompressed correctly is never downloaded again.
 4. Write `pack.json` into the partial dir, then `rename` it over
    `packs/<name>/` (the old version, if any, is moved aside first and deleted
    after). The swap is a rename on one filesystem, so a crash leaves either the
    old pack or the new one, never a mix.
 
-`lore packs list` shows installed packs (name, version, size, parts);
-`lore packs remove <name>` deletes one; `lore packs verify [name]` re-hashes.
+Stale `.partial/<name>-<old version>/` dirs are not cleaned up automatically; delete them freely.
+
+`lore packs list` shows installed packs (name, version, installed size, parts);
+`lore packs remove <name>` deletes one; `lore packs verify [name]` re-hashes the
+installed files against `raw_sha256` (or `sha256` for raw entries).
 
 ## Serving several packs
 
@@ -143,6 +163,9 @@ GET with `Range` is all the server must do; a Hugging Face dataset works as-is:
   slightly down-weighted) with its own vectors, and its articles open when the
   base doesn't have the slug. This is the existing `textbooks.db` mechanism,
   generalised from one to N.
+  **Current implementation:** only the first supplement (by name) is attached,
+  through `LORE_TEXTBOOKS_DB` / `LORE_TEXTBOOKS_VEC` (unless those are set);
+  others are reported and skipped.
 
 What does **not** compose yet: two base packs (e.g. `wikipedia-simple` +
 `wikipedia-en`) are not merged; rowids are per-db, so links, rank, the atlas and
@@ -162,9 +185,12 @@ atlas, related articles from stored vectors) works.
 
 `lore pack build --from <dir with built dbs> --out <packs dir> --manifest <template.json>`
 copies the allowlisted files that exist, normalises each `.db` (checkpoint,
-`journal_mode=DELETE`, `VACUUM INTO`), hashes everything and writes `pack.json`
-from the template (name, version, title, role, source, license, embedding),
-filling `parts`, `files`, `articles`, `built_at`, `lore`.
+`journal_mode=DELETE`, `VACUUM INTO`), compresses each file to `<path>.zst`
+(zstd level 19, long-distance matching, window log 27, multithreaded; streamed,
+never held in memory), hashes both sides and writes `pack.json` from the
+template (name, version, title, role, source, license, embedding), filling
+`parts`, `files`, `articles`, `built_at`, `lore`. `--no-compress` stores the
+files raw at `<path>` instead (no `compression` field).
 
 The end-to-end recipe for `wikipedia-simple` is `scripts/packs/build-wikipedia-simple.sh`.
 Hosting helpers (they never run themselves; you run them with your own credentials):
