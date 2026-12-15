@@ -83,7 +83,7 @@ static ASSET_VERSION: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| 
 
 /// The shared query layer plus the reader's own home-page index.
 struct AppState {
-    lore: Lore,
+    lore: Arc<Lore>,
     home: crate::home::HomeIndex,
     /// The map of the corpus, when one has been built (`LORE_ATLAS_DIR`).
     atlas: Option<Atlas>,
@@ -154,7 +154,8 @@ pub async fn serve(db_path: String, port: u16) -> Result<()> {
         Ok((lore, home, Atlas::from_env()))
     })
     .await??;
-    let state = Arc::new(AppState { lore, home, atlas, today_at: Default::default(), placing: Default::default() });
+    let lore = Arc::new(lore);
+    let state = Arc::new(AppState { lore: lore.clone(), home, atlas, today_at: Default::default(), placing: Default::default() });
     tracing::info!(
         parents = state.levels.children.len(),
         total = state.total,
@@ -215,9 +216,13 @@ pub async fn serve(db_path: String, port: u16) -> Result<()> {
         .route("/favicon.svg", get(|| async { asset(FAVICON, "image/svg+xml") }))
         .route("/static/fonts/{name}", get(font_handler))
         .route("/static/katex/{*path}", get(katex_handler))
+        .route("/llms.txt", get(|| async { asset(crate::LLMS_TXT, "text/plain; charset=utf-8") }))
         .layer(CompressionLayer::new())
         .layer(TraceLayer::new_for_http())
-        .with_state(state);
+        .with_state(state)
+        // MCP (streamable HTTP) over the same corpus; outside compression so
+        // its event stream is not buffered
+        .merge(lore_mcp::router(lore).layer(TraceLayer::new_for_http()));
 
     let listener = tokio::net::TcpListener::bind(format!("0.0.0.0:{port}")).await?;
     tracing::info!("lore-web listening on http://0.0.0.0:{port}");

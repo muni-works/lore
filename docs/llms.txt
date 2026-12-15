@@ -1,0 +1,41 @@
+# lore
+
+> An offline knowledge corpus with a brain: Wikipedia plus papers, patents,
+> OEIS, textbooks and more, with keyword + semantic search, reading-level
+> rewrites and Wikidata facts. Every article comes with a canonical URL,
+> source, license and QID, and stable passage ids with character offsets, so
+> you can quote exactly what you read.
+
+Prefer MCP if your client speaks it; the JSON API below has the same data.
+
+## MCP
+
+- Streamable HTTP: `POST /mcp` on this server (MCP protocol, no auth).
+- stdio: run `lore --db path/to/lore.db mcp`.
+- Tools:
+  - `search(query, limit?, source?, passages?, max_chars?)`: hybrid search; `passages=true` returns the best passages with ids.
+  - `get_article(slug, level?, section?, offset?, max_chars?)`: text tagged with passage ids like `[history.p2]`. The first call lists section ids. Fetch one section at a time; output is capped at 20,000 chars per call.
+  - `facts(slug, max_facts?)`: Wikidata properties (CC0).
+  - `related(slug, limit?)`: linked and semantically near articles.
+  - `random(max_chars?)`
+  - `sources()`: installed sources, counts and licenses.
+
+## JSON API
+
+- `GET /api/search?q=...`: hits `{slug, title, source, domains, snippet}`. The snippet is HTML with `<mark>`.
+- `GET /api/passages?q=...&source=&limit=5&per=2`: `{results: [{slug, title, source, license, qid, url, rev, passages: [{id, section, start, end, text, score}]}]}`. Retrieval is article-level; passages are ranked within each article.
+- `GET /api/article/{slug}?level=&section=&offset=&max_chars=`: the stored row plus `url`, `source_url`, `license`, `qid`, `level`, `levels`, `rev`, `chars`, `sections: [{id, title, level, start, end, passages: [{id, start, end}]}]`. With `section` (a section or passage id) or paging, `body` is that slice and `start`/`end` locate it.
+- `GET /api/article/{slug}/facts`: `{qid, label, description, aliases, enwiki, facts: [{pid, property, values: [{text, qid?, slug?, raw}]}]}`.
+- `GET /api/sources`: `{total, semantic, sources: [{source, articles, license}]}`.
+- `GET /api/stats`
+
+## Citing
+
+- Offsets count Unicode characters (code points) in the article body, end exclusive. They are valid for the article's `rev`, a hash of the body; if `rev` changes, refetch.
+- Passage ids look like `<section id>.p<n>`; the text before the first heading is the section `lead`.
+- Cite the `url` (or `source_url` for the upstream page) and follow the `license`: Wikipedia, Stack Exchange and OEIS are CC-BY-SA-4.0, which requires attribution and share-alike.
+- Reading-level rewrites (`level=intro` and so on) are machine-written from the original. Cite the original for facts.
+
+## Docs
+
+- docs/AGENTS.md in the lore repository: client config for Claude Code, Claude Desktop and other MCP clients.

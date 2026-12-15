@@ -124,6 +124,9 @@ enum Command {
         #[arg(long)]
         limit: Option<u64>,
     },
+    /// MCP server on stdin/stdout, for local agents (Claude Code, Claude
+    /// Desktop…). `lore serve` also serves MCP over HTTP at /mcp.
+    Mcp,
     /// Start local development server.
     Serve {
         #[arg(long, default_value = "3000")]
@@ -420,6 +423,10 @@ enum JobsAction {
 
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
+    // stdout belongs to the protocol: no stdout logging, no telemetry, no side effects
+    if matches!(cli.command, Command::Mcp) {
+        return cmd_mcp(&cli.db);
+    }
     // Daemonized commands start telemetry after the fork (in `run_daemon`): exporter threads
     // started here wouldn't survive into the child.
     let daemon = matches!(
@@ -440,6 +447,7 @@ fn main() -> anyhow::Result<()> {
 
     match cli.command {
         // Fast commands — always foreground
+        Command::Mcp => unreachable!("handled above"),
         Command::Stats => cmd_stats(&cli.db),
         Command::LinksRank { links, out } => cmd_links_rank(&links, &out),
         Command::SpellBuild { rank, out } => lore_query::spell::build(&rank, &out),
@@ -1312,6 +1320,18 @@ fn export_corpus_dir(
 // ──────────────────────────────────────────────────────────────────────
 // Serve
 // ──────────────────────────────────────────────────────────────────────
+
+fn cmd_mcp(db_path: &str) -> anyhow::Result<()> {
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_ansi(false)
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "warn".into()),
+        )
+        .init();
+    let rt = tokio::runtime::Runtime::new()?;
+    rt.block_on(lore_mcp::serve_stdio(db_path.to_string()))
+}
 
 fn cmd_serve(db_path: &str, port: u16, handle: &mut job::JobHandle) -> anyhow::Result<()> {
     handle.update_progress(serde_json::json!({ "port": port }));
