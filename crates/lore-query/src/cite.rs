@@ -596,10 +596,13 @@ impl Lore {
 
 /// Candidates a source-filtered keyword search ranks (first matches in rowid order).
 const SOURCE_CANDIDATES: i64 = 200;
+/// Matches scanned for those candidates (bounds the cost when the source has few).
+const SOURCE_SCAN: i64 = 200_000;
 
 /// Keyword search inside one source. Ranking every match of a common word
 /// across 10M rows takes minutes, so this takes the first
-/// [`SOURCE_CANDIDATES`] matches inside the source (rowid order) and ranks only
+/// [`SOURCE_CANDIDATES`] matches inside the source among the first
+/// [`SOURCE_SCAN`] matches overall (rowid order) and ranks only
 /// those, one point lookup each (bm25, title-weighted): a top-up, not a full
 /// ranking.
 fn fts_search_source(db: &lore_db::LoreDb, q: &str, source: &str, limit: usize) -> Result<Vec<crate::Hit>> {
@@ -607,10 +610,10 @@ fn fts_search_source(db: &lore_db::LoreDb, q: &str, source: &str, limit: usize) 
     let conn = db.conn();
     let ids: Vec<i64> = conn
         .prepare_cached(
-            "SELECT rowid FROM articles_fts WHERE articles_fts MATCH ?1
-               AND rowid IN (SELECT rowid FROM articles WHERE source = ?2) LIMIT ?3",
+            "SELECT f.rowid FROM (SELECT rowid FROM articles_fts WHERE articles_fts MATCH ?1 LIMIT ?4) f
+             CROSS JOIN articles a ON a.rowid = f.rowid WHERE a.source = ?2 LIMIT ?3",
         )?
-        .query_map(rusqlite::params![fq, source, SOURCE_CANDIDATES], |r| r.get(0))?
+        .query_map(rusqlite::params![fq, source, SOURCE_CANDIDATES, SOURCE_SCAN], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?;
     let mut one = conn.prepare_cached(
         "SELECT a.slug, a.title, a.source, a.domains,
