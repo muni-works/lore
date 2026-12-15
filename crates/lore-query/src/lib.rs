@@ -21,6 +21,7 @@ use lore_embed::vecstore::VecIndex;
 use rusqlite::{params, OptionalExtension};
 use serde::Serialize;
 
+pub mod cite;
 pub mod facts;
 pub mod rank;
 pub mod spell;
