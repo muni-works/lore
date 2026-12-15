@@ -37,7 +37,8 @@ stdio, local data:
 claude mcp add lore -- lore --db /path/to/lore.db mcp
 ```
 
-HTTP, lore running elsewhere:
+HTTP, lore running elsewhere (the server must allow that host name; see
+`LORE_MCP_ALLOWED_HOSTS` below, or remote clients get 403):
 
 ```bash
 claude mcp add --transport http lore http://lore-host:3000/mcp
@@ -70,13 +71,14 @@ Or in `.mcp.json` at a project root:
 ```
 
 Use an absolute path to the binary, because Desktop doesn't use your shell's
-`PATH`. To use a remote server instead, add it under **Settings → Connectors**
-with the URL `http://lore-host:3000/mcp`, or bridge it over stdio:
+`PATH`. To reach lore on another machine on your LAN, bridge it to stdio
+(`mcp-remote` refuses plain `http://` to non-localhost hosts without
+`--allow-http`):
 
 ```json
 {
   "mcpServers": {
-    "lore": { "command": "npx", "args": ["-y", "mcp-remote", "http://lore-host:3000/mcp"] }
+    "lore": { "command": "npx", "args": ["-y", "mcp-remote", "http://lore-host:3000/mcp", "--allow-http"] }
   }
 }
 ```
@@ -84,11 +86,14 @@ with the URL `http://lore-host:3000/mcp`, or bridge it over stdio:
 ## Any other MCP client
 
 - stdio: command `lore`, args `["--db", "/path/to/lore.db", "mcp"]`.
-- Streamable HTTP: URL `http://<host>:<port>/mcp`, no auth.
+- Streamable HTTP: URL `http://<host>:<port>/mcp`, no auth. Start the server with
+  `LORE_MCP_ALLOWED_HOSTS=<host>` (or `<host>:<port>`) when clients reach it by a
+  name other than localhost.
 
 The server has no auth. Bind it to a trusted network or put it behind a proxy that adds auth.
 
-Quick check with the MCP Inspector:
+Quick check with the MCP Inspector (not yet run against lore; flags per the
+Inspector's docs):
 
 ```bash
 npx @modelcontextprotocol/inspector --cli lore --db /path/to/lore.db mcp --method tools/list
@@ -102,7 +107,7 @@ npx @modelcontextprotocol/inspector --cli http://localhost:3000/mcp --transport 
 
 | var | effect |
 |---|---|
-| `LORE_PUBLIC_URL` | base of the canonical article URLs in results (default `https://wiki.pedersen.garden`) |
+| `LORE_PUBLIC_URL` | base of the canonical article URLs in results. Set it to your own server: the default is the maintainer's instance, `https://wiki.pedersen.garden`. |
 | `LORE_VEC_DIR`, `LORE_EMBED_URL`, `LORE_EMBED_KEY` | semantic search: the vector index and an OpenAI-compatible embeddings endpoint for queries. Without them, search is keyword-only. |
 | `LORE_MCP_ALLOWED_HOSTS` | extra `Host` values `/mcp` accepts, comma-separated (`lore.lan,lore.lan:3000`); loopback and the `LORE_PUBLIC_URL` host are always allowed; `*` disables the check. Without it, remote clients get 403 (DNS-rebinding guard). |
 | `RUST_LOG` | log level; `lore mcp` logs to stderr only |

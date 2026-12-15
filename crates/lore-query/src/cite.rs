@@ -10,6 +10,7 @@
 use std::collections::{HashMap, HashSet};
 
 use anyhow::Result;
+use rusqlite::OptionalExtension;
 use serde::Serialize;
 
 use crate::{Level, Lore};
@@ -106,7 +107,8 @@ pub fn outline(body: &str, headings: &[(u8, String)]) -> Vec<Section> {
 
     for &(s, e, text) in &lines {
         let t = text.trim();
-        let md = t.starts_with('#').then(|| {
+        let hashes = t.chars().take_while(|&c| c == '#').count();
+        let md = (hashes > 0 && t[hashes..].starts_with(' ')).then(|| {
             let lvl = t.chars().take_while(|&c| c == '#').count();
             (lvl.min(6) as u8, t.trim_start_matches('#').trim().to_string())
         });
@@ -177,7 +179,7 @@ pub fn outline(body: &str, headings: &[(u8, String)]) -> Vec<Section> {
     }
     // a section spans its subsections: it ends where the next heading of the
     // same or a higher level starts
-    for i in 0..sections.len() {
+    for i in 1..sections.len() {
         let lvl = sections[i].level;
         sections[i].end = sections[i + 1..].iter().find(|s| s.level <= lvl).map_or(total, |s| s.start);
     }
@@ -298,9 +300,10 @@ impl Cited {
     }
 }
 
-fn upstream_url(source: &str, slug: &str, title: &str) -> Option<String> {
+fn upstream_url(source: &str, slug: &str, enwiki: Option<&str>) -> Option<String> {
     match source {
-        "wikipedia" => Some(format!("https://en.wikipedia.org/wiki/{}", title.replace(' ', "_"))),
+        // lore's titles are normalised; the real page name comes from Wikidata
+        "wikipedia" => enwiki.map(|t| format!("https://en.wikipedia.org/wiki/{}", t.replace(' ', "_"))),
         "oeis" => Some(format!("https://oeis.org/{}", slug.to_uppercase())),
         "patent" if slug.chars().all(|c| c.is_ascii_digit()) => {
             Some(format!("https://patents.google.com/patent/US{slug}"))
@@ -325,13 +328,19 @@ impl Lore {
             .with_db(|db| db.license_of(&a.slug))
             .ok()
             .flatten()
+            .or_else(|| {
+                let tb = self.textbooks.as_ref()?;
+                tb.db.lock().unwrap_or_else(|e| e.into_inner()).license_of(&a.slug).ok().flatten()
+            })
             .unwrap_or_else(|| lore_core::default_license(&source).to_string());
-        let qid = self.facts(&v.base).map(|f| f.qid);
+        let facts = self.facts(&v.base);
+        let qid = facts.as_ref().map(|f| f.qid.clone());
+        let enwiki = facts.as_ref().and_then(|f| f.enwiki.clone());
         Ok(Some(Cited {
             slug: a.slug.clone(),
             base: v.base.clone(),
             title: v.display_title.clone(),
-            source_url: upstream_url(&source, &v.base, &v.display_title),
+            source_url: upstream_url(&source, &v.base, enwiki.as_deref()),
             source,
             license,
             qid,
@@ -487,6 +496,10 @@ mod tests {
         assert!(slice_chars(b2, h.start, h.end).contains("New times."));
         assert!(!slice_chars(b2, h.start, h.end).contains("End."));
         assert!(h.passages.is_empty());
+        assert_eq!(s2[0].end, s2[1].start, "lead ends at the first heading");
+        // `#include` is text, not a heading
+        let s3 = outline("Use it like this:\n#include <stdio.h>\nand go on.", &[]);
+        assert_eq!(s3.len(), 1);
         every_passage_slices(&body, &secs);
     }
 
@@ -541,11 +554,20 @@ impl Lore {
     /// (cached), then tops up from a keyword search inside the source, since a
     /// minority source rarely makes the top of a Wikipedia-heavy list.
     pub fn search_source(&self, q: &str, source: &str, limit: usize) -> Result<crate::SearchResults> {
+        let known = self.sources()?;
+        if !known.iter().any(|s| s.source == source) {
+            let names: Vec<&str> = known.iter().map(|s| s.source.as_str()).collect();
+            anyhow::bail!("unknown source {source:?}; installed: {}", names.join(", "));
+        }
         let page = self.search_page(q, 0, crate::DEEP)?;
         let semantic = page.semantic;
         let mut hits: Vec<crate::Hit> = page.hits.into_iter().filter(|h| h.source == source).take(limit).collect();
         if hits.len() < limit {
-            let more = self.with_db(|db| fts_search_source(db, q, source, limit))?;
+            let mut more = self.with_db(|db| fts_search_source(db, q, source, limit))?;
+            if let Some(tb) = &self.textbooks {
+                let db = tb.db.lock().unwrap_or_else(|e| e.into_inner());
+                more.extend(fts_search_source(&db, q, source, limit).unwrap_or_default());
+            }
             let seen: HashSet<String> = hits.iter().map(|h| h.slug.clone()).collect();
             hits.extend(more.into_iter().filter(|h| !seen.contains(&h.slug)));
             hits.truncate(limit);
@@ -572,27 +594,54 @@ impl Lore {
     }
 }
 
-/// Keyword search inside one source (bm25, title-weighted).
+/// Candidates a source-filtered keyword search ranks (first matches in rowid order).
+const SOURCE_CANDIDATES: i64 = 200;
+/// Matches scanned for those candidates (bounds the cost when the source has few).
+const SOURCE_SCAN: i64 = 200_000;
+
+/// Keyword search inside one source. Ranking every match of a common word
+/// across 10M rows takes minutes, so this takes the first
+/// [`SOURCE_CANDIDATES`] matches inside the source among the first
+/// [`SOURCE_SCAN`] matches overall (rowid order) and ranks only
+/// those, one point lookup each (bm25, title-weighted): a top-up, not a full
+/// ranking.
 fn fts_search_source(db: &lore_db::LoreDb, q: &str, source: &str, limit: usize) -> Result<Vec<crate::Hit>> {
     let Some(fq) = crate::fts_query(q) else { return Ok(vec![]) };
-    let mut stmt = db.conn().prepare_cached(
+    let conn = db.conn();
+    let ids: Vec<i64> = conn
+        .prepare_cached(
+            "SELECT f.rowid FROM (SELECT rowid FROM articles_fts WHERE articles_fts MATCH ?1 LIMIT ?4) f
+             CROSS JOIN articles a ON a.rowid = f.rowid WHERE a.source = ?2 LIMIT ?3",
+        )?
+        .query_map(rusqlite::params![fq, source, SOURCE_CANDIDATES, SOURCE_SCAN], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut one = conn.prepare_cached(
         "SELECT a.slug, a.title, a.source, a.domains,
-                snippet(articles_fts, 1, char(2), char(3), '…', 28)
+                snippet(articles_fts, 1, char(2), char(3), '…', 28), bm25(articles_fts, 8.0, 1.0)
          FROM articles_fts JOIN articles a ON a.rowid = articles_fts.rowid
-         WHERE articles_fts MATCH ?1 AND a.source = ?2 AND rank MATCH 'bm25(8.0, 1.0)'
-         ORDER BY rank LIMIT ?3",
+         WHERE articles_fts MATCH ?1 AND articles_fts.rowid = ?2",
     )?;
-    let mut hits = stmt
-        .query_map(rusqlite::params![fq, source, limit as i64], |r| {
-            Ok(crate::Hit {
-                slug: r.get(0)?,
-                title: r.get(1)?,
-                source: r.get(2)?,
-                domains: crate::parse_domains(&r.get::<_, String>(3)?),
-                snippet: r.get(4)?,
+    let mut scored: Vec<(f64, crate::Hit)> = Vec::with_capacity(ids.len());
+    for id in ids {
+        let row = one
+            .query_row(rusqlite::params![fq, id], |r| {
+                Ok((
+                    r.get::<_, f64>(5)?,
+                    crate::Hit {
+                        slug: r.get(0)?,
+                        title: r.get(1)?,
+                        source: r.get(2)?,
+                        domains: crate::parse_domains(&r.get::<_, String>(3)?),
+                        snippet: r.get(4)?,
+                    },
+                ))
             })
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+            .optional()?;
+        scored.extend(row);
+    }
+    // bm25 is lower-is-better
+    scored.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut hits: Vec<crate::Hit> = scored.into_iter().take(limit).map(|(_, h)| h).collect();
     crate::fix_titles(db, &mut hits)?;
     Ok(hits)
 }
