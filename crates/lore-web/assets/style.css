@@ -314,6 +314,15 @@ a.chip:hover { color: var(--fg); border-color: var(--bd); }
 .lpeek i { display: block; font: 11.5px var(--mono); font-style: normal; color: var(--mu); margin: 3px 0 6px; }
 .lpeek span { display: block; font: 13.5px/1.55 var(--serif); color: var(--mu); }
 .lpeek .lp-open { display: none; }
+/* text on its way: three bars on the lead's line rhythm, with a slow warm sweep */
+.lp-wait { display: block; padding: 5px 0 3px; }
+.lp-wait u, .lp-bar { background: linear-gradient(90deg, var(--bm) 0 40%, color-mix(in srgb, var(--ac) 38%, var(--bm)) 50%, var(--bm) 60% 100%) 100% 0 / 300% 100%; animation: lp-sweep 1.5s linear infinite; }
+.lp-wait u { display: block; height: 7px; margin-bottom: 13px; text-decoration: none; }
+.atlas-peek b.lp-bar { height: 10px; width: 55%; margin: 4px 0 8px; }
+.lp-wait u:nth-child(2) { animation-delay: .12s; }
+.lp-wait u:last-child { width: 58%; margin-bottom: 0; animation-delay: .24s; }
+@keyframes lp-sweep { to { background-position: 0 0; } }
+@media (prefers-reduced-motion: reduce) { .lp-wait u, .lp-bar { animation: none; } }
 .lpeek.sheet { left: 0 !important; right: 0; top: auto !important; bottom: 0; width: auto; padding: 16px 18px calc(18px + env(safe-area-inset-bottom)); border-width: 1px 0 0; }
 .lpeek.sheet img { width: 96px; max-height: 120px; }
 .lpeek.sheet .lp-open { display: inline-block; clear: both; margin-top: 12px; font: 12.5px var(--mono); color: var(--fg); border: 1px solid var(--bd); padding: 5px 12px; }
