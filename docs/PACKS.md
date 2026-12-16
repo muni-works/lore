@@ -77,7 +77,7 @@ current prod deploy (`--db data/lore.db`) is unaffected.
 | `version` | opaque string, compared for equality only. Convention: `<dump date>.<build n>`. |
 | `role` | `base` (has its own article space; one is primary) or `supplement` (searched beside the base, articles open as a fallback; e.g. textbooks). |
 | `source` | where the data came from; `dump_date` is ISO `YYYY-MM-DD`. |
-| `license` | SPDX id plus the attribution text the reader shows on every page from the pack. |
+| `license` | SPDX id, shown on every article from the pack unless the article row carries its own, plus the attribution text to give with the pack's content. |
 | `embedding` | model + dims + dtype of `vec/`. `null` when the pack has no vectors. Query-time embedding must use the same model. |
 | `parts` | which optional parts are included (table below). `core` is required. |
 | `files` | every file in the pack except `pack.json`: installed relative `path`, part, and the byte `size` and lowercase hex `sha256` **of what is downloaded**. |
@@ -156,21 +156,31 @@ installed files against `raw_sha256` (or `sha256` for raw entries).
 
 `lore serve` with no `--db` opens every `packs/*/pack.json`:
 
-- the **base** pack: the one with `role: base` (if several, `--pack <name>`
-  picks; otherwise the largest). Its `lore.db` is the primary db; its
-  links/rank/spell/aliases/images/wikidata/vec/atlas are used.
-- every **supplement** pack: searched beside the base (reciprocal-rank merge,
-  slightly down-weighted) with its own vectors, and its articles open when the
-  base doesn't have the slug. This is the existing `textbooks.db` mechanism,
-  generalised from one to N.
-  **Current implementation:** only the first supplement (by name) is attached,
-  through `LORE_TEXTBOOKS_DB` / `LORE_TEXTBOOKS_VEC` (unless those are set);
-  others are reported and skipped.
+- the **primary** pack: `--pack <name>` if given, else the largest pack with
+  `role: base`, else (no base installed) the largest pack of any role. Its
+  `lore.db` is the primary db; its links/rank/spell/aliases/images/wikidata/vec/atlas
+  are used. So a supplement pack installed alone is served on its own, atlas
+  included.
+- every other **supplement** pack: searched beside the primary
+  (reciprocal-rank merge, each supplement's list slightly down-weighted) with
+  its own vectors, and its articles open when the primary doesn't have the
+  slug. On a slug clash the primary wins, then supplements by pack name.
+  `lore serve` passes them to the engine as `LORE_SUPPLEMENTS`, a path list of
+  pack dirs (`:`-separated on Unix; set it yourself to override). The older
+  `LORE_TEXTBOOKS_DB` / `LORE_TEXTBOOKS_VEC` still attach one more supplement,
+  first in line, with or without packs.
+
+An article's source and license line come from the pack that holds it: the
+row's own license if set (a rewrite inherits its parent's), else that pack's
+`license.spdx`, else the default for the row's `source`. A db with no
+`pack.json` beside it (such as `--db data/lore.db`) skips the middle step.
 
 What does **not** compose yet: two base packs (e.g. `wikipedia-simple` +
 `wikipedia-en`) are not merged; rowids are per-db, so links, rank, the atlas and
-vectors can't be unioned without a merge step. Serve one base at a time.
-Supplements get search + article fallback only (no links, atlas or spell).
+vectors can't be unioned without a merge step. Serve one base at a time; the
+others are reported and skipped. Supplements get search and article fallback
+only (no links, atlas, spell or reading-level switcher) unless one is the
+primary.
 
 ## Semantic search needs a query embedder
 
@@ -190,9 +200,43 @@ copies the allowlisted files that exist, normalises each `.db` (checkpoint,
 never held in memory), hashes both sides and writes `pack.json` from the
 template (name, version, title, role, source, license, embedding), filling
 `parts`, `files`, `articles`, `built_at`, `lore`. `--no-compress` stores the
-files raw at `<path>` instead (no `compression` field).
+files raw at `<path>` instead (no `compression` field). It also lists the pack
+in `<out>/index.json`; `--no-index` leaves that file alone, so several builds
+can write into one packs dir at once.
 
 The end-to-end recipe for `wikipedia-simple` is `scripts/packs/build-wikipedia-simple.sh`.
+
+### Packs cut from a bigger corpus
+
+A corpus that already holds many sources (one `lore.db` with vectors for every
+row) can be split into one pack per source without re-embedding anything:
+
+```sh
+lore pack extract --from <corpus dir> --source nasa --out <new dir>
+```
+
+`--from` is opened read-only. `--out` must not exist; it is built in a sibling
+temp dir and renamed into place when complete. It gets:
+
+- `lore.db`: lore's normal schema with only the `articles` rows of the named
+  sources (repeat `--source` for several), found through the `source` index and
+  renumbered 1..n in their old order, and a freshly rebuilt FTS index.
+  Reading-level rewrites carry their parent's `source`, so they come along,
+  but only when every parent is in the pack too. Per-row license overrides are
+  kept. Entities, links, embedding blobs and jobs are not copied.
+- `vec/`: the matching rows of `<from>/vec`, byte for byte, with ids remapped
+  to the new rowids.
+- `extract.json`: counts (rows per stage, rewrites dropped, vectors, rows
+  without a vector).
+
+`scripts/packs/build-source.sh <pack>` runs the whole thing from
+`scripts/packs/manifests/<pack>.json`: extract, copy any slug-keyed side dbs
+the manifest lists (for example `links.db` for a Wikipedia pack), rank and
+spell when there are links, the atlas, and `pack build --no-index`. Everything
+goes under `$WORK/<pack>` and finally `$OUT/<pack>`, so packs for different
+sources can be built at the same time. A source pack is usually a
+`supplement`: served alone it is the primary, atlas and all, and beside a
+base it is searched next to it.
 Hosting helpers (they never run themselves; you run them with your own credentials):
 `scripts/packs/upload-hf.sh` (Hugging Face dataset repo) and
 `scripts/packs/make-torrent.sh` (a .torrent with the packs URL as web seed).

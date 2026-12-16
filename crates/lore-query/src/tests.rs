@@ -534,3 +534,100 @@ fn textbook_hits_merge_under_lore() {
     assert_eq!(out.len(), 10); // 8 + b0 + b1, w1 deduped
     assert_eq!(merge_textbook_hits(main, vec![], None, 6).len(), 8);
 }
+
+#[test]
+fn hits_merge_across_several_supplements() {
+    let h = |s: &str| Hit { slug: s.into(), title: s.into(), source: "x".into(), domains: vec![], snippet: String::new() };
+    let main: Vec<Hit> = (0..4).map(|i| h(&format!("w{i}"))).collect();
+    let a = vec![h("a0"), h("w1"), h("same")];
+    let b = vec![h("b0"), h("same"), h("b1")];
+    let out = merge_supplement_hits(main, vec![a, vec![], b], Some("w0"), 20);
+    let slugs: Vec<&str> = out.iter().map(|x| x.slug.as_str()).collect();
+    assert_eq!(slugs[0], "w0");
+    for s in ["a0", "b0", "b1", "same"] {
+        assert!(slugs.contains(&s), "{s} missing from {slugs:?}");
+    }
+    assert_eq!(out.len(), 8, "w0..w3 a0 b0 same b1: w1 and same deduped");
+}
+
+/// A primary db plus two supplement dbs on disk: every supplement is searched,
+/// its articles open by slug, and the license comes from the db that holds the
+/// article (a row override in a supplement beats the source default).
+#[test]
+fn several_supplements_are_searched_and_open() {
+    let dir = std::env::temp_dir().join(format!("lore-q-supps-{}-{}", std::process::id(), rand_u64()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mk = |name: &str, rows: &[(&str, &str, &str, &str)]| -> PathBuf {
+        let p = dir.join(format!("{name}.db"));
+        let db = LoreDb::open(p.to_str().unwrap()).unwrap();
+        for (slug, title, body, source) in rows {
+            db.conn()
+                .execute(
+                    "INSERT INTO articles (slug, title, body, stage, source, domains, created_at)
+                     VALUES (?1, ?2, ?3, 'raw', ?4, '[]', '2026-01-01T00:00:00Z')",
+                    params![slug, title, body, source],
+                )
+                .unwrap();
+        }
+        db.conn().execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode=DELETE;").unwrap();
+        p
+    };
+    let nasa = mk(
+        "nasa",
+        &[
+            ("19800018197", "19800018197", "Vibration analysis of the LDEF\n\nThe spacecraft structure.", "nasa"),
+            ("shared", "Shared slug", "First supplement holds the spacecraft too.", "nasa"),
+        ],
+    );
+    let oeis = mk(
+        "oeis",
+        &[
+            ("a000045", "A000045", "Fibonacci numbers counted by a spacecraft clock.", "oeis"),
+            ("shared", "Shared slug again", "Second supplement copy of the spacecraft row.", "oeis"),
+        ],
+    );
+    {
+        let db = LoreDb::open(oeis.to_str().unwrap()).unwrap();
+        db.set_license("a000045", "CC0-1.0").unwrap();
+        db.conn().execute_batch("PRAGMA journal_mode=DELETE;").unwrap();
+    }
+    // a pack.json beside the nasa db whose license differs from the source default
+    let nasa_dir = dir.join("nasa-pack");
+    std::fs::create_dir_all(&nasa_dir).unwrap();
+    std::fs::rename(&nasa, nasa_dir.join("lore.db")).unwrap();
+    let nasa = nasa_dir.join("lore.db");
+    std::fs::write(nasa_dir.join("pack.json"), r#"{"license":{"spdx":"LicenseRef-test-pack"}}"#).unwrap();
+    assert_eq!(pack_license(&nasa).as_deref(), Some("LicenseRef-test-pack"));
+    assert_eq!(pack_license(&oeis), None);
+    let lore = fixture()
+        .with_supplement(&nasa, &dir.join("no-vec"))
+        .with_supplement(&dir.join("missing.db"), &dir.join("no-vec"))
+        .with_supplement(&oeis, &dir.join("no-vec"));
+    assert_eq!(lore.supplements(), 2, "a missing db is skipped");
+
+    let r = lore.search("spacecraft", 10).unwrap();
+    let got = slugs(&r.hits);
+    assert!(got.contains(&"19800018197") && got.contains(&"a000045"), "{got:?}");
+    assert_eq!(got.iter().filter(|s| **s == "shared").count(), 1);
+
+    // primary first, then supplements in attach order
+    assert_eq!(lore.article("entropy").unwrap().unwrap().source.to_string(), "wikipedia");
+    let a = lore.article("19800018197").unwrap().unwrap();
+    assert_eq!(a.source.to_string(), "nasa");
+    assert_eq!(a.title, "Vibration analysis of the LDEF", "ID-like title from the body");
+    assert_eq!(lore.article("a000045").unwrap().unwrap().source.to_string(), "oeis");
+    assert_eq!(lore.article("shared").unwrap().unwrap().title, "Shared slug");
+    assert!(lore.article("nope").unwrap().is_none());
+
+    assert_eq!(lore.license_of("entropy").unwrap().as_deref(), Some("CC-BY-SA-4.0"));
+    assert_eq!(lore.license_of("19800018197").unwrap().as_deref(), Some("LicenseRef-test-pack"), "the pack's license");
+    assert_eq!(lore.license_of("a000045").unwrap().as_deref(), Some("CC0-1.0"), "row override, not the OEIS default");
+    assert_eq!(lore.license_of("shared").unwrap().as_deref(), Some("LicenseRef-test-pack"), "the holder's pack");
+    let c = lore.cited("a000045", None).unwrap().unwrap();
+    assert_eq!((c.source.as_str(), c.license.as_str()), ("oeis", "CC0-1.0"));
+
+    let counts = lore.source_counts().unwrap();
+    let n = |s: &str| counts.iter().find(|c| c.source == s).map(|c| c.articles);
+    assert_eq!((n("nasa"), n("oeis")), (Some(2), Some(2)));
+    std::fs::remove_dir_all(&dir).unwrap();
+}

@@ -75,6 +75,22 @@ pub enum PackCmd {
         /// Store files raw instead of zstd-compressed `<path>.zst`.
         #[arg(long)]
         no_compress: bool,
+        /// Leave `<out>/index.json` alone (for parallel builds into one packs dir).
+        #[arg(long)]
+        no_index: bool,
+    },
+    /// Copy the articles of some sources, and the matching vectors, out of a
+    /// corpus dir into a new dir to build a pack from (docs/PACKS.md).
+    Extract {
+        /// Corpus dir holding lore.db and optionally vec/ (opened read-only).
+        #[arg(long)]
+        from: String,
+        /// Source to take (repeatable), as in the `source` column.
+        #[arg(long = "source", required = true)]
+        sources: Vec<String>,
+        /// New dir to write lore.db, vec/ and extract.json into; must not exist.
+        #[arg(long)]
+        out: String,
     },
 }
 
@@ -655,14 +671,16 @@ pub fn verify(dir: &Path, m: &Manifest) -> Result<Vec<String>> {
 
 pub fn run_pack(cmd: PackCmd) -> Result<()> {
     match cmd {
-        PackCmd::Build { from, out, manifest, no_compress } => {
-            build(Path::new(&from), Path::new(&out), Path::new(&manifest), !no_compress).map(|_| ())
+        PackCmd::Build { from, out, manifest, no_compress, no_index } => {
+            build(Path::new(&from), Path::new(&out), Path::new(&manifest), !no_compress, !no_index).map(|_| ())
         }
+        PackCmd::Extract { from, sources, out } => crate::extract::run(&from, &sources, &out),
     }
 }
 
-/// Build a pack. With `compress`, every file is stored as `<path>.zst`.
-pub fn build(from: &Path, out: &Path, template: &Path, compress: bool) -> Result<Manifest> {
+/// Build a pack. With `compress`, every file is stored as `<path>.zst`; with
+/// `index`, the pack is listed in `<out>/index.json`.
+pub fn build(from: &Path, out: &Path, template: &Path, compress: bool, index: bool) -> Result<Manifest> {
     let mut tpl: serde_json::Value =
         serde_json::from_slice(&fs::read(template).with_context(|| format!("read {}", template.display()))?)?;
     let obj = tpl.as_object_mut().ok_or_else(|| anyhow!("manifest template must be a JSON object"))?;
@@ -755,7 +773,9 @@ pub fn build(from: &Path, out: &Path, template: &Path, compress: bool) -> Result
     let dest = out.join(&name);
     move_aside_and_delete(&dest, &out.join(format!(".old-{name}-{}", std::process::id())))?;
     fs::rename(&tmp, &dest)?;
-    update_index(out, &m)?;
+    if index {
+        update_index(out, &m)?;
+    }
     eprintln!(
         "built {name} {} ({} articles, {:.1} MB download, {:.1} MB installed) in {}",
         m.version,
@@ -850,29 +870,60 @@ fn set_env_if_unset(key: &str, val: &Path) {
     }
 }
 
-/// Pick the base pack for `lore serve` and point the engine's env vars at it.
-/// Returns the base pack's `lore.db`, or `None` if no packs are installed.
+/// What `lore serve` opens from the installed packs.
+#[derive(Debug, PartialEq)]
+pub struct ServePlan {
+    /// The pack whose `lore.db` is the primary db (its vec/atlas/links… are used).
+    pub primary: String,
+    pub primary_dir: PathBuf,
+    /// Supplement pack dirs searched beside it, by pack name.
+    pub supplements: Vec<PathBuf>,
+    /// Packs installed but not served, and why.
+    pub skipped: Vec<String>,
+}
+
+/// Choose the primary pack and the supplements from `packs` (sorted by name,
+/// as [`installed`] returns them). The primary is `--pack <name>` if given,
+/// else the largest base pack, else (no base installed) the largest pack.
+/// Every other supplement pack is served beside it; other base packs are not.
+pub fn plan_serve(packs: &[(PathBuf, Manifest)], pack: Option<&str>) -> Result<Option<ServePlan>> {
+    if packs.is_empty() {
+        if let Some(p) = pack {
+            bail!("--pack {p}: no packs installed");
+        }
+        return Ok(None);
+    }
+    let largest = |role: Option<&str>| {
+        packs.iter().filter(|(_, m)| role.is_none_or(|r| m.role == r)).max_by_key(|(_, m)| m.installed_size())
+    };
+    let (dir, m) = match pack {
+        Some(p) => packs.iter().find(|(_, m)| m.name == p).ok_or_else(|| anyhow!("no installed pack named {p}"))?,
+        None => largest(Some("base")).or_else(|| largest(None)).expect("packs is not empty"),
+    };
+    let mut plan =
+        ServePlan { primary: m.name.clone(), primary_dir: dir.clone(), supplements: Vec::new(), skipped: Vec::new() };
+    for (d, other) in packs.iter().filter(|(_, o)| o.name != m.name) {
+        if other.role == "supplement" {
+            plan.supplements.push(d.clone());
+        } else {
+            plan.skipped.push(format!("{} (a second base pack; choose one with --pack)", other.name));
+        }
+    }
+    Ok(Some(plan))
+}
+
+/// Pick the packs for `lore serve` and point the engine's env vars at them.
+/// Returns the primary pack's `lore.db`, or `None` if no packs are installed.
 /// Must be called before any thread is spawned.
 pub fn resolve_serve(data: Option<&str>, pack: Option<&str>) -> Result<Option<String>> {
     let data = data_dir(data);
     let packs = installed(&data)?;
-    if packs.is_empty() {
-        if let Some(p) = pack {
-            bail!("--pack {p}: no packs installed in {}", data.join("packs").display());
-        }
+    let Some(plan) = plan_serve(&packs, pack).with_context(|| format!("packs in {}", data.join("packs").display()))? else {
         return Ok(None);
-    }
-    let bases: Vec<_> = packs.iter().filter(|(_, m)| m.role == "base").collect();
-    let base = match pack {
-        Some(p) => *bases.iter().find(|(_, m)| m.name == p).ok_or_else(|| anyhow!("no installed base pack named {p}"))?,
-        None => *bases
-            .iter()
-            .max_by_key(|(_, m)| m.installed_size())
-            .ok_or_else(|| anyhow!("no base pack installed (only supplements); pass --db"))?,
     };
-    let (dir, m) = base;
-    if bases.len() > 1 && pack.is_none() {
-        eprintln!("several base packs installed; serving the largest, {} (choose with --pack)", m.name);
+    let (dir, m) = packs.iter().find(|(_, m)| m.name == plan.primary).expect("planned from these packs");
+    if m.role != "base" && pack.is_none() {
+        eprintln!("no base pack installed; serving the largest pack, {}, as the primary", m.name);
     }
     let db = dir.join("lore.db");
     if dir.join("vec").is_dir() {
@@ -884,19 +935,20 @@ pub fn resolve_serve(data: Option<&str>, pack: Option<&str>) -> Result<Option<St
     if dir.join("atlas").is_dir() {
         set_env_if_unset("LORE_ATLAS_DIR", &dir.join("atlas"));
     }
-    // Supplements ride on lore-query's single textbooks slot for now.
-    let supps: Vec<_> = packs.iter().filter(|(_, m)| m.role == "supplement").collect();
-    if let Some((sdir, sm)) = supps.first() {
-        if std::env::var_os("LORE_TEXTBOOKS_DB").is_none() {
-            set_env("LORE_TEXTBOOKS_DB", &sdir.join("lore.db"));
-            if sdir.join("vec").is_dir() {
-                set_env_if_unset("LORE_TEXTBOOKS_VEC", &sdir.join("vec"));
+    // Supplements reach lore-query as a path list; LORE_TEXTBOOKS_* stay separate.
+    if !plan.supplements.is_empty() {
+        if std::env::var_os("LORE_SUPPLEMENTS").is_some() {
+            eprintln!("LORE_SUPPLEMENTS is set; not adding the installed supplement packs");
+        } else {
+            let joined = std::env::join_paths(&plan.supplements).context("supplement pack path")?;
+            set_env("LORE_SUPPLEMENTS", Path::new(&joined));
+            for d in &plan.supplements {
+                eprintln!("supplement pack: {}", d.file_name().unwrap_or_default().to_string_lossy());
             }
-            eprintln!("supplement pack: {}", sm.name);
         }
-        for (_, other) in supps.iter().skip(1) {
-            eprintln!("supplement pack {} not served: only one supplement is supported for now", other.name);
-        }
+    }
+    for s in &plan.skipped {
+        eprintln!("not served: {s}");
     }
     eprintln!("serving pack {} {} ({})", m.name, m.version, db.display());
     Ok(Some(db.to_string_lossy().into_owned()))
@@ -953,6 +1005,43 @@ mod tests {
             raw_size: None,
             raw_sha256: None,
         }
+    }
+
+    #[test]
+    fn serve_plan_opens_every_supplement() {
+        let pk = |name: &str, role: &str, size: u64| {
+            let mut m = manifest(vec![FileEntry { size, ..fe("lore.db", "core") }]);
+            m.name = name.into();
+            m.role = role.into();
+            (PathBuf::from("/p").join(name), m)
+        };
+        assert_eq!(plan_serve(&[], None).unwrap(), None);
+        assert!(plan_serve(&[], Some("x")).is_err());
+
+        // base + three supplements: all three served beside the base
+        let packs = vec![pk("nasa", "supplement", 5), pk("oeis", "supplement", 9), pk("simple", "base", 3), pk("tb", "supplement", 1)];
+        let p = plan_serve(&packs, None).unwrap().unwrap();
+        assert_eq!(p.primary, "simple");
+        assert_eq!(p.supplements, vec![PathBuf::from("/p/nasa"), PathBuf::from("/p/oeis"), PathBuf::from("/p/tb")]);
+        assert!(p.skipped.is_empty());
+
+        // no base: the largest pack is primary, the rest are supplements
+        let p = plan_serve(&packs[..2], None).unwrap().unwrap();
+        assert_eq!((p.primary.as_str(), p.supplements.clone()), ("oeis", vec![PathBuf::from("/p/nasa")]));
+        let p = plan_serve(&packs[..1], None).unwrap().unwrap();
+        assert_eq!((p.primary.as_str(), p.supplements.len()), ("nasa", 0));
+
+        // two bases: the largest wins, the other is reported; --pack picks any pack
+        let mut two = packs.clone();
+        two.push(pk("wiki-en", "base", 100));
+        let p = plan_serve(&two, None).unwrap().unwrap();
+        assert_eq!(p.primary, "wiki-en");
+        assert_eq!(p.supplements.len(), 3);
+        assert_eq!(p.skipped.len(), 1);
+        let p = plan_serve(&two, Some("nasa")).unwrap().unwrap();
+        assert_eq!(p.primary, "nasa");
+        assert_eq!(p.supplements, vec![PathBuf::from("/p/oeis"), PathBuf::from("/p/tb")]);
+        assert!(plan_serve(&two, Some("missing")).is_err());
     }
 
     #[test]
@@ -1102,7 +1191,7 @@ mod tests {
         .unwrap();
 
         let host = tmpdir("host");
-        let m = build(&src, &host, &tpl, true).unwrap();
+        let m = build(&src, &host, &tpl, true, true).unwrap();
         assert_eq!(m.articles, 1);
         assert_eq!(m.parts, vec!["core", "vectors"]);
         let paths: Vec<_> = m.files.iter().map(|f| f.path.as_str()).collect();
@@ -1189,7 +1278,8 @@ mod tests {
 
         // --no-compress: the raw layout still builds, serves and installs.
         let raw_host = tmpdir("rawhost");
-        let rm = build(&src, &raw_host, &tpl, false).unwrap();
+        let rm = build(&src, &raw_host, &tpl, false, false).unwrap();
+        assert!(!raw_host.join("index.json").exists(), "--no-index leaves index.json alone");
         assert!(rm.files.iter().all(|f| !f.is_zstd() && f.raw_size.is_none()));
         assert!(raw_host.join("tiny/lore.db").exists() && !raw_host.join("tiny/lore.db.zst").exists());
         assert_eq!(rm.total_size(), rm.installed_size());

@@ -313,6 +313,7 @@ fn upstream_url(source: &str, slug: &str, enwiki: Option<&str>) -> Option<String
             Some(format!("https://patents.google.com/patent/US{slug}"))
         }
         "openalex" => Some(format!("https://openalex.org/{}", slug.to_uppercase())),
+        "nasa" if slug.chars().all(|c| c.is_ascii_digit()) => Some(format!("https://ntrs.nasa.gov/citations/{slug}")),
         _ => None,
     }
 }
@@ -329,13 +330,9 @@ impl Lore {
         let headings = if a.slug == v.base { self.sections(&a.slug).unwrap_or_default() } else { vec![] };
         let sections = outline(&a.body, &headings);
         let license = self
-            .with_db(|db| db.license_of(&a.slug))
+            .license_of(&a.slug)
             .ok()
             .flatten()
-            .or_else(|| {
-                let tb = self.textbooks.as_ref()?;
-                tb.db.lock().unwrap_or_else(|e| e.into_inner()).license_of(&a.slug).ok().flatten()
-            })
             .unwrap_or_else(|| lore_core::default_license(&source).to_string());
         let facts = self.facts(&v.base);
         let qid = facts.as_ref().map(|f| f.qid.clone());
@@ -575,8 +572,8 @@ impl Lore {
         let mut hits: Vec<crate::Hit> = page.hits.into_iter().filter(|h| h.source == source).take(limit).collect();
         if hits.len() < limit {
             let mut more = self.with_db(|db| fts_search_source(db, q, source, limit))?;
-            if let Some(tb) = &self.textbooks {
-                let db = tb.db.lock().unwrap_or_else(|e| e.into_inner());
+            for sup in &self.supplements {
+                let db = sup.db.lock().unwrap_or_else(|e| e.into_inner());
                 more.extend(fts_search_source(&db, q, source, limit).unwrap_or_default());
             }
             let seen: HashSet<String> = hits.iter().map(|h| h.slug.clone()).collect();
@@ -586,12 +583,12 @@ impl Lore {
         Ok(crate::SearchResults { hits, semantic })
     }
 
-    /// Article counts per source (lore.db plus textbooks), largest first.
+    /// Article counts per source (lore.db plus supplements), largest first.
     /// A full scan (seconds on 10M rows): call once and cache.
     pub fn source_counts(&self) -> Result<Vec<SourceInfo>> {
         let mut counts: HashMap<String, u64> = self.with_db(|db| db.count_by_source())?.into_iter().collect();
-        if let Some(tb) = &self.textbooks {
-            let more = tb.db.lock().unwrap_or_else(|e| e.into_inner()).count_by_source().unwrap_or_default();
+        for sup in &self.supplements {
+            let more = sup.db.lock().unwrap_or_else(|e| e.into_inner()).count_by_source().unwrap_or_default();
             for (s, n) in more {
                 *counts.entry(s).or_default() += n;
             }

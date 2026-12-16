@@ -1,0 +1,22 @@
+{
+  "sources": ["nasa"],
+  "atlas": { "per_source": 300000, "points": 60000, "titled": 30000, "overview": 60000, "leaf": 20000 },
+  "pack": {
+    "name": "nasa",
+    "version": "20260316.1",
+    "title": "NASA Technical Reports",
+    "description": "About 60,000 records from the NASA Technical Reports Server (NTRS), 1962 to 2026: the title and abstract of each technical report, conference paper or journal article, with keyword and semantic search and the atlas. Full texts stay on NTRS.",
+    "role": "supplement",
+    "source": {
+      "name": "NASA Technical Reports Server (NTRS)",
+      "dump": "NTRS citation records (title and abstract), collected for lore",
+      "dump_date": "2026-03-16",
+      "url": "https://ntrs.nasa.gov/"
+    },
+    "license": {
+      "spdx": "LicenseRef-public-domain",
+      "attribution": "Titles and abstracts from the NASA Technical Reports Server (https://ntrs.nasa.gov), courtesy of NASA. Work by NASA and other US government employees is in the US public domain. Some records describe work by contractors, grantees or journals that may hold their own copyright; each record's terms are on its NTRS page, at https://ntrs.nasa.gov/citations/<id>. NASA does not endorse lore. Changes: records reduced to title and abstract; search indexes, vectors and the atlas derived by lore."
+    },
+    "embedding": { "model": "Qwen/Qwen3-Embedding-0.6B", "dims": 512, "dtype": "int8" }
+  }
+}
