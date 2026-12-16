@@ -272,6 +272,9 @@ pub struct Lore {
     /// max(rowid): instant, unlike COUNT(*) over 10M rows.
     pub total: u64,
     semantic: Option<Semantic>,
+    /// The vector store alone, when there is one but no embeddings server: enough
+    /// to find an article's neighbours, not to search by meaning.
+    vectors: Option<Arc<VecIndex>>,
     /// Wikilinks recovered from the dump (`lore links-build`), if present.
     links_db: Option<Mutex<rusqlite::Connection>>,
     /// Wikipedia redirects as `alias slug -> lore slug` (`lore aliases-build`), if present.
@@ -459,12 +462,18 @@ impl Lore {
         let pool = (0..POOL)
             .map(|_| LoreDb::open_readonly(path))
             .collect::<Result<Vec<_>>>()?;
-        let lore = Self::from_pool(pool, Semantic::from_env(path))?.with_links(&links_db_path(path)).with_rank(&rank_db_path(path))
+        let mut lore = Self::from_pool(pool, Semantic::from_env(path))?.with_links(&links_db_path(path)).with_rank(&rank_db_path(path))
             .with_aliases(&aliases_db_path(path))
             .with_images(&images_db_path(path))
             .with_spell(&spell_db_path(path))
             .with_textbooks(&textbooks_db_path(path), &textbooks_vec_path(path))
             .with_wikidata(&facts::wikidata_db_path(path));
+        if lore.semantic.is_none() {
+            let dir = lore_core::paths::beside_db(path, "LORE_VEC_DIR", "vec");
+            if dir.join("meta.json").exists() {
+                lore.vectors = Semantic::load(&dir);
+            }
+        }
         tracing::info!(
             parents = lore.levels.children.len(),
             total = lore.total,
@@ -487,6 +496,7 @@ impl Lore {
             levels,
             total: total as u64,
             semantic,
+            vectors: None,
             links_db: None,
             aliases_db: None,
             images_db: None,
@@ -1217,9 +1227,14 @@ impl Lore {
         Ok(related)
     }
 
+    /// The vector store, with or without an embeddings server to query it by text.
+    fn vector_index(&self) -> Option<Arc<VecIndex>> {
+        self.semantic.as_ref().and_then(|s| s.current()).or_else(|| self.vectors.clone())
+    }
+
     /// Semantic neighbours of an article, if it has a vector.
     pub fn neighbours(&self, slug: &str, k: usize) -> Result<Vec<(String, String)>> {
-        let Some(index) = self.semantic.as_ref().and_then(|x| x.current()) else {
+        let Some(index) = self.vector_index() else {
             return Ok(vec![]);
         };
         let rowid: Option<i64> = self.with_db(|db| {
@@ -1258,8 +1273,7 @@ impl Lore {
     /// Rowids of the articles nearest an article already in the vector store, best
     /// first, itself left out. Empty when it has no vector yet.
     pub fn neighbours_of(&self, rowid: u32, k: usize) -> Vec<u32> {
-        let Some(sem) = &self.semantic else { return vec![] };
-        let Some(index) = sem.current() else { return vec![] };
+        let Some(index) = self.vector_index() else { return vec![] };
         let Some(i) = index.position(rowid) else { return vec![] };
         let mut v = index.vector(i);
         let n = v.iter().map(|x| x * x).sum::<f32>().sqrt();
@@ -1271,7 +1285,7 @@ impl Lore {
 
     /// Cosine similarity of two articles' vectors, when both are in the vector store.
     pub fn cosine(&self, a: u32, b: u32) -> Option<f32> {
-        let index = self.semantic.as_ref()?.current()?;
+        let index = self.vector_index()?;
         let (va, vb) = (index.vector(index.position(a)?), index.vector(index.position(b)?));
         let (mut d, mut na, mut nb) = (0f32, 0f32, 0f32);
         for (x, y) in va.iter().zip(vb.iter()) {

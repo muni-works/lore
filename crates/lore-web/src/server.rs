@@ -1863,7 +1863,14 @@ async fn atlas_locate_handler(
     }
     let found = blocking(&state, move |s| {
         let Some(atlas) = &s.atlas else { return Ok(None) };
-        let Ok(ids) = s.nearest_by_meaning(&q, 40) else { return Ok(None) };
+        let mut ids = s.nearest_by_meaning(&q, 40).unwrap_or_default();
+        if ids.is_empty() {
+            // no embeddings server: the best keyword hit and its neighbours
+            let top = s.search(&q, 1)?.hits.into_iter().next();
+            if let Some(r) = top.map(|h| rowid_of(s, &h.slug)).transpose()?.flatten() {
+                ids = std::iter::once(r).chain(s.neighbours_of(r, 39)).collect();
+            }
+        }
         let mut placed = ids.into_iter().filter_map(|id| atlas.position(id).map(|p| (id, p)));
         let Some((id, p)) = placed.next() else { return Ok(None) };
         let near = placed.map(|(_, p)| p).take(12).collect();
