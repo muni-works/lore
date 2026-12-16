@@ -320,7 +320,7 @@ fn fmt_count(n: u64) -> String {
     }
 }
 
-/// The page shell. The header is the same on every page: wordmark, search, random, theme.
+/// The page shell. The header is the same on every page: wordmark, search, source, random, theme.
 /// `home` puts the cursor in the search box.
 fn page(title: &str, total: u64, q: &str, home: bool, main: &str) -> Html<String> {
     let title = esc(title);
@@ -351,6 +351,7 @@ fn page(title: &str, total: u64, q: &str, home: bool, main: &str) -> Html<String
 <a class="wm" href="/" aria-label="lore, home"><span class="gl" aria-hidden="true"><b></b><b></b><b></b></span><span>lore<i>.</i></span></a>
 <form class="search" action="/search" role="search"><span class="slash" aria-hidden="true">/</span><input id="q" name="q" value="{q}" placeholder="{placeholder}" aria-label="Search" autocomplete="off" spellcheck="false"{autofocus}><ol class="suggest" id="suggest" hidden></ol></form>
 <span class="spacer"></span>
+<a class="btn" href="/open-source" aria-label="Open source"><span class="lbl">source&nbsp;</span>&lt;/&gt;</a>
 <a class="btn" href="/random"><span class="lbl">random&nbsp;</span>→</a>
 <button class="btn" id="theme" type="button" aria-label="Switch between light and dark">◐</button>
 </div></header>
@@ -2417,6 +2418,7 @@ mod tests {
         let Html(p) = page("t", 10, "q<", false, "<main></main>");
         assert!(p.contains(r#"id="q" name="q" value="q&lt;""#));
         assert!(p.contains("/static/style.css?v="));
+        assert!(p.contains(r#"href="/open-source""#));
         assert!(!p.contains("autofocus"));
         assert!(page("t", 10, "", true, "").0.contains("autofocus"));
     }

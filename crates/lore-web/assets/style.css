@@ -159,7 +159,6 @@ h1, h2, h3, h4 { font-family: var(--sans); font-weight: 600; letter-spacing: -0.
 .daily-lead { font: 17px/1.7 var(--serif); color: var(--mu); margin: 0 0 10px; }
 .daily-levels { font-size: 13px; color: var(--mu); margin: 0; }
 .home .chips { margin-top: 44px; }
-.home-open { margin-top: 18px; }
 .open { margin-top: 28px; }
 
 /* article: the column holds the reading measure plus a right margin for the lead card and
