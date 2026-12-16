@@ -33,12 +33,18 @@ function forBrowser(response: Response): Response {
 	return out;
 }
 // Answers that differ per request.
+// Set by the Durable Object: the deploy whose container produced a response.
+// After a deploy the object can run the old code, and so the old container,
+// for a few minutes; those answers must not be cached as the new deploy's.
+const BUILD_HEADER = "x-lore-build";
 const UNCACHED = [/^\/random/, /^\/api\/random/, /^\/healthz/, /^\/mcp/];
 
 export class LoreDemo extends DurableObject<Env> {
 	private starting: Promise<void> | undefined;
 	private monitoring: Promise<void> | undefined;
 	private imageChecked = false;
+	// The deploy that started the running container.
+	private build = "";
 
 	constructor(ctx: DurableObjectState, env: Env) {
 		super(ctx, env);
@@ -62,23 +68,31 @@ export class LoreDemo extends DurableObject<Env> {
 		url.host = "container";
 		const forwarded = new Request(url, request);
 		forwarded.headers.delete("host");
-		return this.ctx.container!.getTcpPort(PORT).fetch(forwarded);
+		const response = await this.ctx.container!.getTcpPort(PORT).fetch(forwarded);
+		// Say which deploy's container answered, so the Worker caches only its own.
+		const out = new Response(response.body, response);
+		out.headers.set(BUILD_HEADER, this.build);
+		return out;
 	}
 
 	private async startAndWaitForPort(): Promise<void> {
 		const container = this.ctx.container!;
 		// A deploy does not restart a running container: it keeps its startup
-		// image until it goes idle. Check once per object lifetime and replace
-		// a container that is on an older image.
-		if (container.running && !this.imageChecked) {
-			const info = await container.inspect();
-			if (info && info.image !== "" && info.image !== container.images.base) {
-				console.log(`replacing container on ${info.image}`);
+		// image until it goes idle. Once per object lifetime, replace a container
+		// that an earlier deploy started. (Comparing inspect().image with
+		// images.base did not catch this in practice.)
+		if (!this.imageChecked) {
+			const started = await this.ctx.storage.get<string>("version");
+			if (container.running && started !== this.env.VERSION.id) {
+				console.log(`replacing container from ${started ?? "an older deploy"}`);
 				await container.destroy();
 			}
+			this.build = started ?? "";
+			this.imageChecked = true;
 		}
-		this.imageChecked = true;
 		if (!container.running) {
+			await this.ctx.storage.put("version", this.env.VERSION.id);
+			this.build = this.env.VERSION.id;
 			container.start({
 				image: container.images.base,
 				instance: INSTANCE,
@@ -149,7 +163,8 @@ export default {
 			});
 		}
 
-		if (cacheable && response.status === 200) {
+		const current = response.headers.get(BUILD_HEADER) === env.VERSION.id;
+		if (cacheable && current && response.status === 200) {
 			const copy = new Response(response.body, response);
 			copy.headers.set("cache-control", `public, max-age=${CACHE_TTL_S}`);
 			ctx.waitUntil(caches.default.put(cacheKey, copy.clone()));
