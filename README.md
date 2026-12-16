@@ -152,7 +152,7 @@ Everything is optional. lore runs with just a `lore.db`.
 | `LORE_DATA_DIR` | `./data` (`/data` in Docker) | where packs and dbs live |
 | `LORE_DB` / `--db` | `$LORE_DATA_DIR/lore.db` | the main database |
 | `LORE_PORT` / `serve --port` | `3000` (`8080` in Docker) | HTTP port |
-| `LORE_PUBLIC_URL` | the maintainer's server | this server's own address, used in the URLs it tells agents to cite. Set it |
+| `LORE_PUBLIC_URL` | `http://localhost:<port>` | this server's own address, used in the URLs it tells agents to cite. Set it when people reach the server by another name |
 | `LORE_EMBED_URL` | unset | OpenAI-compatible `/v1/embeddings` server. Unset means keyword-only search |
 | `LORE_EMBED_KEY` or `LORE_EMBED_KEY_FILE` | unset | bearer key for that server |
 | `LORE_PACKS_URL` | the Hugging Face dataset | where `lore pull` downloads from |

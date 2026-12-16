@@ -773,8 +773,8 @@ mod tests {
 
     #[test]
     fn hosts() {
-        let h = allowed_hosts(None, "http://192.168.2.12:8097").unwrap();
-        assert!(h.contains(&"192.168.2.12:8097".to_string()) && h.contains(&"192.168.2.12".to_string()));
+        let h = allowed_hosts(None, "http://10.0.0.5:8097").unwrap();
+        assert!(h.contains(&"10.0.0.5:8097".to_string()) && h.contains(&"10.0.0.5".to_string()));
         let h = allowed_hosts(Some("lore.lan, x:1"), "https://wiki.example.org").unwrap();
         assert!(h.iter().any(|x| x == "wiki.example.org") && h.iter().any(|x| x == "lore.lan"));
         assert!(allowed_hosts(Some("*"), "").is_none());
