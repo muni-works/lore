@@ -356,13 +356,15 @@
     let meta, m, reader = null, got = 0, pend = new Uint8Array(0), oldBuf = null;
     // atlas v2 has an overview (any prefix a fair sample; small screens take less) and detail
     // tiles loaded as the map is zoomed; an older atlas has just the one sample. The overview
-    // streams in blocks of C points, and the map draws each block as it lands. C is small
-    // so the first dots need about 200 KB, not the whole sample
+    // streams in blocks of C points, and the map draws each block as it lands. C is tiny
+    // (24 KB), so dots appear with the first bytes and keep arriving at the pace of the network
     const small = matchMedia("(max-width: 899px), (pointer: coarse)").matches;
-    const v = "?v=" + atlas.dataset.built, C = 16384;
+    const v = "?v=" + atlas.dataset.built, C = 2048;
     // a quiet note from the start: nothing is drawn until the first block lands
     const loadNote = document.createElement("span"); loadNote.className = "atlas-load"; loadNote.textContent = "loading map"; atlas.append(loadNote);
-    // overview blocks not yet fully faded in: [first, count, time first drawn]
+    // overview points not yet fully faded in, as runs: [first, count, time first drawn].
+    // Blocks that land between two frames join one run, so a fast network costs one draw
+    // per frame, not one per block
     const fresh = [];
     try {
       meta = await fetch("/api/atlas" + v).then((r) => r.json());
@@ -383,7 +385,10 @@
       const raw = new Uint16Array(b.slice(o + k * 4, o + k * 10).buffer);
       for (let i = 0; i < k * 3; i++) P[at * 3 + i] = raw[i] / 32767.5 - 1;
       REG.set(b.subarray(o + k * 10, o + k * 11), at);
-      got += k; fresh.push([at, k, 0]); return [at, k];
+      got += k;
+      const last = fresh[fresh.length - 1];
+      if (last && !last[2] && last[0] + last[1] === at) last[1] += k; else fresh.push([at, k, 0]);
+      return [at, k];
     };
     // read until at least one more whole block has landed; returns the blocks taken
     const pump = async () => {
@@ -605,6 +610,7 @@
       gl.bindBuffer(gl.ARRAY_BUFFER, bD); gl.bufferSubData(gl.ARRAY_BUFFER, a * 4, DEN.subarray(a, b));
     };
     regrid(got); density(0, got);
+    let census = got;
     // the rest of the overview, block by block, with a quiet progress note until it is all in
     const showProg = () => { const pc = Math.round((100 * got) / m); loadNote.classList.toggle("done", got >= m); loadNote.style.setProperty("--p", pc); loadNote.textContent = `loading map ${pc}%`; };
     showProg();
@@ -612,12 +618,13 @@
       try {
         while (got < m) {
           const blocks = await pump();
-          for (const [a, k] of blocks) {
-            gl.bindBuffer(gl.ARRAY_BUFFER, bP); gl.bufferSubData(gl.ARRAY_BUFFER, a * 12, P.subarray(a * 3, (a + k) * 3));
-            gl.bindBuffer(gl.ARRAY_BUFFER, bR); gl.bufferSubData(gl.ARRAY_BUFFER, a * 4, Float32Array.from(REG.subarray(a, a + k)));
-          }
           if (!blocks.length) break;
-          for (const [a, k] of blocks) density(a, a + k);
+          // everything this read brought, as one upload
+          const a = blocks[0][0], k = got - a;
+          gl.bindBuffer(gl.ARRAY_BUFFER, bP); gl.bufferSubData(gl.ARRAY_BUFFER, a * 12, P.subarray(a * 3, (a + k) * 3));
+          gl.bindBuffer(gl.ARRAY_BUFFER, bR); gl.bufferSubData(gl.ARRAY_BUFFER, a * 4, Float32Array.from(REG.subarray(a, a + k)));
+          // the census of where points crowd is retaken as the sample doubles, so density stays fair
+          if (got >= census * 2) { regrid(got); density(0, got); census = got; } else density(a, a + k);
           budget = Math.max(budget, got); projected = -1; dirty = true; showProg();
         }
       } catch {}
@@ -786,14 +793,15 @@
       // the overview, then each tile, fading in as it lands and as the map is zoomed past DETAIL
       const rr = ranges(), zf = Math.max(0, Math.min(1, (z - DETAIL) / (DETAIL * 0.6)));
       // settled overview points in one draw, then each new block as it fades in
-      const FADE = still ? 1 : 500, end = rr[0][1];
+      const FADE = still ? 1 : 700, end = rr[0][1];
       while (fresh.length && fresh[0][2] && now - fresh[0][2] >= FADE) fresh.shift();
       const settled = Math.min(end, fresh.length ? fresh[0][0] : end);
       gl.uniform1f(U.fade, 1); gl.drawArrays(gl.POINTS, 0, settled);
       for (const b of fresh) {
         if (b[0] >= end) break;
         if (!b[2]) b[2] = now;
-        gl.uniform1f(U.fade, Math.min(1, (now - b[2]) / FADE)); gl.drawArrays(gl.POINTS, b[0], Math.min(b[1], end - b[0]));
+        const f = Math.min(1, (now - b[2]) / FADE);
+        gl.uniform1f(U.fade, f * f * (3 - 2 * f)); gl.drawArrays(gl.POINTS, b[0], Math.min(b[1], end - b[0]));
         dirty = true;
       }
       for (let s = 0; s < SLOTS; s++) {
