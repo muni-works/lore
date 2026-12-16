@@ -356,9 +356,14 @@
     let meta, m, reader = null, got = 0, pend = new Uint8Array(0), oldBuf = null;
     // atlas v2 has an overview (any prefix a fair sample; small screens take less) and detail
     // tiles loaded as the map is zoomed; an older atlas has just the one sample. The overview
-    // streams in blocks of C points, and the map draws each block as it lands
+    // streams in blocks of C points, and the map draws each block as it lands. C is small
+    // so the first dots need about 200 KB, not the whole sample
     const small = matchMedia("(max-width: 899px), (pointer: coarse)").matches;
-    const v = "?v=" + atlas.dataset.built, C = 65536;
+    const v = "?v=" + atlas.dataset.built, C = 16384;
+    // a quiet note from the start: nothing is drawn until the first block lands
+    const loadNote = document.createElement("span"); loadNote.className = "atlas-load"; loadNote.textContent = "loading map"; atlas.append(loadNote);
+    // overview blocks not yet fully faded in: [first, count, time first drawn]
+    const fresh = [];
     try {
       meta = await fetch("/api/atlas" + v).then((r) => r.json());
       if (meta.overview) {
@@ -378,7 +383,7 @@
       const raw = new Uint16Array(b.slice(o + k * 4, o + k * 10).buffer);
       for (let i = 0; i < k * 3; i++) P[at * 3 + i] = raw[i] / 32767.5 - 1;
       REG.set(b.subarray(o + k * 10, o + k * 11), at);
-      got += k; return [at, k];
+      got += k; fresh.push([at, k, 0]); return [at, k];
     };
     // read until at least one more whole block has landed; returns the blocks taken
     const pump = async () => {
@@ -601,8 +606,7 @@
     };
     regrid(got); density(0, got);
     // the rest of the overview, block by block, with a quiet progress note until it is all in
-    const loadNote = el("span", "atlas-load");
-    const showProg = () => { loadNote.hidden = got >= m; loadNote.textContent = `loading map ${Math.round((100 * got) / m)}%`; };
+    const showProg = () => { const pc = Math.round((100 * got) / m); loadNote.classList.toggle("done", got >= m); loadNote.style.setProperty("--p", pc); loadNote.textContent = `loading map ${pc}%`; };
     showProg();
     if (reader) (async () => {
       try {
@@ -619,7 +623,7 @@
       } catch {}
       // the whole overview is in: a finer census of where points crowd
       regrid(got); density(0, got); for (let s = 0; s < SLOTS; s++) if (slots[s].n) density(m + s * LEAF, m + s * LEAF + slots[s].n);
-      loadNote.hidden = true; dirty = true;
+      loadNote.classList.add("done"); dirty = true;
     })();
     // ---- detail tiles: when zoomed in, the tiles near the view are fetched into free slots ----
     if (meta.tiles) fetch("/api/atlas/tiles" + v).then((r) => r.json()).then((t) => { tiles = t; dirty = true; }).catch(() => {});
@@ -767,7 +771,9 @@
         for (const [c, lo] of [[tgt[0], x0], [tgt[1], y0], [tgt[2], z0]]) { const q = Math.max(lo - c, 0, c - lo - e); dd += q * q; }
         if (dd < rv * rv) tileVis += sl.n * Math.min(1, (2 * rv / e) ** 2);
       }
-      const vis = ovN / Math.max(1, z ** 1.7) + tileVis;
+      // while the overview streams in, size and ink are set for the whole of it, so the
+      // cloud fills in without the early points shrinking and dimming as more arrive
+      const vis = (got < m ? Math.max(ovN, Math.min(m, budget)) : ovN) / Math.max(1, z ** 1.7) + tileVis;
       // where the view is still crowded, points stay small enough to sit side by side
       const dv = Math.max(Math.min(d, z >= 8 ? 3 : 1), Math.min(d, Math.floor(Math.sqrt((0.45 * w * h) / Math.max(1, vis)))));
       if (dv !== d) gl.uniform1f(U.size, dv);
@@ -779,7 +785,17 @@
       gl.uniform1f(U.cov, 1);
       // the overview, then each tile, fading in as it lands and as the map is zoomed past DETAIL
       const rr = ranges(), zf = Math.max(0, Math.min(1, (z - DETAIL) / (DETAIL * 0.6)));
-      gl.uniform1f(U.fade, 1); gl.drawArrays(gl.POINTS, rr[0][0], rr[0][1] - rr[0][0]);
+      // settled overview points in one draw, then each new block as it fades in
+      const FADE = still ? 1 : 500, end = rr[0][1];
+      while (fresh.length && fresh[0][2] && now - fresh[0][2] >= FADE) fresh.shift();
+      const settled = Math.min(end, fresh.length ? fresh[0][0] : end);
+      gl.uniform1f(U.fade, 1); gl.drawArrays(gl.POINTS, 0, settled);
+      for (const b of fresh) {
+        if (b[0] >= end) break;
+        if (!b[2]) b[2] = now;
+        gl.uniform1f(U.fade, Math.min(1, (now - b[2]) / FADE)); gl.drawArrays(gl.POINTS, b[0], Math.min(b[1], end - b[0]));
+        dirty = true;
+      }
       for (let s = 0; s < SLOTS; s++) {
         const sl = slots[s]; if (!sl.n || z < DETAIL) continue;
         const f = zf * Math.min(1, (now - (sl.at || 0)) / 450); if (f < 1) dirty = true;

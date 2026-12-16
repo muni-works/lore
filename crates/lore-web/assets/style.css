@@ -366,7 +366,10 @@ figure.nsfw:focus-visible { outline: 2px solid var(--fg); outline-offset: 2px; }
 .satlas-close { display: none; }
 .atlas-hint { position: absolute; z-index: 3; left: 50%; top: 50%; transform: translate(-50%, -50%); font: 12px var(--mono); color: var(--fg); background: color-mix(in srgb, var(--bg) 88%, transparent); border: 1px solid var(--bd); padding: 4px 10px; pointer-events: none; }
 .atlas-hint[hidden] { display: none; }
-.atlas-load { position: absolute; z-index: 3; left: 50%; bottom: 14px; transform: translateX(-50%); font: 11px var(--mono); color: var(--mu); pointer-events: none; }
+.atlas-load { position: absolute; z-index: 3; left: 50%; bottom: 14px; transform: translateX(-50%); min-width: 132px; padding-bottom: 6px; text-align: center; font: 11px var(--mono); color: var(--mu); pointer-events: none; transition: opacity .4s linear;
+  /* a hairline under the note fills as the map arrives */
+  background: linear-gradient(var(--ac), var(--ac)) left bottom / calc(var(--p, 0) * 1%) 1px no-repeat, linear-gradient(var(--bm), var(--bm)) left bottom / 100% 1px no-repeat; }
+.atlas-load.done { opacity: 0; }
 .atlas-load[hidden] { display: none; }
 /* titles on the points themselves, far in */
 .atlas-ptitle { position: absolute; left: 0; top: 0; z-index: 1; font: 11px var(--sans, system-ui); color: var(--fg); white-space: nowrap; pointer-events: none; background: color-mix(in srgb, var(--bg) 82%, transparent); padding: 1px 5px; border-left: 2px solid var(--ac); transition: opacity .25s linear; will-change: transform; }
