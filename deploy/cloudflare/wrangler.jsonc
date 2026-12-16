@@ -3,6 +3,7 @@
 	"main": "src/index.ts",
 	"compatibility_date": "2026-12-15",
 	"observability": { "enabled": true },
+	"routes": [{ "pattern": "lore.muni.works", "custom_domain": true }],
 	"containers": [
 		{
 			"class_name": "LoreDemo",
@@ -13,7 +14,7 @@
 					// BASE: the lore image to add the pack to (build it from the repo root
 					// with: docker build -t lore:main ../..). PACKS_URL: where to pull
 					// the pack from; empty means lore's default pack host.
-					"build_vars": { "BASE": "lore:main", "PACKS_URL": "" }
+					"build_vars": { "BASE": "lore:main", "PACKS_URL": "https://huggingface.co/datasets/municipal-robotics/lore/resolve/main" }
 				}
 			}
 		}
