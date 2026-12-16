@@ -24,6 +24,7 @@
 	"exports": {
 		"LoreDemo": { "type": "durable-object", "storage": "sqlite" }
 	},
+	"version_metadata": { "binding": "VERSION" },
 	"vars": {
 		// The public address of the demo; lore uses it for canonical URLs and
 		// to accept /mcp requests for this host.

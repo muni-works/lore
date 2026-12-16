@@ -9,6 +9,9 @@ import { DurableObject } from "cloudflare:workers";
 interface Env {
 	LORE: DurableObjectNamespace<LoreDemo>;
 	PUBLIC_URL: string;
+	// Changes on every deploy. Used to replace a container left over from an
+	// older deploy and to keep one deploy's cached pages away from the next.
+	VERSION: WorkerVersionMetadata;
 }
 
 const PORT = 8080;
@@ -18,12 +21,24 @@ const INACTIVITY_TIMEOUT_MS = 10 * 60 * 1000;
 // Number of container instances traffic is spread over. This is the ceiling.
 const POOL_SIZE = 1;
 const CACHE_TTL_S = 24 * 60 * 60;
+// How long a browser may keep a page. Short, so a deploy shows up soon; the
+// edge copy above is keyed per deploy and can live longer.
+const BROWSER_TTL_S = 5 * 60;
+
+// The edge copy of a page says a day; browsers get the short lifetime.
+function forBrowser(response: Response): Response {
+	if (!response.headers.get("content-type")?.startsWith("text/html")) return response;
+	const out = new Response(response.body, response);
+	out.headers.set("cache-control", `public, max-age=${BROWSER_TTL_S}`);
+	return out;
+}
 // Answers that differ per request.
 const UNCACHED = [/^\/random/, /^\/api\/random/, /^\/healthz/, /^\/mcp/];
 
 export class LoreDemo extends DurableObject<Env> {
 	private starting: Promise<void> | undefined;
 	private monitoring: Promise<void> | undefined;
+	private imageChecked = false;
 
 	constructor(ctx: DurableObjectState, env: Env) {
 		super(ctx, env);
@@ -52,6 +67,17 @@ export class LoreDemo extends DurableObject<Env> {
 
 	private async startAndWaitForPort(): Promise<void> {
 		const container = this.ctx.container!;
+		// A deploy does not restart a running container: it keeps its startup
+		// image until it goes idle. Check once per object lifetime and replace
+		// a container that is on an older image.
+		if (container.running && !this.imageChecked) {
+			const info = await container.inspect();
+			if (info && info.image !== "" && info.image !== container.images.base) {
+				console.log(`replacing container on ${info.image}`);
+				await container.destroy();
+			}
+		}
+		this.imageChecked = true;
 		if (!container.running) {
 			container.start({
 				image: container.images.base,
@@ -102,9 +128,13 @@ export default {
 		const cacheable =
 			request.method === "GET" && !UNCACHED.some((re) => re.test(url.pathname));
 
+		// The cache key carries the deploy's version, so a new deploy never
+		// serves pages rendered by the old one.
+		url.searchParams.set("__v", env.VERSION.id);
+		const cacheKey = new Request(url, { method: "GET" });
 		if (cacheable) {
-			const hit = await caches.default.match(request);
-			if (hit) return hit;
+			const hit = await caches.default.match(cacheKey);
+			if (hit) return forBrowser(hit);
 		}
 
 		const name = `pool-${Math.floor(Math.random() * POOL_SIZE)}`;
@@ -122,8 +152,8 @@ export default {
 		if (cacheable && response.status === 200) {
 			const copy = new Response(response.body, response);
 			copy.headers.set("cache-control", `public, max-age=${CACHE_TTL_S}`);
-			ctx.waitUntil(caches.default.put(request, copy.clone()));
-			return copy;
+			ctx.waitUntil(caches.default.put(cacheKey, copy.clone()));
+			return forBrowser(copy);
 		}
 		return response;
 	},
