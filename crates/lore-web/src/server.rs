@@ -217,6 +217,8 @@ pub async fn serve(db_path: String, port: u16) -> Result<()> {
         .route("/static/app.js", get(|| async { asset(JS, "text/javascript; charset=utf-8") }))
         .route("/static/atlas-nav.js", get(|| async { asset(NAV_JS, "text/javascript; charset=utf-8") }))
         .route("/favicon.svg", get(|| async { asset(FAVICON, "image/svg+xml") }))
+        .route("/og.png", get(og_site_handler))
+        .route("/og/{file}", get(og_article_handler))
         .route("/static/fonts/{name}", get(font_handler))
         .route("/static/katex/{*path}", get(katex_handler))
         .route("/llms.txt", get(|| async { asset(crate::LLMS_TXT, "text/plain; charset=utf-8") }))
@@ -323,7 +325,51 @@ fn fmt_count(n: u64) -> String {
 
 /// The page shell. The header is the same on every page: wordmark, search, agents, source, random, theme.
 /// `home` puts the cursor in the search box.
+/// What a shared link shows: the preview's title, text and card image.
+struct Social<'a> {
+    title: &'a str,
+    desc: &'a str,
+    /// Path of the card image on this server.
+    image: String,
+    /// Path of the page itself, when it has one canonical address.
+    path: Option<String>,
+}
+
+const SITE_DESC: &str = "Everything worth knowing, at the level you need it. Search it, browse it on a map of every article, or hand it to an agent.";
+
+/// The `<meta>` tags for link previews (Open Graph, which X and the chat apps also read).
+fn social_tags(s: &Social) -> String {
+    let base = lore_query::cite::public_url();
+    let image = format!("{base}{}?v={}", s.image, ASSET_VERSION.as_str());
+    let url = s.path.as_ref().map(|p| format!("<meta property=\"og:url\" content=\"{}\">\n", esc(&format!("{base}{p}")))).unwrap_or_default();
+    format!(
+        r#"<meta name="description" content="{desc}">
+<meta property="og:site_name" content="lore">
+<meta property="og:type" content="{kind}">
+<meta property="og:title" content="{title}">
+<meta property="og:description" content="{desc}">
+{url}<meta property="og:image" content="{image}">
+<meta property="og:image:width" content="{w}">
+<meta property="og:image:height" content="{h}">
+<meta property="og:image:alt" content="{title}, on lore">
+<meta name="twitter:card" content="summary_large_image">"#,
+        desc = esc(s.desc),
+        title = esc(s.title),
+        kind = if s.path.as_deref().is_some_and(|p| p.starts_with("/article/")) { "article" } else { "website" },
+        image = esc(&image),
+        w = crate::og::W,
+        h = crate::og::H,
+    )
+}
+
 fn page(title: &str, total: u64, q: &str, home: bool, main: &str) -> Html<String> {
+    let name = if home { "lore: everything worth knowing" } else { title.split(" — ").next().unwrap_or(title) };
+    let social = Social { title: name, desc: SITE_DESC, image: "/og.png".into(), path: home.then(|| "/".to_string()) };
+    page_with(title, total, q, home, main, &social)
+}
+
+fn page_with(title: &str, total: u64, q: &str, home: bool, main: &str, social: &Social) -> Html<String> {
+    let social = social_tags(social);
     let title = esc(title);
     let q = esc(q);
     let placeholder = format!("Search {} articles", fmt_count(total));
@@ -339,6 +385,7 @@ fn page(title: &str, total: u64, q: &str, home: bool, main: &str) -> Html<String
 <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
 <meta name="theme-color" content="#0b0907" media="(prefers-color-scheme: dark)">
 <title>{title}</title>
+{social}
 <script>try{{var t=localStorage.getItem("theme");if(t)document.documentElement.dataset.theme=t}}catch(e){{}}</script>
 <link rel="icon" href="/favicon.svg" type="image/svg+xml">
 <link rel="preload" href="/static/fonts/plex-sans-600.woff2" as="font" type="font/woff2" crossorigin>
@@ -1419,7 +1466,14 @@ fn render_article(v: &ArticleView, total: u64, map: &str, x: &Extras) -> Html<St
         norail = if side.is_empty() { " no-rail" } else { "" },
         title = esc(&v.display_title),
     );
-    page(&format!("{} — lore", v.display_title), total, "", false, &main)
+    let desc = crate::home::lead(&a.body, 200);
+    let social = Social {
+        title: &v.display_title,
+        desc: if desc.is_empty() { SITE_DESC } else { &desc },
+        image: format!("/og/{}.png", v.base),
+        path: Some(format!("/article/{}", v.base)),
+    };
+    page_with(&format!("{} — lore", v.display_title), total, "", false, &main, &social)
 }
 
 /// Percent-encode a query-string value (spaces as `+`).
@@ -2204,6 +2258,42 @@ async fn search_json_handler(
     }
 }
 
+fn png(bytes: Vec<u8>) -> Response {
+    ([(header::CONTENT_TYPE, "image/png"), (header::CACHE_CONTROL, "public, max-age=86400")], bytes).into_response()
+}
+
+/// The site's own preview card.
+async fn og_site_handler(State(state): State<Arc<AppState>>) -> Response {
+    let count = fmt_count(state.total);
+    match tokio::task::spawn_blocking(move || crate::og::site(&lore_query::cite::public_url(), &count)).await {
+        Ok(Ok(card)) => png(card),
+        _ => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+/// An article's preview card, `/og/<slug>.png`: its title, source and license.
+async fn og_article_handler(State(state): State<Arc<AppState>>, Path(file): Path<String>) -> Response {
+    let Some(slug) = file.strip_suffix(".png").map(str::to_string) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let count = fmt_count(state.total);
+    let card = blocking(&state, move |s| {
+        let Some(v) = s.get_article(&slug, None)? else { return Ok(None) };
+        let base = lore_query::cite::public_url();
+        let source = source_str(&v.article.source);
+        let card = crate::og::article(&base, clean_title(&v.display_title), &source, lore_core::default_license(&source))
+            // a title in a script the card's font lacks gets the site's card
+            .or_else(|_| crate::og::site(&base, &count))?;
+        Ok(Some(card))
+    })
+    .await;
+    match card {
+        Ok(Some(card)) => png(card),
+        Ok(None) => StatusCode::NOT_FOUND.into_response(),
+        Err(e) => err500(e),
+    }
+}
+
 async fn article_handler(
     State(state): State<Arc<AppState>>,
     Path(slug): Path<String>,
@@ -2417,6 +2507,17 @@ mod tests {
         h.insert(header::COOKIE, "lvl=nonsense".parse().unwrap());
         assert_eq!(preferred_level(&h), None);
         assert_eq!(preferred_level(&HeaderMap::new()), None);
+    }
+
+    #[test]
+    fn pages_carry_preview_tags() {
+        let Html(p) = page("Oak — lore", 10, "", false, "<main></main>");
+        assert!(p.contains(r#"<meta property="og:title" content="Oak">"#));
+        assert!(p.contains("/og.png?v=") && p.contains(r#"content="summary_large_image""#));
+        let s = Social { title: "A & B", desc: "x \"y\"", image: "/og/a-b.png".into(), path: Some("/article/a-b".into()) };
+        let t = social_tags(&s);
+        assert!(t.contains(r#"og:title" content="A &amp; B""#) && t.contains("/og/a-b.png?v="));
+        assert!(t.contains(r#"og:type" content="article""#) && t.contains("/article/a-b\">"));
     }
 
     #[test]

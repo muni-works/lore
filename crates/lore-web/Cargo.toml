@@ -20,3 +20,5 @@ rusqlite = { workspace = true }
 lore-query = { workspace = true }
 lore-mcp = { workspace = true }
 chrono = { workspace = true }
+resvg = { version = "0.45", default-features = false, features = ["text"] }
+ttf-parser = "0.25"
