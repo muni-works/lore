@@ -479,6 +479,11 @@ fn main() -> anyhow::Result<()> {
         _ => None,
     };
     let db = cli.db.clone().or(serve_db).unwrap_or_else(lore_core::paths::default_db);
+    // Article URLs default to localhost at LORE_PORT, so make `--port` count too.
+    // Set here, before any thread starts.
+    if let Command::Serve { port, .. } = &cli.command {
+        unsafe { std::env::set_var("LORE_PORT", port.to_string()) };
+    }
     // Daemonized commands start telemetry after the fork (in `run_daemon`): exporter threads
     // started here wouldn't survive into the child.
     let daemon = matches!(

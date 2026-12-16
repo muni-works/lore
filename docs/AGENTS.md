@@ -107,7 +107,7 @@ npx @modelcontextprotocol/inspector --cli http://localhost:3000/mcp --transport 
 
 | var | effect |
 |---|---|
-| `LORE_PUBLIC_URL` | base of the canonical article URLs in results. Set it to your own server: the default is the maintainer's instance, `https://wiki.pedersen.garden`. |
+| `LORE_PUBLIC_URL` | base of the canonical article URLs in results. Defaults to `http://localhost:<port>`, so set it when anyone reaches the server by another name. |
 | `LORE_VEC_DIR`, `LORE_EMBED_URL`, `LORE_EMBED_KEY` | semantic search: the vector index and an OpenAI-compatible embeddings endpoint for queries. Without them, search is keyword-only. |
 | `LORE_MCP_ALLOWED_HOSTS` | extra `Host` values `/mcp` accepts, comma-separated (`lore.lan,lore.lan:3000`); loopback and the `LORE_PUBLIC_URL` host are always allowed; `*` disables the check. Without it, remote clients get 403 (DNS-rebinding guard). |
 | `RUST_LOG` | log level; `lore mcp` logs to stderr only |

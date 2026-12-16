@@ -74,7 +74,7 @@ Every article passes through cognitive stages inspired by how brains consolidate
 | **[`lore-filter`](../crates/lore-filter)** | Quality scoring, domain classification, entity extraction, semantic dedup |
 | **[`lore-synth`](../crates/lore-synth)** | Claude API client, compressed/dreamed/leveled synthesis |
 | **[`lore-query`](../crates/lore-query)** | Shared read side: hybrid search (FTS5 + vectors, RRF), articles at a reading level, related, random |
-| **[`lore-web`](../crates/lore-web)** | Axum reader (wiki.pedersen.garden) + static site generator, rendering over `lore-query` |
+| **[`lore-web`](../crates/lore-web)** | Axum reader + static site generator, rendering over `lore-query` |
 | **[`lore-mcp`](../crates/lore-mcp)** | MCP server for local agents: `search`, `get_article`, `related`, `random` |
 | **[`lore-cli`](../crates/lore-cli)** | Everything wired up: `collect`, `embed`, `filter`, `link`, `synth`, `export`, `serve`, `publish`, `stats` |
 
@@ -152,7 +152,7 @@ lore stats
 | `related` | `slug` | linked articles, topped up with semantic neighbours |
 | `random` | `max_chars?` (1500) | a random article |
 
-Every result carries a `https://wiki.pedersen.garden/article/<slug>` URL to cite.
+Every result carries a `<LORE_PUBLIC_URL>/article/<slug>` URL to cite.
 
 It reads the same env as the reader: `LORE_DB` (or `--db`), and optionally
 `LORE_VEC_DIR`, `LORE_EMBED_URL`, `LORE_EMBED_KEY` for semantic search

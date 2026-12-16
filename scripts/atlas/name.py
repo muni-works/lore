@@ -14,7 +14,7 @@ so a rerun costs nothing. Positions, counts and region order are untouched; only
 the name strings in atlas.json change. With --out, the binary files are copied
 there and the renamed atlas.json written beside them.
 
-Endpoint: --llm (default $LORE_LLM_URL or http://192.168.2.12:8091), key read
+Endpoint: --llm (default $LORE_LLM_URL or http://127.0.0.1:8091), key read
 from --key-file (default ~/.config/broca/llm.key).
 """
 import argparse, collections, hashlib, json, os, re, shutil, sqlite3, sys, time, urllib.request
@@ -24,7 +24,7 @@ from scipy.spatial import cKDTree
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--atlas", required=True); ap.add_argument("--db", required=True); ap.add_argument("--out")
-ap.add_argument("--llm", default=os.environ.get("LORE_LLM_URL", "http://192.168.2.12:8091"))
+ap.add_argument("--llm", default=os.environ.get("LORE_LLM_URL", "http://127.0.0.1:8091"))
 ap.add_argument("--key-file", default=os.path.expanduser("~/.config/broca/llm.key"))
 ap.add_argument("--sample", type=int, default=400000, help="articles used to find cluster members")
 ap.add_argument("--near", type=int, default=16, help="titles nearest the centre shown per cluster")

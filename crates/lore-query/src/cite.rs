@@ -240,14 +240,18 @@ pub fn rank_passages(body: &str, sections: &[Section], query: &str, n: usize) ->
 // Lore: cited article views
 // ------------------------------------------------------------------
 
-/// Base URL for canonical links: `LORE_PUBLIC_URL`, else wiki.pedersen.garden.
+/// Base URL for canonical links: `LORE_PUBLIC_URL`, else this machine at
+/// `LORE_PORT` (3000 if unset), which is where `lore serve` listens.
 pub fn public_url() -> String {
-    std::env::var("LORE_PUBLIC_URL")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "https://wiki.pedersen.garden".into())
-        .trim_end_matches('/')
-        .to_string()
+    let var = |k: &str| std::env::var(k).ok().filter(|s| !s.trim().is_empty());
+    public_url_from(var("LORE_PUBLIC_URL"), var("LORE_PORT"))
+}
+
+fn public_url_from(public: Option<String>, port: Option<String>) -> String {
+    match public {
+        Some(url) => url.trim().trim_end_matches('/').to_string(),
+        None => format!("http://localhost:{}", port.as_deref().map_or("3000", str::trim)),
+    }
 }
 
 pub fn article_url(slug: &str) -> String {
@@ -452,6 +456,13 @@ impl Lore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn public_url_defaults_to_this_machine() {
+        assert_eq!(public_url_from(None, None), "http://localhost:3000");
+        assert_eq!(public_url_from(None, Some("8080".into())), "http://localhost:8080");
+        assert_eq!(public_url_from(Some("https://lore.example/".into()), Some("8080".into())), "https://lore.example");
+    }
 
     fn every_passage_slices(body: &str, secs: &[Section]) {
         for s in secs {
