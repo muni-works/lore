@@ -1,0 +1,47 @@
+<main class="page"><div class="col">
+<p class="meta">For agents</p>
+<h1 class="display">Point your agent at it.</h1>
+<article class="prose open">
+<p>An agent can search lore, read articles and quote passages. Every passage has a stable id and character offsets, and every article comes with its source, license and canonical URL. There is no key and no account.</p>
+<h2>Connect over MCP</h2>
+<p>This server serves MCP over streamable HTTP at <code>{base}/mcp</code>. In Claude Code:</p>
+<pre><code>claude mcp add --transport http lore {base}/mcp</code></pre>
+<p>Or in <code>.mcp.json</code> at a project root:</p>
+<pre><code>{
+  "mcpServers": {
+    "lore": { "type": "http", "url": "{base}/mcp" }
+  }
+}</code></pre>
+<p>In a client with a connectors screen, add a custom connector with that URL. If you run lore yourself, the same tools are on stdio:</p>
+<pre><code>lore --db path/to/lore.db mcp</code></pre>
+<h2>Tools</h2>
+<table>
+<thead><tr><th>Tool</th><th>What it returns</th></tr></thead>
+<tbody>
+<tr><td><code>search</code></td><td>The best articles for a query. With <code>passages=true</code>, the best passages with their ids.</td></tr>
+<tr><td><code>get_article</code></td><td>An article's text, tagged with passage ids like <code>[history.p2]</code>. One section at a time, at the reading level you ask for.</td></tr>
+<tr><td><code>facts</code></td><td>Wikidata properties for an article.</td></tr>
+<tr><td><code>related</code></td><td>Articles it links to and articles near it in meaning.</td></tr>
+<tr><td><code>random</code></td><td>A random article.</td></tr>
+<tr><td><code>sources</code></td><td>What is installed here, with counts and licenses.</td></tr>
+</tbody>
+</table>
+<p>{search_note}</p>
+<h2>JSON API</h2>
+<p>The same data over plain HTTP, for anything that does not speak MCP:</p>
+<ul>
+<li><a href="/api/search?q=oak"><code>/api/search?q=oak</code></a> returns hits with a snippet.</li>
+<li><a href="/api/passages?q=oak"><code>/api/passages?q=oak</code></a> returns the best passages, each with its id, offsets, license and URL.</li>
+<li><a href="/api/article/oak"><code>/api/article/{slug}</code></a> returns the article, its sections and passage ids. Add <code>?section=</code> to fetch one part.</li>
+<li><code>/api/article/{slug}/facts</code> returns Wikidata facts, on servers that have the Wikidata pack.</li>
+<li><a href="/api/sources"><code>/api/sources</code></a> returns the installed sources.</li>
+</ul>
+<h2>Citing</h2>
+<ul>
+<li>Cite the article's <code>url</code>, or <code>source_url</code> for the original page, and follow its <code>license</code>. Wikipedia text is CC BY-SA 4.0, so credit it and share alike.</li>
+<li>Offsets count Unicode characters in the article body and are valid for that article's <code>rev</code>. If <code>rev</code> changes, fetch again.</li>
+<li>A model writes the reading-level rewrites. Read at any level, but cite the original for facts.</li>
+</ul>
+<p>The full reference is in <a href="/llms.txt">llms.txt</a>. The code and data are <a href="/open-source">open source</a>.</p>
+</article>
+</div></main>

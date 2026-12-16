@@ -1459,7 +1459,16 @@
   // and credit. Esc closes, arrows step, swipe on touch. While open, the page's own
   // keys are held back.
   (() => {
-    const imgs = () => $$(".article img.lb");
+    const imgs = () => $$(".article img.lb").filter((i) => !i.closest(".nsfw"));
+    // a veiled image: the first click (or Enter) shows it, the next opens it
+    const unveil = (e) => {
+      const f = e.target.closest?.("figure.nsfw");
+      if (!f || e.target.closest("a") || (e.type === "keydown" && e.key !== "Enter" && e.key !== " ")) return;
+      e.preventDefault(); e.stopPropagation();
+      f.classList.remove("nsfw"); f.removeAttribute("tabindex"); f.removeAttribute("role"); f.removeAttribute("aria-label");
+    };
+    document.addEventListener("click", unveil, true);
+    document.addEventListener("keydown", unveil, true);
     if (!$(".article img.lb")) return;
     let box = null, at = 0, x0 = null;
     const close = () => { if (box) { box.hidden = true; document.documentElement.classList.remove("lb-open"); } };

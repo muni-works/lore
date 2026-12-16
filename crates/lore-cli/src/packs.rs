@@ -16,7 +16,7 @@ pub const FORMAT: u32 = 1;
 
 /// Placeholder packs URL until there is a real public host; override with
 /// `--from` or `LORE_PACKS_URL`.
-pub const DEFAULT_PACKS_URL: &str = "https://huggingface.co/datasets/lore-packs/packs/resolve/main";
+pub const DEFAULT_PACKS_URL: &str = "https://huggingface.co/datasets/municipal-robotics/lore/resolve/main";
 
 /// Part name → the only paths it may contain (docs/PACKS.md, "Parts and their files").
 pub const PARTS: &[(&str, &[&str])] = &[
