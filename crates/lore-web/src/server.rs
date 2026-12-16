@@ -190,6 +190,7 @@ pub async fn serve(db_path: String, port: u16) -> Result<()> {
         .route("/search", get(search_page_handler))
         .route("/article/{slug}", get(article_handler))
         .route("/random", get(random_handler))
+        .route("/open-source", get(open_source_handler))
         .route("/api/suggest", get(suggest_handler))
         .route("/api/article/{slug}", get(article_json_handler))
         .route("/api/article/{slug}/facts", get(facts_json_handler))
@@ -1115,10 +1116,38 @@ fn render_facts(f: &lore_query::facts::Facts) -> String {
     )
 }
 
-fn lead_image(name: &str, caption: &str) -> String {
+/// Words that put an image behind a warning. Matched as whole words (a trailing
+/// `s` ignored) against file names, captions, article titles and categories.
+/// A wrong match costs one click, so the list leans wide.
+const SENSITIVE: &[&str] = &[
+    "nude", "nudity", "naked", "nudism", "nudist", "naturism", "topless", "penis", "phallus", "foreskin",
+    "circumcision", "scrotum", "testicle", "vagina", "vulva", "labia", "clitoris", "genital", "genitalia",
+    "pubic", "anus", "buttock", "breast", "nipple", "erection", "ejaculation", "semen", "masturbation",
+    "intercourse", "sexual", "orgasm", "fellatio", "cunnilingus", "porn", "pornography", "pornographic",
+    "erotic", "erotica", "hentai", "fetish", "fetishism", "bdsm", "bondage", "striptease", "stripper",
+    "prostitution", "corpse", "cadaver", "autopsy", "gore", "decapitation", "beheading", "mutilation",
+    "dismemberment", "lynching",
+];
+
+/// Whether any of `texts` names something to hide behind the sensitive-image warning.
+fn sensitive<'a>(texts: impl IntoIterator<Item = &'a str>) -> bool {
+    texts.into_iter().any(|t| {
+        t.to_lowercase()
+            .split(|c: char| !c.is_alphanumeric())
+            .any(|w| SENSITIVE.contains(&w) || w.strip_suffix('s').is_some_and(|w| SENSITIVE.contains(&w)))
+    })
+}
+
+/// The class and attributes that blur a figure until it is clicked (style.css, app.js).
+fn veil(hide: bool) -> &'static str {
+    if hide { r#" nsfw" tabindex="0" role="button" aria-label="Sensitive image. Show"# } else { "" }
+}
+
+fn lead_image(name: &str, caption: &str, hide: bool) -> String {
     let file = file_path_encode(name);
+    let veil = veil(hide || sensitive([name, caption]));
     format!(
-        r#"<figure class="lead-img"><img class="lb" src="{a}" srcset="{b} 2x" alt="{cap}" width="330" loading="lazy" decoding="async" referrerpolicy="no-referrer" data-full="{full}" data-caption="{cap}" data-credit="{credit}" onerror="this.closest('figure').remove()"><figcaption>{capline}<a href="{credit}" target="_blank" rel="noopener noreferrer">Wikimedia ↗</a></figcaption></figure>"#,
+        r#"<figure class="lead-img{veil}"><img class="lb" src="{a}" srcset="{b} 2x" alt="{cap}" width="330" loading="lazy" decoding="async" referrerpolicy="no-referrer" data-full="{full}" data-caption="{cap}" data-credit="{credit}" onerror="this.closest('figure').remove()"><figcaption>{capline}<a href="{credit}" target="_blank" rel="noopener noreferrer">Wikimedia ↗</a></figcaption></figure>"#,
         capline = if caption.is_empty() { String::new() } else { format!("<span class=\"fig-cap\">{}</span> ", esc(caption)) },
         a = esc(&wm_thumb(name, 330)),
         b = esc(&wm_thumb(name, 660)),
@@ -1140,8 +1169,9 @@ const INLINE_PER_SECTION: usize = 4;
 
 /// One article image: an inline figure (`gallery` false) or a gallery tile. The
 /// image opens the lightbox (app.js) at 1280px; the credit links the File: page.
-fn image_figure(img: &ArticleImage, gallery: bool) -> String {
+fn image_figure(img: &ArticleImage, gallery: bool, hide: bool) -> String {
     let file = file_path_encode(&img.file);
+    let veil = veil(hide || sensitive([img.file.as_str(), img.caption.as_str()]));
     let credit = format!("https://en.wikipedia.org/wiki/File:{file}");
     let (w, class) = if gallery { (240, "gal-item") } else { (300, "fig") };
     let cap = esc(&img.caption);
@@ -1151,7 +1181,7 @@ fn image_figure(img: &ArticleImage, gallery: bool) -> String {
         format!("<span class=\"fig-cap\">{cap}</span> ")
     };
     format!(
-        r#"<figure class="{class}"><img class="lb" src="{a}" srcset="{a} 1x, {b} 2x" alt="{cap}" width="{w}" loading="lazy" decoding="async" referrerpolicy="no-referrer" data-full="{full}" data-caption="{cap}" data-credit="{credit}" onerror="this.closest('figure').remove()"><figcaption>{capline}<a class="credit" href="{credit}" target="_blank" rel="noopener noreferrer" title="{t}">Wikimedia ↗</a></figcaption></figure>"#,
+        r#"<figure class="{class}{veil}"><img class="lb" src="{a}" srcset="{a} 1x, {b} 2x" alt="{cap}" width="{w}" loading="lazy" decoding="async" referrerpolicy="no-referrer" data-full="{full}" data-caption="{cap}" data-credit="{credit}" onerror="this.closest('figure').remove()"><figcaption>{capline}<a class="credit" href="{credit}" target="_blank" rel="noopener noreferrer" title="{t}">Wikimedia ↗</a></figcaption></figure>"#,
         a = esc(&wm_thumb(&img.file, w)),
         b = esc(&wm_thumb(&img.file, w * 2)),
         full = esc(&wm_thumb(&img.file, 1280)),
@@ -1160,11 +1190,11 @@ fn image_figure(img: &ArticleImage, gallery: bool) -> String {
     )
 }
 
-fn render_gallery(imgs: &[&ArticleImage]) -> String {
+fn render_gallery(imgs: &[&ArticleImage], hide: bool) -> String {
     if imgs.is_empty() {
         return String::new();
     }
-    let items: String = imgs.iter().map(|i| image_figure(i, true)).collect();
+    let items: String = imgs.iter().map(|i| image_figure(i, true, hide)).collect();
     format!(r#"<section class="gallery"><h2 class="panel-h">Gallery · {}</h2><div class="gal-grid">{items}</div></section>"#, imgs.len())
 }
 
@@ -1293,6 +1323,8 @@ fn render_article(v: &ArticleView, total: u64, map: &str, x: &Extras) -> Html<St
     } else {
         a.body.clone()
     };
+    // an article about a sensitive subject veils all of its images
+    let hide = sensitive(x.categories.iter().map(String::as_str).chain([v.display_title.as_str()]));
     // the lead image sits at the top; everything else inline (original text) or in the gallery
     let lead_key = x.image.as_deref().map(file_key);
     let rest: Vec<&ArticleImage> = x.images.iter().filter(|i| Some(file_key(&i.file)) != lead_key).collect();
@@ -1310,7 +1342,7 @@ fn render_article(v: &ArticleView, total: u64, map: &str, x: &Extras) -> Html<St
     }
     let figs: Vec<Fig> = inline
         .iter()
-        .map(|i| Fig { section: i.section.clone(), para: i.para, html: image_figure(i, false) })
+        .map(|i| Fig { section: i.section.clone(), para: i.para, html: image_figure(i, false, hide) })
         .collect();
     let (body_html, toc, unplaced) = render_body_figs(&md, &x.links, &figs);
     // a section the text doesn't have: gallery, in page order
@@ -1318,7 +1350,7 @@ fn render_article(v: &ArticleView, total: u64, map: &str, x: &Extras) -> Html<St
     gal.extend(gallery);
     let ord = |i: &ArticleImage| x.images.iter().position(|j| std::ptr::eq(j, i)).unwrap_or(0);
     gal.sort_by_key(|i| ord(i));
-    let gallery_html = render_gallery(&gal);
+    let gallery_html = render_gallery(&gal, hide);
 
     let rail = if toc.len() >= 2 {
         let items: String = toc
@@ -1343,7 +1375,7 @@ fn render_article(v: &ArticleView, total: u64, map: &str, x: &Extras) -> Html<St
         .and_then(|k| x.images.iter().find(|i| file_key(&i.file) == *k))
         .map(|i| i.caption.as_str())
         .unwrap_or("");
-    let figure = x.image.as_deref().map(|f| lead_image(f, lead_cap)).unwrap_or_default();
+    let figure = x.image.as_deref().map(|f| lead_image(f, lead_cap, hide)).unwrap_or_default();
     let figure = format!("{figure}{}", x.facts.as_ref().map(render_facts).unwrap_or_default());
     let sources = render_sources(&x.refs);
 
@@ -1570,6 +1602,63 @@ async fn index_handler(State(state): State<Arc<AppState>>) -> Response {
     }
     match main {
         Ok(main) => page("lore", total, "", true, &main).into_response(),
+        Err(e) => err500(e),
+    }
+}
+
+/// Where the code and the packs live.
+const REPO_URL: &str = "https://github.com/muni-works/lore";
+const PACKS_URL: &str = "https://huggingface.co/datasets/municipal-robotics/lore";
+
+/// The `<main>` for `/open-source`: the code's license, how to run it, and what
+/// this server's data is licensed under (from the installed sources).
+fn render_open_source(sources: &[lore_query::cite::SourceInfo]) -> String {
+    let rows: String = sources
+        .iter()
+        .map(|s| {
+            let license = if s.license.is_empty() { "see the source" } else { s.license.as_str() };
+            format!(
+                "<tr><td>{}</td><td>{}</td><td>{}</td></tr>",
+                esc(&source_label(&s.source)),
+                fmt_count(s.articles),
+                esc(license)
+            )
+        })
+        .collect();
+    let data = if rows.is_empty() {
+        String::new()
+    } else {
+        format!("<table><thead><tr><th>Source</th><th>Articles</th><th>License</th></tr></thead><tbody>{rows}</tbody></table>")
+    };
+    format!(
+        r##"<main class="page"><div class="col">
+<p class="meta">Open source</p>
+<h1 class="display">Run it yourself.</h1>
+<article class="prose open">
+<p>lore is one small server plus downloadable data packs. The code is MIT licensed and the packs are open data, so you can run this whole site on your own machine, offline, and point your agents at it.</p>
+<h2>Code</h2>
+<p>The source is at <a href="{REPO_URL}">github.com/muni-works/lore</a>: a Rust workspace with the reader, the search engine, the atlas, the JSON API and the MCP server. MIT license, copyright Cam Pedersen. Issues and pull requests are welcome.</p>
+<pre><code>git clone {REPO_URL}.git &amp;&amp; cd lore
+cargo build --release -p lore-cli
+./target/release/lore pull wikipedia-simple
+./target/release/lore --foreground serve</code></pre>
+<p>That serves Simple English Wikipedia at <code>localhost:3000</code>: about 220,000 articles in a 500 MB download. There is a Dockerfile in the repository if you would rather build an image.</p>
+<h2>Data</h2>
+<p>A pack is a folder of read-only files (SQLite, vectors, the atlas) with a manifest that carries its license and attribution. Packs are published as a <a href="{PACKS_URL}">Hugging Face dataset</a>, and <code>lore pull</code> checks every file's sha256.</p>
+<p>The code and the data are licensed separately. Each article keeps its source's license and links back to where it came from. This server has:</p>
+{data}
+<p>Reading-level rewrites are machine-written from the original text and carry the original's license. Cite the original for facts.</p>
+<h2>For agents</h2>
+<p>Every lore server speaks MCP at <code>/mcp</code> and has a JSON API with stable passage ids, so an agent can quote exactly what it read. <a href="/llms.txt">llms.txt</a> has the details.</p>
+</article>
+</div></main>"##
+    )
+}
+
+async fn open_source_handler(State(state): State<Arc<AppState>>) -> Response {
+    let total = state.total;
+    match blocking(&state, |s| Ok(s.lore.sources()?)).await {
+        Ok(sources) => page("Open source · lore", total, "", false, &render_open_source(&sources)).into_response(),
         Err(e) => err500(e),
     }
 }
@@ -1902,7 +1991,8 @@ async fn link_peek_handler(State(state): State<Arc<AppState>>, Path(slug): Path<
         let Some((slug, title, source, body)) = row else { return Ok(None) };
         let base = s.levels.base(&slug).to_string();
         let (indeg, image) = if source == "wikipedia" {
-            let image = s.page_meta(&base)?.and_then(|m| m.image).map(|i| {
+            // no thumbnail when the article or its image is sensitive: a card has no room to warn
+            let image = s.page_meta(&base)?.and_then(|m| m.image).filter(|i| !sensitive([i.as_str(), title.as_str()])).map(|i| {
                 wm_thumb(i.trim_start_matches("File:").trim_start_matches("Image:").trim(), 320)
             });
             (s.indeg([base.as_str()]).get(&base).copied(), image)
@@ -2007,6 +2097,9 @@ async fn search_page_handler(
                     return None;
                 }
                 let img = s.page_meta(&h.slug).ok().flatten()?.image?;
+                if sensitive([img.as_str(), h.title.as_str()]) {
+                    return None;
+                }
                 Some(wm_thumb(img.trim_start_matches("File:").trim_start_matches("Image:").trim(), 112))
             })
             .collect();
@@ -2296,6 +2389,27 @@ mod tests {
         h.insert(header::COOKIE, "lvl=nonsense".parse().unwrap());
         assert_eq!(preferred_level(&h), None);
         assert_eq!(preferred_level(&HeaderMap::new()), None);
+    }
+
+    #[test]
+    fn open_source_page_lists_installed_sources() {
+        let src = [lore_query::cite::SourceInfo { source: "wikipedia".into(), articles: 222_195, license: "CC-BY-SA-4.0".into() }];
+        let m = render_open_source(&src);
+        assert!(m.contains("<td>Wikipedia</td><td>222.2k</td><td>CC-BY-SA-4.0</td>"), "{m}");
+        assert!(m.contains(REPO_URL) && m.contains(PACKS_URL));
+        assert!(!render_open_source(&[]).contains("<table>"));
+    }
+
+    #[test]
+    fn sensitive_images_are_veiled() {
+        assert!(sensitive(["Human penis"]) && sensitive(["File:Nude_study.jpg"]) && sensitive(["Breasts"]));
+        assert!(!sensitive(["Sussex", "Essex cathedral", "Analysis", "Scunthorpe"]));
+        let img = |file: &str, caption: &str| ArticleImage { file: file.into(), caption: caption.into(), section: String::new(), para: 0, kind: "thumb".into() };
+        assert!(image_figure(&img("Nude study.jpg", ""), false, false).contains(r#"<figure class="fig nsfw" tabindex="0""#));
+        assert!(image_figure(&img("Oak.jpg", "An oak"), true, false).contains(r#"<figure class="gal-item"><img"#));
+        assert!(image_figure(&img("Oak.jpg", "An oak"), true, true).contains(r#"class="gal-item nsfw""#));
+        assert!(lead_image("Oak.jpg", "", true).contains(r#"class="lead-img nsfw""#));
+        assert!(!lead_image("Oak.jpg", "", false).contains("nsfw"));
     }
 
     #[test]

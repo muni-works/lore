@@ -159,6 +159,8 @@ h1, h2, h3, h4 { font-family: var(--sans); font-weight: 600; letter-spacing: -0.
 .daily-lead { font: 17px/1.7 var(--serif); color: var(--mu); margin: 0 0 10px; }
 .daily-levels { font-size: 13px; color: var(--mu); margin: 0; }
 .home .chips { margin-top: 44px; }
+.home-open { margin-top: 18px; }
+.open { margin-top: 28px; }
 
 /* article: the column holds the reading measure plus a right margin for the lead card and
    figures, so text runs at full measure beside them on wide screens and wraps round them on
@@ -256,6 +258,11 @@ a.chip:hover { color: var(--fg); border-color: var(--bd); }
 .prose .fig { float: right; clear: right; width: 264px; margin: 4px 0 18px 32px; }
 .prose .fig img, .gal-item img { display: block; width: 100%; height: auto; background: var(--sf); border: 1px solid var(--bm); cursor: zoom-in; }
 .prose .fig img { max-height: 460px; object-fit: contain; }
+/* a sensitive image stays blurred until clicked; without scripts it stays blurred */
+figure.nsfw { position: relative; cursor: pointer; }
+figure.nsfw img { filter: blur(22px) saturate(.6); clip-path: inset(0); min-height: 120px; cursor: pointer; }
+figure.nsfw::before { content: "Sensitive image\A Show"; white-space: pre; position: absolute; z-index: 1; top: 42px; left: 0; right: 0; text-align: center; font: 600 12.5px/1.6 var(--sans); color: #fff; text-shadow: 0 1px 5px #000, 0 0 2px #000; pointer-events: none; }
+figure.nsfw:focus-visible { outline: 2px solid var(--fg); outline-offset: 2px; }
 .fig figcaption, .gal-item figcaption { font: 13px/1.45 var(--sans); color: var(--mu); margin-top: 7px; text-wrap: pretty; }
 .fig .credit, .gal-item .credit { font: 10.5px var(--mono); color: var(--mu); opacity: .8; white-space: nowrap; }
 .fig .credit:hover, .gal-item .credit:hover { color: var(--fg); opacity: 1; }

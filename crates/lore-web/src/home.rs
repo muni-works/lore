@@ -264,7 +264,7 @@ pub fn render_atlas_main(view: &AtlasView, total: u64) -> String {
 <section class="atlas" id="atlas" data-built="{built}"{marker}>
 <canvas id="atlas-canvas" role="img" aria-label="Map of {placed} articles, placed by meaning"></canvas>
 </section>
-<p class="atlas-foot">{today_html}<span>{placed} of {total} articles mapped</span></p>
+<p class="atlas-foot">{today_html}<span>{placed} of {total} articles mapped <a href="/open-source">open source</a></span></p>
 </main>"#,
         built = view.built_at,
         placed = fmt_count(view.placed as u64),
@@ -355,6 +355,7 @@ pub fn render_main(db: &lore_db::LoreDb, idx: &HomeIndex, total: u64) -> Result<
 {demo_html}
 {daily_html}
 <p class="chips"><span class="chip">{total} articles</span><span class="chip">{compressed} distilled</span><span class="chip">{leveled} leveled</span></p>
+<p class="meta home-open"><a class="ulink" href="/open-source">Open source</a>: run it yourself.</p>
 <script type="application/json" id="demo-data">{demo_json}</script>
 </div></main>"#,
         total = fmt_count(total),
