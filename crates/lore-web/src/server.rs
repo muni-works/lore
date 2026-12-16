@@ -191,6 +191,7 @@ pub async fn serve(db_path: String, port: u16) -> Result<()> {
         .route("/article/{slug}", get(article_handler))
         .route("/random", get(random_handler))
         .route("/open-source", get(open_source_handler))
+        .route("/agents", get(agents_handler))
         .route("/api/suggest", get(suggest_handler))
         .route("/api/article/{slug}", get(article_json_handler))
         .route("/api/article/{slug}/facts", get(facts_json_handler))
@@ -320,7 +321,7 @@ fn fmt_count(n: u64) -> String {
     }
 }
 
-/// The page shell. The header is the same on every page: wordmark, search, source, random, theme.
+/// The page shell. The header is the same on every page: wordmark, search, agents, source, random, theme.
 /// `home` puts the cursor in the search box.
 fn page(title: &str, total: u64, q: &str, home: bool, main: &str) -> Html<String> {
     let title = esc(title);
@@ -351,6 +352,7 @@ fn page(title: &str, total: u64, q: &str, home: bool, main: &str) -> Html<String
 <a class="wm" href="/" aria-label="lore, home"><span class="gl" aria-hidden="true"><b></b><b></b><b></b></span><span>lore<i>.</i></span></a>
 <form class="search" action="/search" role="search"><span class="slash" aria-hidden="true">/</span><input id="q" name="q" value="{q}" placeholder="{placeholder}" aria-label="Search" autocomplete="off" spellcheck="false"{autofocus}><ol class="suggest" id="suggest" hidden></ol></form>
 <span class="spacer"></span>
+<a class="btn wide" href="/agents">agents</a>
 <a class="btn" href="/open-source" aria-label="Open source"><span class="lbl">source&nbsp;</span>&lt;/&gt;</a>
 <a class="btn" href="/random"><span class="lbl">random&nbsp;</span>→</a>
 <button class="btn" id="theme" type="button" aria-label="Switch between light and dark">◐</button>
@@ -1638,22 +1640,40 @@ fn render_open_source(sources: &[lore_query::cite::SourceInfo]) -> String {
 <article class="prose open">
 <p>lore is one small server plus downloadable data packs. The code is MIT licensed and the packs are open data, so you can run this whole site on your own machine, offline, and point your agents at it.</p>
 <h2>Code</h2>
-<p>The source is at <a href="{REPO_URL}">github.com/muni-works/lore</a>: a Rust workspace with the reader, the search engine, the atlas, the JSON API and the MCP server. MIT license, copyright Cam Pedersen. Issues and pull requests are welcome.</p>
+<p>The source is at <a href="{REPO_URL}">github.com/muni-works/lore</a>. It is a Rust workspace with the reader, the search engine, the atlas, the JSON API and the MCP server. The license is MIT, copyright Cam Pedersen. Issues and pull requests are welcome.</p>
 <pre><code>git clone {REPO_URL}.git &amp;&amp; cd lore
 cargo build --release -p lore-cli
 ./target/release/lore pull wikipedia-simple
 ./target/release/lore --foreground serve</code></pre>
-<p>That serves Simple English Wikipedia at <code>localhost:3000</code>: about 220,000 articles in a 500 MB download. There is a Dockerfile in the repository if you would rather build an image.</p>
+<p>That serves Simple English Wikipedia at <code>localhost:3000</code>. It has about 220,000 articles and is a 500 MB download. The repository has a Dockerfile if you would rather build an image.</p>
 <h2>Data</h2>
-<p>A pack is a folder of read-only files (SQLite, vectors, the atlas) with a manifest that carries its license and attribution. Packs are published as a <a href="{PACKS_URL}">Hugging Face dataset</a>, and <code>lore pull</code> checks every file's sha256.</p>
+<p>A pack is a folder of read-only files (SQLite, vectors, the atlas) with a manifest that states its license and attribution. We publish packs as a <a href="{PACKS_URL}">Hugging Face dataset</a>, and <code>lore pull</code> checks every file's sha256.</p>
 <p>The code and the data are licensed separately. Each article keeps its source's license and links back to where it came from. This server has:</p>
 {data}
-<p>Reading-level rewrites are machine-written from the original text and carry the original's license. Cite the original for facts.</p>
+<p>A model writes the reading-level rewrites from the original text, and they keep the original's license. Cite the original for facts.</p>
 <h2>For agents</h2>
-<p>Every lore server speaks MCP at <code>/mcp</code> and has a JSON API with stable passage ids, so an agent can quote exactly what it read. <a href="/llms.txt">llms.txt</a> has the details.</p>
+<p>Every lore server speaks MCP at <code>/mcp</code> and has a JSON API with stable passage ids, so an agent can quote exactly what it read. The <a href="/agents">agents page</a> has the setup.</p>
 </article>
 </div></main>"##
     )
+}
+
+/// The `<main>` for `/agents`: how to connect over MCP, the tools, the JSON API and
+/// how to cite. `base` is this server's public origin, no trailing slash.
+const AGENTS_HTML: &str = include_str!("../assets/agents.html");
+
+fn render_agents(base: &str, semantic: bool) -> String {
+    let note = if semantic {
+        "Search on this server is by keyword and by meaning."
+    } else {
+        "Search on this server is by keyword."
+    };
+    AGENTS_HTML.replace("{base}", &esc(base.trim_end_matches('/'))).replace("{search_note}", note)
+}
+
+async fn agents_handler(State(state): State<Arc<AppState>>) -> Response {
+    let main = render_agents(&lore_query::cite::public_url(), state.lore.semantic_enabled());
+    page("For agents · lore", state.total, "", false, &main).into_response()
 }
 
 async fn open_source_handler(State(state): State<Arc<AppState>>) -> Response {
@@ -2411,6 +2431,15 @@ mod tests {
         assert!(image_figure(&img("Oak.jpg", "An oak"), true, true).contains(r#"class="gal-item nsfw""#));
         assert!(lead_image("Oak.jpg", "", true).contains(r#"class="lead-img nsfw""#));
         assert!(!lead_image("Oak.jpg", "", false).contains("nsfw"));
+    }
+
+    #[test]
+    fn agents_page_names_this_server() {
+        let m = render_agents("https://lore.example/", false);
+        assert!(m.contains("claude mcp add --transport http lore https://lore.example/mcp"), "{m}");
+        assert!(m.contains("by keyword.") && !m.contains("{base}") && !m.contains("{search_note}"));
+        assert!(m.contains("/api/article/{slug}"));
+        assert!(render_agents("http://x", true).contains("by meaning"));
     }
 
     #[test]

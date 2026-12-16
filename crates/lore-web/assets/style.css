@@ -160,6 +160,7 @@ h1, h2, h3, h4 { font-family: var(--sans); font-weight: 600; letter-spacing: -0.
 .daily-levels { font-size: 13px; color: var(--mu); margin: 0; }
 .home .chips { margin-top: 44px; }
 .open { margin-top: 28px; }
+@media (max-width: 600px) { .btn.wide { display: none; } }
 
 /* article: the column holds the reading measure plus a right margin for the lead card and
    figures, so text runs at full measure beside them on wide screens and wraps round them on
