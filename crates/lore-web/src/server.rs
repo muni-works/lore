@@ -1117,15 +1117,15 @@ fn render_facts(f: &lore_query::facts::Facts) -> String {
 }
 
 /// Words that put an image behind a warning. Matched as whole words (a trailing
-/// `s` ignored) against file names, captions, article titles and categories.
-/// A wrong match costs one click, so the list leans wide.
+/// `s` ignored) against file names, captions and article titles. Categories are
+/// left out: they veil portraits of people filed under "Deaths from breast cancer".
 const SENSITIVE: &[&str] = &[
-    "nude", "nudity", "naked", "nudism", "nudist", "naturism", "topless", "penis", "phallus", "foreskin",
+    "nude", "nudity", "nudism", "nudist", "naturism", "topless", "penis", "phallus", "foreskin",
     "circumcision", "scrotum", "testicle", "vagina", "vulva", "labia", "clitoris", "genital", "genitalia",
     "pubic", "anus", "buttock", "breast", "nipple", "erection", "ejaculation", "semen", "masturbation",
     "intercourse", "sexual", "orgasm", "fellatio", "cunnilingus", "porn", "pornography", "pornographic",
-    "erotic", "erotica", "hentai", "fetish", "fetishism", "bdsm", "bondage", "striptease", "stripper",
-    "prostitution", "corpse", "cadaver", "autopsy", "gore", "decapitation", "beheading", "mutilation",
+    "erotic", "erotica", "hentai", "fetish", "fetishism", "bdsm", "striptease",
+    "prostitution", "decapitation", "beheading", "mutilation",
     "dismemberment", "lynching",
 ];
 
@@ -1324,7 +1324,7 @@ fn render_article(v: &ArticleView, total: u64, map: &str, x: &Extras) -> Html<St
         a.body.clone()
     };
     // an article about a sensitive subject veils all of its images
-    let hide = sensitive(x.categories.iter().map(String::as_str).chain([v.display_title.as_str()]));
+    let hide = sensitive([v.display_title.as_str()]);
     // the lead image sits at the top; everything else inline (original text) or in the gallery
     let lead_key = x.image.as_deref().map(file_key);
     let rest: Vec<&ArticleImage> = x.images.iter().filter(|i| Some(file_key(&i.file)) != lead_key).collect();
@@ -2403,7 +2403,7 @@ mod tests {
     #[test]
     fn sensitive_images_are_veiled() {
         assert!(sensitive(["Human penis"]) && sensitive(["File:Nude_study.jpg"]) && sensitive(["Breasts"]));
-        assert!(!sensitive(["Sussex", "Essex cathedral", "Analysis", "Scunthorpe"]));
+        assert!(!sensitive(["Sussex", "Essex cathedral", "Analysis", "Scunthorpe", "Al Gore", "Naked mole rat"]));
         let img = |file: &str, caption: &str| ArticleImage { file: file.into(), caption: caption.into(), section: String::new(), para: 0, kind: "thumb".into() };
         assert!(image_figure(&img("Nude study.jpg", ""), false, false).contains(r#"<figure class="fig nsfw" tabindex="0""#));
         assert!(image_figure(&img("Oak.jpg", "An oak"), true, false).contains(r#"<figure class="gal-item"><img"#));
