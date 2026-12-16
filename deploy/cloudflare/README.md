@@ -15,6 +15,9 @@ a homelab.
   Object replaces one that is on an older image at its next request. Cached
   pages are keyed by the deploy's version, and browsers keep a page for five
   minutes.
+- **`/mcp` limits:** 60 requests a minute per address and 600 a minute in
+  all, answered with 429 beyond that. Cloudflare counts these per location and
+  approximately, so treat them as a brake, not a quota.
 - **Cost ceiling:** traffic goes to a fixed pool of instances (`POOL_SIZE`,
   1 by default), and an idle instance sleeps after 10 minutes.
 

@@ -26,6 +26,13 @@
 		"LoreDemo": { "type": "durable-object", "storage": "sqlite" }
 	},
 	"version_metadata": { "binding": "VERSION" },
+	// /mcp is never cached, so every call reaches the container. Two limits:
+	// one per caller, one for everyone together. Counts are per Cloudflare
+	// location and approximate.
+	"ratelimits": [
+		{ "name": "MCP_PER_CALLER", "namespace_id": "1001", "simple": { "limit": 60, "period": 60 } },
+		{ "name": "MCP_ALL", "namespace_id": "1002", "simple": { "limit": 600, "period": 60 } }
+	],
 	"vars": {
 		// The public address of the demo; lore uses it for canonical URLs and
 		// to accept /mcp requests for this host.

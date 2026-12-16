@@ -57,14 +57,12 @@ on disk.
 
 ### Docker
 
-There is no published image yet, so build it first.
+The image is built from `main` for amd64 and arm64.
 
 ```sh
-git clone https://github.com/muni-works/lore.git && cd lore
-docker build -t lore .
 mkdir lore-data
-docker run --rm -v $PWD/lore-data:/data lore pull wikipedia-simple
-docker run -d --name lore -p 8080:8080 -v $PWD/lore-data:/data lore
+docker run --rm -v $PWD/lore-data:/data ghcr.io/muni-works/lore pull wikipedia-simple
+docker run -d --name lore -p 8080:8080 -v $PWD/lore-data:/data ghcr.io/muni-works/lore
 ```
 
 Open <http://localhost:8080>. There is also a compose file:
