@@ -6,7 +6,7 @@ of read-only files (SQLite dbs, a vector store, atlas tiles) and a manifest,
 every installed pack together.
 
 ```sh
-lore pull wikipedia-simple     # ~1 GB, from $LORE_PACKS_URL
+lore pull wikipedia-simple     # 500 MB download, 1.4 GB installed
 lore serve                     # http://localhost:3000
 ```
 

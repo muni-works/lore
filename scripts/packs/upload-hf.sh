@@ -7,7 +7,8 @@
 #
 #   scripts/packs/upload-hf.sh <org>/<repo> <packs dir> [pack name ...]
 #
-# Uploads each <packs dir>/<name>/ to <name>/ in the repo, then index.json.
+# Uploads each <packs dir>/<name>/ to <name>/ in the repo, then index.json and
+# the dataset card (dataset-card.md, as README.md).
 # Large files go through Xet/LFS automatically; uploads resume when re-run.
 set -euo pipefail
 REPO=${1:?usage: upload-hf.sh <org>/<repo> <packs dir> [name ...]}
@@ -29,4 +30,10 @@ for n in "${NAMES[@]}"; do
   hf upload "$REPO" "$DIR/$n/pack.json" "$n/pack.json" --repo-type dataset --commit-message "$n $v"
 done
 [ -f "$DIR/index.json" ] && hf upload "$REPO" "$DIR/index.json" index.json --repo-type dataset --commit-message "index"
+# The dataset card lives beside this script, so it is reviewed with the code.
+CARD="$(dirname "$0")/dataset-card.md"
+[ -f "$CARD" ] && hf upload "$REPO" "$CARD" README.md --repo-type dataset --commit-message "card"
+# The card's picture.
+SHOT="$(dirname "$0")/../../docs/img/atlas.jpg"
+[ -f "$SHOT" ] && hf upload "$REPO" "$SHOT" atlas.jpg --repo-type dataset --commit-message "card image"
 echo "done: LORE_PACKS_URL=https://huggingface.co/datasets/$REPO/resolve/main"
