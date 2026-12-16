@@ -11,6 +11,10 @@ a homelab.
 - **Worker:** `src/index.ts` forwards requests to the container and caches
   every successful GET at the edge for a day. The pack is read-only, so a page
   is the same for everyone. `/random`, `/healthz` and `/mcp` are not cached.
+- **Deploys:** a deploy does not restart a running container, so the Durable
+  Object replaces one that is on an older image at its next request. Cached
+  pages are keyed by the deploy's version, and browsers keep a page for five
+  minutes.
 - **Cost ceiling:** traffic goes to a fixed pool of instances (`POOL_SIZE`,
   1 by default), and an idle instance sleeps after 10 minutes.
 
@@ -45,7 +49,8 @@ at the published rates, on top of the $5 Workers Paid plan.
 
 Run locally with `wrangler dev` (wrangler 4.173, Docker): pages, search, the
 atlas and `/mcp` answer through the Worker, and a repeat GET is an edge cache
-hit. It has not been deployed to Cloudflare.
+hit. The same setup runs the public demo at <https://lore.muni.works>, where a
+cold start takes about 9 seconds.
 
 ## Deploy
 
