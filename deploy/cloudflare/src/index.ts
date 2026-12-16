@@ -12,6 +12,9 @@ interface Env {
 	// Changes on every deploy. Used to replace a container left over from an
 	// older deploy and to keep one deploy's cached pages away from the next.
 	VERSION: WorkerVersionMetadata;
+	// Limits on /mcp, which is the one path that always reaches the container.
+	MCP_PER_CALLER: RateLimit;
+	MCP_ALL: RateLimit;
 }
 
 const PORT = 8080;
@@ -149,6 +152,23 @@ export default {
 		if (cacheable) {
 			const hit = await caches.default.match(cacheKey);
 			if (hit) return forBrowser(hit);
+		}
+
+		// /mcp is open to anyone and never cached. Callers have no identity but
+		// their address, so that is the per-caller key; the second limit caps
+		// what all of them together can ask of the one container.
+		if (url.pathname.startsWith("/mcp")) {
+			const caller = request.headers.get("cf-connecting-ip") ?? "unknown";
+			const [own, all] = await Promise.all([
+				env.MCP_PER_CALLER.limit({ key: caller }),
+				env.MCP_ALL.limit({ key: "all" }),
+			]);
+			if (!own.success || !all.success) {
+				return new Response("Too many requests to the demo's MCP endpoint. Run your own: https://github.com/muni-works/lore", {
+					status: 429,
+					headers: { "retry-after": "60" },
+				});
+			}
 		}
 
 		const name = `pool-${Math.floor(Math.random() * POOL_SIZE)}`;
