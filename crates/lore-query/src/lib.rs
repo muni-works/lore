@@ -288,6 +288,8 @@ pub struct Lore {
     /// Further read-only corpora searched beside this one: open textbooks
     /// (`lore textbooks-build`) and supplement packs, in attach order.
     supplements: Vec<Supplement>,
+    /// `license.spdx` of the pack this db came from (`pack.json` beside it), if any.
+    pack_license: Option<String>,
     /// Spelling corrections (`lore spell-build`), if present.
     speller: Option<spell::Speller>,
     /// Recent deep (fused) result lists, so later pages of a search are cheap.
@@ -426,6 +428,28 @@ pub fn supplement_dirs() -> Vec<PathBuf> {
 pub struct Supplement {
     db: Mutex<LoreDb>,
     vec: Option<Arc<VecIndex>>,
+    /// `license.spdx` of its pack (`pack.json` beside the db), if any.
+    pack_license: Option<String>,
+}
+
+/// `license.spdx` from the `pack.json` beside `db`, if there is one.
+pub fn pack_license(db: &Path) -> Option<String> {
+    let m: serde_json::Value = serde_json::from_slice(&std::fs::read(db.with_file_name("pack.json")).ok()?).ok()?;
+    m["license"]["spdx"].as_str().filter(|s| !s.is_empty()).map(str::to_string)
+}
+
+/// The license of `slug` in `db`: the row's own (or its parent's) override,
+/// else the pack's license, else the source default. None if `db` lacks it.
+fn license_in(db: &LoreDb, pack: Option<&str>, slug: &str) -> Result<Option<String>> {
+    let Some(effective) = db.license_of(slug)? else { return Ok(None) };
+    if let Some(pack) = pack {
+        let source: String = db.conn().query_row("SELECT source FROM articles WHERE slug = ?1", [slug], |r| r.get(0))?;
+        // lore-db folds "no override" into the source default; read that as no override
+        if effective == lore_core::default_license(&source) {
+            return Ok(Some(pack.to_string()));
+        }
+    }
+    Ok(Some(effective))
 }
 
 /// Supplement hits weigh a little under lore's own in the final fusion, so a
@@ -481,7 +505,7 @@ impl Lore {
         let pool = (0..POOL)
             .map(|_| LoreDb::open_readonly(path))
             .collect::<Result<Vec<_>>>()?;
-        let mut lore = Self::from_pool(pool, Semantic::from_env(path))?.with_links(&links_db_path(path)).with_rank(&rank_db_path(path))
+        let mut lore = Self::from_pool(pool, Semantic::from_env(path))?.with_pack_license(pack_license(Path::new(path))).with_links(&links_db_path(path)).with_rank(&rank_db_path(path))
             .with_aliases(&aliases_db_path(path))
             .with_images(&images_db_path(path))
             .with_spell(&spell_db_path(path))
@@ -527,6 +551,7 @@ impl Lore {
             rank_db: None,
             speller: None,
             supplements: Vec::new(),
+            pack_license: None,
         })
     }
 
@@ -576,7 +601,7 @@ impl Lore {
             Ok(d) => {
                 let vec = Semantic::load(vec);
                 tracing::info!(vectors = vec.as_ref().map(|v| v.len()).unwrap_or(0), "supplement db: {}", db.display());
-                self.supplements.push(Supplement { db: Mutex::new(d), vec });
+                self.supplements.push(Supplement { db: Mutex::new(d), vec, pack_license: pack_license(db) });
             }
             Err(e) => tracing::warn!("supplement db {} unusable: {e:#}", db.display()),
         }
@@ -611,6 +636,13 @@ impl Lore {
             .collect()
     }
 
+    /// Set the license of the pack the primary db came from (`Lore::open`
+    /// reads it from `pack.json` beside the db).
+    pub fn with_pack_license(mut self, spdx: Option<String>) -> Self {
+        self.pack_license = spdx;
+        self
+    }
+
     /// Run `f` on each supplement db in attach order until it returns `Some`.
     fn in_supplements<T>(&self, mut f: impl FnMut(&LoreDb) -> Result<Option<T>>) -> Result<Option<T>> {
         for sup in &self.supplements {
@@ -621,14 +653,21 @@ impl Lore {
         Ok(None)
     }
 
-    /// The license of the article `slug` as the db that holds it states it
-    /// (its row override, else its parent's, else its source's default):
-    /// lore.db first, then each supplement. None if no db has it.
+    /// The license of the article `slug`, from the db (pack) that holds it:
+    /// the row's override (or its parent's), else that pack's `license.spdx`,
+    /// else the source default. lore.db first, then each supplement. None if
+    /// no db has it.
     pub fn license_of(&self, slug: &str) -> Result<Option<String>> {
-        match self.with_db(|db| db.license_of(slug))? {
-            Some(l) => Ok(Some(l)),
-            None => self.in_supplements(|db| db.license_of(slug)),
+        if let Some(l) = self.with_db(|db| license_in(db, self.pack_license.as_deref(), slug))? {
+            return Ok(Some(l));
         }
+        for sup in &self.supplements {
+            let db = sup.db.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(l) = license_in(&db, sup.pack_license.as_deref(), slug)? {
+                return Ok(Some(l));
+            }
+        }
+        Ok(None)
     }
 
     /// Attach a `spell.db` (read-only). Missing → no spelling corrections.

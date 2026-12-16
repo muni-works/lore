@@ -77,7 +77,7 @@ current prod deploy (`--db data/lore.db`) is unaffected.
 | `version` | opaque string, compared for equality only. Convention: `<dump date>.<build n>`. |
 | `role` | `base` (has its own article space; one is primary) or `supplement` (searched beside the base, articles open as a fallback; e.g. textbooks). |
 | `source` | where the data came from; `dump_date` is ISO `YYYY-MM-DD`. |
-| `license` | SPDX id plus the attribution text the reader shows on every page from the pack. |
+| `license` | SPDX id, shown on every article from the pack unless the article row carries its own, plus the attribution text to give with the pack's content. |
 | `embedding` | model + dims + dtype of `vec/`. `null` when the pack has no vectors. Query-time embedding must use the same model. |
 | `parts` | which optional parts are included (table below). `core` is required. |
 | `files` | every file in the pack except `pack.json`: installed relative `path`, part, and the byte `size` and lowercase hex `sha256` **of what is downloaded**. |
@@ -170,10 +170,10 @@ installed files against `raw_sha256` (or `sha256` for raw entries).
   `LORE_TEXTBOOKS_DB` / `LORE_TEXTBOOKS_VEC` still attach one more supplement,
   first in line, with or without packs.
 
-An article's source and license line come from the db that holds it: the
-row's own license if set (a rewrite inherits its parent's), else the default
-for its `source`. The manifest's `license` describes the pack as a whole, for
-whoever downloads it.
+An article's source and license line come from the pack that holds it: the
+row's own license if set (a rewrite inherits its parent's), else that pack's
+`license.spdx`, else the default for the row's `source`. A db with no
+`pack.json` beside it (such as `--db data/lore.db`) skips the middle step.
 
 What does **not** compose yet: two base packs (e.g. `wikipedia-simple` +
 `wikipedia-en`) are not merged; rowids are per-db, so links, rank, the atlas and

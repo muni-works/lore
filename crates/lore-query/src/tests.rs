@@ -591,6 +591,14 @@ fn several_supplements_are_searched_and_open() {
         db.set_license("a000045", "CC0-1.0").unwrap();
         db.conn().execute_batch("PRAGMA journal_mode=DELETE;").unwrap();
     }
+    // a pack.json beside the nasa db whose license differs from the source default
+    let nasa_dir = dir.join("nasa-pack");
+    std::fs::create_dir_all(&nasa_dir).unwrap();
+    std::fs::rename(&nasa, nasa_dir.join("lore.db")).unwrap();
+    let nasa = nasa_dir.join("lore.db");
+    std::fs::write(nasa_dir.join("pack.json"), r#"{"license":{"spdx":"LicenseRef-test-pack"}}"#).unwrap();
+    assert_eq!(pack_license(&nasa).as_deref(), Some("LicenseRef-test-pack"));
+    assert_eq!(pack_license(&oeis), None);
     let lore = fixture()
         .with_supplement(&nasa, &dir.join("no-vec"))
         .with_supplement(&dir.join("missing.db"), &dir.join("no-vec"))
@@ -612,8 +620,9 @@ fn several_supplements_are_searched_and_open() {
     assert!(lore.article("nope").unwrap().is_none());
 
     assert_eq!(lore.license_of("entropy").unwrap().as_deref(), Some("CC-BY-SA-4.0"));
-    assert_eq!(lore.license_of("19800018197").unwrap().as_deref(), Some(lore_core::license::PUBLIC_DOMAIN));
-    assert_eq!(lore.license_of("a000045").unwrap().as_deref(), Some("CC0-1.0"), "not the OEIS default");
+    assert_eq!(lore.license_of("19800018197").unwrap().as_deref(), Some("LicenseRef-test-pack"), "the pack's license");
+    assert_eq!(lore.license_of("a000045").unwrap().as_deref(), Some("CC0-1.0"), "row override, not the OEIS default");
+    assert_eq!(lore.license_of("shared").unwrap().as_deref(), Some("LicenseRef-test-pack"), "the holder's pack");
     let c = lore.cited("a000045", None).unwrap().unwrap();
     assert_eq!((c.source.as_str(), c.license.as_str()), ("oeis", "CC0-1.0"));
 
