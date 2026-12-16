@@ -987,6 +987,8 @@ struct Extras {
     sections: Vec<(u8, String)>,
     /// Wikidata facts (wikidata.db), Wikipedia articles only.
     facts: Option<lore_query::facts::Facts>,
+    /// License as the db (pack) holding the article states it; empty = the source default.
+    license: String,
 }
 
 /// Outgoing links considered for Related and checked for existence.
@@ -996,7 +998,7 @@ const BACKLINK_SCAN: usize = 400;
 
 fn article_extras(s: &AppState, v: &ArticleView) -> Result<Extras> {
     let base = v.base.as_str();
-    let mut x = Extras::default();
+    let mut x = Extras { license: s.license_of(&v.article.slug)?.unwrap_or_default(), ..Extras::default() };
     let wiki = source_str(&v.article.source) == "wikipedia";
     let versions: std::collections::HashSet<&str> =
         v.levels.iter().map(|(_, sl)| sl.as_str()).chain([base, v.article.slug.as_str()]).collect();
@@ -1360,7 +1362,7 @@ fn render_article(v: &ArticleView, total: u64, map: &str, x: &Extras) -> Html<St
     } else {
         prov.push(esc(&source_label(&source).to_lowercase()));
     }
-    let license = lore_core::default_license(&source);
+    let license = if x.license.is_empty() { lore_core::default_license(&source) } else { x.license.as_str() };
     if !license.is_empty() {
         prov.push(esc(license));
     }
@@ -2281,7 +2283,8 @@ async fn og_article_handler(State(state): State<Arc<AppState>>, Path(file): Path
         let Some(v) = s.get_article(&slug, None)? else { return Ok(None) };
         let base = lore_query::cite::public_url();
         let source = source_str(&v.article.source);
-        let card = crate::og::article(&base, clean_title(&v.display_title), &source, lore_core::default_license(&source))
+        let license = s.license_of(&v.article.slug)?.unwrap_or_else(|| lore_core::default_license(&source).to_string());
+        let card = crate::og::article(&base, clean_title(&v.display_title), &source, &license)
             // a title in a script the card's font lacks gets the site's card
             .or_else(|_| crate::og::site(&base, &count))?;
         Ok(Some(card))

@@ -44,7 +44,7 @@ def text_words(row):
 
 taken = {l[0] for l in meta["labels"]}
 places = []
-for level, k in enumerate((int(x) for x in a.levels.split(",")), start=1):
+for level, k in enumerate((min(int(x), len(pick)) for x in a.levels.split(",")), start=1):  # a small pack has fewer points than clusters
     km = MiniBatchKMeans(n_clusters=k, n_init=3, random_state=level, batch_size=8192).fit(U[pick])
     per, glob = [], collections.Counter()
     for c in range(k):

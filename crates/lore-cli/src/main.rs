@@ -1,4 +1,5 @@
 mod export;
+mod extract;
 mod job;
 mod packs;
 mod telemetry;
@@ -130,7 +131,8 @@ enum Command {
     Serve {
         #[arg(long, env = "LORE_PORT", default_value = "3000")]
         port: u16,
-        /// Base pack to serve when several are installed (ignored with --db).
+        /// Pack to serve as the primary (default: the largest base pack, else
+        /// the largest pack); supplement packs are served beside it. Ignored with --db.
         #[arg(long)]
         pack: Option<String>,
         /// Data dir holding packs/ [default: $LORE_DATA_DIR, else data].

@@ -273,9 +273,70 @@ impl VecIndex {
     }
 }
 
+/// Copy some rows of the store at `src` into a new store at `dst`, byte for
+/// byte (no requantising), with each kept row's id rewritten. `remap` maps an
+/// old rowid to its new one, or to `None` to leave the row out; the new ids
+/// must come out ascending. `dst` must not hold a store yet. Returns how many
+/// rows were copied.
+pub fn copy_subset(src: &Path, dst: &Path, mut remap: impl FnMut(u32) -> Option<u32>) -> Result<u64> {
+    let idx = VecIndex::open(src)?;
+    let d = idx.meta.dims;
+    std::fs::create_dir_all(dst)?;
+    if dst.join("ids.u32").exists() {
+        bail!("{} already holds a vector store", dst.display());
+    }
+    std::fs::write(dst.join("meta.json"), serde_json::to_vec_pretty(&idx.meta)?)?;
+    let create = |n: &str| -> Result<BufWriter<File>> {
+        Ok(BufWriter::with_capacity(1 << 20, File::create(dst.join(n)).with_context(|| format!("create {n}"))?))
+    };
+    let (mut ids, mut bits, mut i8s, mut scales) = (create("ids.u32")?, create("bits.bin")?, create("i8.bin")?, create("scale.f32")?);
+    let (stride, mut n, mut last) = (d / 8, 0u64, None::<u32>);
+    for i in 0..idx.n {
+        let Some(new) = remap(idx.id(i)) else { continue };
+        if last.is_some_and(|l| new <= l) {
+            bail!("remapped ids must be ascending ({new} after {last:?})");
+        }
+        ids.write_all(&new.to_le_bytes())?;
+        bits.write_all(&idx.bits[i * stride..(i + 1) * stride])?;
+        i8s.write_all(&idx.i8s[i * d..(i + 1) * d])?;
+        scales.write_all(&idx.scales[i * 4..i * 4 + 4])?;
+        last = Some(new);
+        n += 1;
+    }
+    for mut w in [bits, i8s, scales, ids] {
+        w.flush()?;
+    }
+    Ok(n)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn copy_subset_keeps_bytes_and_remaps_ids() {
+        let base = std::env::temp_dir().join(format!("lore-vec-subset-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (src, dst) = (base.join("src"), base.join("dst"));
+        let meta = Meta { dims: 64, model: "t".into() };
+        let ids: Vec<u32> = (1..=100).collect();
+        let vecs: Vec<Vec<f32>> = ids.iter().map(|i| unit(*i as u64, 64)).collect();
+        VecWriter::open(&src, &meta).unwrap().append(&ids, &vecs).unwrap();
+        // keep the even rowids, renumbered 1, 2, 3...
+        let n = copy_subset(&src, &dst, |id| (id % 2 == 0).then_some(id / 2)).unwrap();
+        assert_eq!(n, 50);
+        let (a, b) = (VecIndex::open(&src).unwrap(), VecIndex::open(&dst).unwrap());
+        assert_eq!(b.len(), 50);
+        assert_eq!(b.meta, a.meta);
+        for new in 1..=50u32 {
+            let (i, j) = (a.position(new * 2).unwrap(), b.position(new).unwrap());
+            assert_eq!(a.vector(i), b.vector(j));
+            assert_eq!(a.bits[i * 8..(i + 1) * 8], b.bits[j * 8..(j + 1) * 8]);
+        }
+        assert!(copy_subset(&src, &dst, Some).is_err(), "refuses to overwrite a store");
+        assert!(copy_subset(&src, &base.join("bad"), |id| Some(1000 - id)).is_err(), "ids must ascend");
+        std::fs::remove_dir_all(&base).unwrap();
+    }
 
     fn unit(seed: u64, d: usize) -> Vec<f32> {
         let mut x = seed.wrapping_mul(0x9E3779B97F4A7C15) | 1;

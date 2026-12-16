@@ -2,23 +2,27 @@
 """Titles for the most linked-to points of each detail tile, for the map to write on the points
 themselves once it is zoomed far in.
 
-    python scripts/atlas/tilenames.py --atlas DIR --db data/lore.db --rank data/rank.db [--per 40]
+    python scripts/atlas/tilenames.py --atlas DIR --db data/lore.db [--rank data/rank.db] [--per 40]
 
-Ranks each tile's points by in-links (rank.db; ties and unlinked sources at random) and writes
+Ranks each tile's points by in-links (rank.db; ties, unlinked sources and a corpus without a
+rank.db at random) and writes
 DIR/tilenames.json: per tile, [[index in tile, title], ...], most linked first.
 """
 import argparse, json, os, re, sqlite3, sys, time
 import numpy as np
 ap = argparse.ArgumentParser()
-ap.add_argument("--atlas", required=True); ap.add_argument("--db", required=True); ap.add_argument("--rank", required=True)
+ap.add_argument("--atlas", required=True); ap.add_argument("--db", required=True); ap.add_argument("--rank")
 ap.add_argument("--per", type=int, default=40)
 a = ap.parse_args()
 t0 = time.time(); log = lambda *x: print(f"[{time.time()-t0:5.0f}s]", *x, file=sys.stderr, flush=True)
 tiles = json.load(open(os.path.join(a.atlas, "tiles.json")))
 raw = np.fromfile(os.path.join(a.atlas, "tiles.bin"), dtype=np.uint8)
 db = sqlite3.connect(f"file:{os.path.abspath(a.db)}?immutable=1", uri=True)
-rk = sqlite3.connect(f"file:{os.path.abspath(a.rank)}?immutable=1", uri=True)
-indeg = dict(rk.execute("select dst, n from indeg")); log("indeg", len(indeg))
+indeg = {}
+if a.rank:
+    rk = sqlite3.connect(f"file:{os.path.abspath(a.rank)}?immutable=1", uri=True)
+    indeg = dict(rk.execute("select dst, n from indeg"))
+log("indeg", len(indeg))
 # in-links per rowid, read once over the whole table (slug is not indexed by rowid elsewhere)
 ids_all = np.fromfile(os.path.join(a.atlas, "ids.u32"), dtype="<u4"); lo, hi = int(ids_all[0]), int(ids_all[-1])
 n_by = np.zeros(hi - lo + 1, np.int32)

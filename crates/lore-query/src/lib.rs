@@ -285,8 +285,9 @@ pub struct Lore {
     wikidata_db: Option<Mutex<rusqlite::Connection>>,
     /// Popularity prior (`lore links-rank`), if present.
     rank_db: Option<Mutex<rusqlite::Connection>>,
-    /// Open textbooks (`lore textbooks-build`), a second read-only corpus, if present.
-    textbooks: Option<Textbooks>,
+    /// Further read-only corpora searched beside this one: open textbooks
+    /// (`lore textbooks-build`) and supplement packs, in attach order.
+    supplements: Vec<Supplement>,
     /// Spelling corrections (`lore spell-build`), if present.
     speller: Option<spell::Speller>,
     /// Recent deep (fused) result lists, so later pages of a search are cheap.
@@ -410,32 +411,50 @@ pub fn textbooks_vec_path(db_path: &str) -> PathBuf {
     lore_core::paths::beside_db(db_path, "LORE_TEXTBOOKS_VEC", "textbooks-vec")
 }
 
-/// The textbook corpus: its own db (LoreDb schema) and optional vectors, keyed
-/// by that db's rowids. Read-only; articles absent from lore.db fall back here.
-pub struct Textbooks {
+/// Supplement pack dirs to serve beside the primary db: `LORE_SUPPLEMENTS`, a
+/// path list like `PATH` (`:`-separated on Unix). Each dir holds a `lore.db`
+/// and optionally `vec/`. `lore serve` sets it from the installed packs.
+pub fn supplement_dirs() -> Vec<PathBuf> {
+    std::env::var_os("LORE_SUPPLEMENTS")
+        .map(|v| std::env::split_paths(&v).filter(|p| !p.as_os_str().is_empty()).collect())
+        .unwrap_or_default()
+}
+
+/// A supplement corpus (textbooks, or a supplement pack): its own db (LoreDb
+/// schema) and optional vectors, keyed by that db's rowids. Read-only;
+/// articles absent from lore.db fall back here.
+pub struct Supplement {
     db: Mutex<LoreDb>,
     vec: Option<Arc<VecIndex>>,
 }
 
-/// Textbook hits weigh a little under lore's own in the final fusion, so a
-/// textbook's best section lands among the first results, not on top of them.
+/// Supplement hits weigh a little under lore's own in the final fusion, so a
+/// supplement's best article lands among the first results, not on top of them.
 const TEXTBOOK_WEIGHT: f32 = 0.92;
 
-/// Reciprocal-rank merge of lore's fused list with the textbook list (weighted),
+/// Reciprocal-rank merge of lore's fused list with one supplement list (weighted),
 /// keeping `pinned` first and deduping by slug and lowercase title.
 pub fn merge_textbook_hits(main: Vec<Hit>, books: Vec<Hit>, pinned: Option<&str>, limit: usize) -> Vec<Hit> {
-    if books.is_empty() {
+    merge_supplement_hits(main, vec![books], pinned, limit)
+}
+
+/// Reciprocal-rank merge of lore's fused list with any number of supplement
+/// lists, each weighted [`TEXTBOOK_WEIGHT`], keeping `pinned` first and
+/// deduping by slug and lowercase title (the earlier list wins).
+pub fn merge_supplement_hits(main: Vec<Hit>, lists: Vec<Vec<Hit>>, pinned: Option<&str>, limit: usize) -> Vec<Hit> {
+    if lists.iter().all(Vec::is_empty) {
         return main;
     }
     const K: f32 = 60.0;
-    let mut scored: Vec<(f32, Hit)> = Vec::with_capacity(main.len() + books.len());
-    for (w, list) in [(1.0, main), (TEXTBOOK_WEIGHT, books)] {
+    let mut scored: Vec<(f32, Hit)> = Vec::with_capacity(main.len() + lists.iter().map(Vec::len).sum::<usize>());
+    for (w, list) in std::iter::once((1.0, main)).chain(lists.into_iter().map(|l| (TEXTBOOK_WEIGHT, l))) {
         for (rank, h) in list.into_iter().enumerate() {
             let pin = pinned == Some(h.slug.as_str()) && w == 1.0;
             let sc = if pin { f32::MAX } else { w / (K + rank as f32 + 1.0) };
             scored.push((sc, h));
         }
     }
+    // stable: on equal scores the main list, then earlier supplements, win the dedupe
     scored.sort_by(|a, b| b.0.total_cmp(&a.0));
     let mut seen = HashSet::new();
     let mut titles = HashSet::new();
@@ -466,8 +485,11 @@ impl Lore {
             .with_aliases(&aliases_db_path(path))
             .with_images(&images_db_path(path))
             .with_spell(&spell_db_path(path))
-            .with_textbooks(&textbooks_db_path(path), &textbooks_vec_path(path))
+            .with_supplement(&textbooks_db_path(path), &textbooks_vec_path(path))
             .with_wikidata(&facts::wikidata_db_path(path));
+        for dir in supplement_dirs() {
+            lore = lore.with_supplement(&dir.join("lore.db"), &dir.join("vec"));
+        }
         if lore.semantic.is_none() {
             let dir = lore_core::paths::beside_db(path, "LORE_VEC_DIR", "vec");
             if dir.join("meta.json").exists() {
@@ -504,7 +526,7 @@ impl Lore {
             search_cache: Mutex::default(),
             rank_db: None,
             speller: None,
-            textbooks: None,
+            supplements: Vec::new(),
         })
     }
 
@@ -541,9 +563,11 @@ impl Lore {
         self
     }
 
-    /// Attach a `textbooks.db` and its vector store (both read-only). A missing
-    /// db leaves textbooks off; a missing vector store leaves them keyword-only.
-    pub fn with_textbooks(mut self, db: &Path, vec: &Path) -> Self {
+    /// Attach a supplement corpus (a `textbooks.db` or a supplement pack's
+    /// `lore.db`) and its vector store, both read-only, searched beside this
+    /// one. A missing db is skipped; a missing vector store leaves it
+    /// keyword-only. Call once per supplement; earlier ones win slug clashes.
+    pub fn with_supplement(mut self, db: &Path, vec: &Path) -> Self {
         if !db.exists() {
             return self;
         }
@@ -551,34 +575,60 @@ impl Lore {
         match LoreDb::open_readonly(p) {
             Ok(d) => {
                 let vec = Semantic::load(vec);
-                tracing::info!(vectors = vec.as_ref().map(|v| v.len()).unwrap_or(0), "textbooks db: {}", db.display());
-                self.textbooks = Some(Textbooks { db: Mutex::new(d), vec });
+                tracing::info!(vectors = vec.as_ref().map(|v| v.len()).unwrap_or(0), "supplement db: {}", db.display());
+                self.supplements.push(Supplement { db: Mutex::new(d), vec });
             }
-            Err(e) => tracing::warn!("textbooks db {} unusable: {e:#}", db.display()),
+            Err(e) => tracing::warn!("supplement db {} unusable: {e:#}", db.display()),
         }
         self
     }
 
-    pub fn textbooks_enabled(&self) -> bool {
-        self.textbooks.is_some()
+    /// How many supplement corpora are attached.
+    pub fn supplements(&self) -> usize {
+        self.supplements.len()
     }
 
-    /// Textbook sections for `q`: FTS fused with vector hits (when `qv` is given).
-    fn textbook_hits(&self, q: &str, qv: Option<&[f32]>, limit: usize) -> Vec<Hit> {
-        let Some(tb) = &self.textbooks else { return vec![] };
-        let db = tb.db.lock().unwrap_or_else(|e| e.into_inner());
-        let fts = fts_search(&db, q, limit).unwrap_or_else(|e| {
-            tracing::debug!("textbook fts: {e:#}");
-            vec![]
-        });
-        let vec_hits = match (qv, &tb.vec) {
-            (Some(qv), Some(idx)) => {
-                let ids: Vec<u32> = idx.search(qv, limit, 200.max(limit)).into_iter().map(|(id, _)| id).collect();
-                hits_by_rowid(&db, &ids).unwrap_or_default()
+    /// Each supplement's hits for `q`, in attach order: FTS fused with vector
+    /// hits (when `qv` is given).
+    fn supplement_hits(&self, q: &str, qv: Option<&[f32]>, limit: usize) -> Vec<Vec<Hit>> {
+        self.supplements
+            .iter()
+            .map(|sup| {
+                let db = sup.db.lock().unwrap_or_else(|e| e.into_inner());
+                let fts = fts_search(&db, q, limit).unwrap_or_else(|e| {
+                    tracing::debug!("supplement fts: {e:#}");
+                    vec![]
+                });
+                let vec_hits = match (qv, &sup.vec) {
+                    (Some(qv), Some(idx)) => {
+                        let ids: Vec<u32> = idx.search(qv, limit, 200.max(limit)).into_iter().map(|(id, _)| id).collect();
+                        hits_by_rowid(&db, &ids).unwrap_or_default()
+                    }
+                    _ => vec![],
+                };
+                fuse(fts, vec_hits, None, limit)
+            })
+            .collect()
+    }
+
+    /// Run `f` on each supplement db in attach order until it returns `Some`.
+    fn in_supplements<T>(&self, mut f: impl FnMut(&LoreDb) -> Result<Option<T>>) -> Result<Option<T>> {
+        for sup in &self.supplements {
+            if let Some(t) = f(&sup.db.lock().unwrap_or_else(|e| e.into_inner()))? {
+                return Ok(Some(t));
             }
-            _ => vec![],
-        };
-        fuse(fts, vec_hits, None, limit)
+        }
+        Ok(None)
+    }
+
+    /// The license of the article `slug` as the db that holds it states it
+    /// (its row override, else its parent's, else its source's default):
+    /// lore.db first, then each supplement. None if no db has it.
+    pub fn license_of(&self, slug: &str) -> Result<Option<String>> {
+        match self.with_db(|db| db.license_of(slug))? {
+            Some(l) => Ok(Some(l)),
+            None => self.in_supplements(|db| db.license_of(slug)),
+        }
     }
 
     /// Attach a `spell.db` (read-only). Missing → no spelling corrections.
@@ -1107,8 +1157,8 @@ impl Lore {
                     let head = cut(n);
                     let ranker = self.ranker(q, &[&head]);
                     let hits = fuse_ranked(&ranker, head, vec![], pinned.as_deref(), n);
-                    let books = self.textbook_hits(q, None, n);
-                    SearchResults { hits: merge_textbook_hits(hits, books, pinned.as_deref(), n), semantic: false }
+                    let books = self.supplement_hits(q, None, n);
+                    SearchResults { hits: merge_supplement_hits(hits, books, pinned.as_deref(), n), semantic: false }
                 })
                 .collect())
         };
@@ -1134,8 +1184,8 @@ impl Lore {
                 let head = cut(limit);
                 let ranker = self.ranker(q, &[&head, &vec_hits]);
                 let hits = fuse_ranked(&ranker, head, vec_hits, pinned.as_deref(), limit);
-                let books = self.textbook_hits(q, Some(&qv), limit);
-                Ok(SearchResults { hits: merge_textbook_hits(hits, books, pinned.as_deref(), limit), semantic: true })
+                let books = self.supplement_hits(q, Some(&qv), limit);
+                Ok(SearchResults { hits: merge_supplement_hits(hits, books, pinned.as_deref(), limit), semantic: true })
             })
             .collect()
     }
@@ -1190,9 +1240,7 @@ impl Lore {
     pub fn article(&self, slug: &str) -> Result<Option<Article>> {
         let mut a = self.with_db(|db| db.get_article(slug))?;
         if a.is_none() {
-            if let Some(tb) = &self.textbooks {
-                a = tb.db.lock().unwrap_or_else(|e| e.into_inner()).get_article(slug)?;
-            }
+            a = self.in_supplements(|db| db.get_article(slug))?;
         }
         if let Some(a) = a.as_mut() {
             if let Some(t) = lore_core::title_from_body(&a.title, &a.body) {
